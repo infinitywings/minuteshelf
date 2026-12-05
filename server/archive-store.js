@@ -89,6 +89,7 @@ class ArchiveStore {
   }
   refresh(id) {
     const manifest = this.manifest(id);
+    const previous = JSON.stringify(manifest);
     const raw = this.raw(id);
     const events = jsonLines(path.join(raw, 'capture_events.jsonl'));
     const status = this.status(id);
@@ -118,7 +119,8 @@ class ArchiveStore {
     const end = stopped?.endPTS?.seconds ?? status?.clockPTS?.seconds;
     manifest.durationSeconds = Number.isFinite(origin) && Number.isFinite(end) ? Math.max(0, end - origin) : 0;
     manifest.bytes = files.reduce((n, f) => { const stat = statIfPresent(path.join(raw, f)); return n + (stat?.isFile() ? stat.size : 0); }, 0);
-    this.save(manifest);
+    // Polling and media requests refresh unchanged archives constantly. Write only real changes.
+    if (JSON.stringify(manifest) !== previous) this.save(manifest);
     return manifest;
   }
   list() {

@@ -43,6 +43,17 @@ test('Node restart discovers the same independent native host', t=> {
   assert.equal(new ArchiveStore(root).active()[0].id,m.id);
   assert.equal(new ArchiveStore(root).active()[0].capture.hostID,'fixture-host');
 });
+test('refreshing an unchanged archive does not rewrite its manifest, and a new capture event is still saved', t => {
+  const {store,manifest:m} = fixture(t), raw = store.raw(m.id), file = path.join(store.dir(m.id),'manifest.json');
+  fs.writeFileSync(path.join(raw,'capture_events.jsonl'), JSON.stringify({event:'stopped',clean:true})+'\n');
+  store.refresh(m.id);
+  const before = fs.statSync(file).ino;
+  for (let i=0;i<5;i++) store.refresh(m.id);
+  assert.equal(fs.statSync(file).ino, before);
+  fs.appendFileSync(path.join(raw,'capture_events.jsonl'), JSON.stringify({event:'bookmark',text:'New evidence',pts:{seconds:1}})+'\n');
+  assert.equal(store.refresh(m.id).bookmarks.length, 1);
+  assert.equal(store.manifest(m.id).bookmarks[0].text, 'New evidence');
+});
 test('a stopped native status does not keep a stale starting manifest active', t => {
   const { store, manifest:m } = fixture(t);
   atomicWrite(path.join(store.raw(m.id), 'capture-status.json'), JSON.stringify({ pid: process.pid, state: 'recorded', updatedAt: new Date().toISOString() }));
