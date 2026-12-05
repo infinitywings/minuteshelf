@@ -1,0 +1,123 @@
+// Capture-recovery regressions. The real native recorder runs in fixture mode:
+// fabricated pixels and sine waves, with stream faults injected through the
+// same handlers ScreenCaptureKit calls. No SCK capture, permission request or
+// user archive access.
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import crypto from 'node:crypto';
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+
+const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
+const binary = process.env.MEETING_CAPTURE_TEST_BINARY || path.join(root, '.build', 'archivecap');
+const data = fs.mkdtempSync(path.join(os.tmpdir(), 'meeting-capture-recovery-'));
+const children = [];
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+const read = file => { try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return null; } };
+const lines = file => {
+  try { return fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).flatMap(line => { try { return [JSON.parse(line)]; } catch { return []; } }); }
+  catch { return []; }
+};
+async function wait(check, timeout = 20000, label = 'fixture') {
+  const end = Date.now() + timeout;
+  while (Date.now() < end) { const value = check(); if (value) return value; await sleep(50); }
+  throw new Error(`Capture recovery regression timed out waiting for ${label}`);
+}
+function segments(raw) {
+  return fs.readdirSync(raw).filter(name => /^(video|system|microphone)-\d{6}\.json$/.test(name))
+    .map(name => read(path.join(raw, name))).filter(value => value?.status === 'complete')
+    .sort((a, b) => a.startPTS.seconds - b.startPTS.seconds);
+}
+// Runs one scenario for `seconds`, sampling capture-status.json, then stops it.
+async function fixture(scenario, seconds, args = ['--mic', '--system-audio']) {
+  const raw = path.join(data, scenario); fs.mkdirSync(raw);
+  const child = spawn(binary, ['fixture', '--dir', raw, '--window', '1', ...args, '--max-edge', '640',
+    '--segment-seconds', '5', '--fixture-scenario', scenario], { stdio: 'ignore' });
+  children.push(child);
+  const statuses = [];
+  const end = Date.now() + seconds * 1000;
+  while (Date.now() < end && child.exitCode === null) {
+    const status = read(path.join(raw, 'capture-status.json'));
+    if (status && statuses.at(-1)?.updatedAt !== status.updatedAt) statuses.push(status);
+    await sleep(100);
+  }
+  if (child.exitCode === null) {
+    const id = crypto.randomUUID(), command = path.join(raw, 'control', 'inbox', `${id}.json`);
+    fs.writeFileSync(command + '.tmp', JSON.stringify({ command: 'stop' })); fs.renameSync(command + '.tmp', command);
+  }
+  await wait(() => child.exitCode !== null, 20000, `${scenario} exit`);
+  const events = lines(path.join(raw, 'capture_events.jsonl'));
+  return { raw, exitCode: child.exitCode, statuses, events, segments: segments(raw),
+    origin: read(path.join(raw, 'timeline.json'))?.originPTS?.seconds,
+    final: read(path.join(raw, 'capture-status.json')),
+    errors: events.filter(event => event.event === 'error').map(event => event.detail) };
+}
+const ofKind = (run, kind) => run.segments.filter(segment => segment.kind === kind);
+// Audio must have no hole wider than a few buffers from origin to the end.
+function assertAudioContinuous(run, label) {
+  for (const source of ['microphone', 'system']) {
+    const audio = ofKind(run, source);
+    assert(audio.length > 0, `${label}: ${source} audio saved`);
+    for (let i = 1; i < audio.length; i++) {
+      assert(audio[i].startPTS.seconds - audio[i - 1].endPTS.seconds < 0.25, `${label}: ${source} audio has no gap`);
+    }
+    assert(audio.at(-1).endPTS.seconds > run.final.endPTS.seconds - 0.5, `${label}: ${source} audio continues to the end`);
+  }
+}
+
+const report = { syntheticOnly: true, requestedPermissions: false, dataPath: data, checks: {} };
+const only = process.argv[2];
+try {
+  if (!only || only === 'video') {
+    // Defect 1: the stream stops with an error while the selected window still
+    // exists. The recorder must reconnect to the same window, not give up.
+    const run = await fixture('video-stream-error', 6);
+    assert.deepEqual(run.errors, [], 'a stopped video stream is not a recording error');
+    assert.equal(run.exitCode, 0);
+    assert.equal(run.final.state, 'recorded');
+    const gap = run.events.find(event => event.event === 'gap' && event.source === 'video');
+    assert(gap, 'the stream stop is recorded as a video gap');
+    assert.match(gap.detail ?? gap.reason, /Failed to find any displays or windows to capture/);
+    const gapEnd = run.events.find(event => event.event === 'gap-end' && event.source === 'video');
+    assert(gapEnd, 'frames return after reconnecting: the video gap ends');
+    assert.equal(gapEnd.startPTS.seconds, gap.pts.seconds, 'gap-end closes the stream-stop gap on the same media clock');
+    assert(gapEnd.pts.seconds > gap.pts.seconds && gapEnd.pts.seconds - gap.pts.seconds < 2, 'reconnect is prompt');
+    const attempts = run.events.filter(event => event.event === 'stream-restart' && event.source === 'video');
+    assert.deepEqual(attempts.map(event => event.ok), [false, true], 'a failed attempt is retried after a backoff');
+    const video = ofKind(run, 'video');
+    for (const segment of video) {
+      assert(segment.endPTS.seconds <= gap.pts.seconds || segment.startPTS.seconds >= gapEnd.pts.seconds,
+        'no video is fabricated inside the gap');
+    }
+    const after = video.filter(segment => segment.startPTS.seconds >= gapEnd.pts.seconds);
+    assert(after.length > 0, 'video segments are saved after the reconnect');
+    assert(after.at(-1).endPTS.seconds > run.final.endPTS.seconds - 0.5, 'video continues to the end of the recording');
+    assert.equal(run.final.diagnostics.videoState, 'complete');
+    assertAudioContinuous(run, 'video-stream-error');
+    report.checks.videoReconnectsToSameTarget = { passed: true, gapSeconds: gapEnd.pts.seconds - gap.pts.seconds,
+      attempts: attempts.length, videoSegmentsAfter: after.length };
+
+    // The selected window is truly gone: today's behaviour, after bounded retries.
+    const gone = await fixture('video-target-gone', 10);
+    assert.deepEqual(gone.errors, []);
+    assert.equal(gone.exitCode, 0);
+    assert.equal(gone.final.state, 'recorded');
+    const goneGap = gone.events.find(event => event.event === 'gap' && event.source === 'video');
+    assert(goneGap);
+    assert(!gone.events.some(event => event.event === 'gap-end' && event.source === 'video'), 'no picture returns');
+    const goneAttempts = gone.events.filter(event => event.event === 'stream-restart' && event.source === 'video');
+    assert(goneAttempts.length >= 3 && goneAttempts.every(event => !event.ok), 'absent target is retried a bounded number of times');
+    assert(ofKind(gone, 'video').every(segment => segment.endPTS.seconds <= goneGap.pts.seconds));
+    assert.equal(gone.final.diagnostics.videoState, 'unavailable', 'after the bounded retries video is reported unavailable');
+    assert(gone.statuses.some(status => status.videoState === 'reconnecting'), 'status reports the reconnect while it is in progress');
+    assertAudioContinuous(gone, 'video-target-gone');
+    report.checks.videoTargetGoneKeepsAudio = { passed: true, attempts: goneAttempts.length };
+  }
+  const output = path.join(data, 'capture-recovery-validation.json');
+  fs.writeFileSync(output, JSON.stringify(report, null, 2));
+  console.log(JSON.stringify({ ...report, reportFile: output }, null, 2));
+} finally {
+  for (const child of children) if (child.exitCode === null && child.signalCode === null) child.kill('SIGTERM');
+}

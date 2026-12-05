@@ -107,6 +107,7 @@
     "tools/test-analysis-protocols.mjs",
     "tools/test-bundled-media.mjs",
     "tools/test-capture-diagnostics-native.mjs",
+    "tools/test-capture-recovery-native.mjs",
     "tools/test-claude-models.mjs",
     "tools/test-codex-connection.mjs",
     "tools/test-credential-caller.mjs",

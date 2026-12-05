@@ -145,7 +145,8 @@ struct Options {
         if command == "request-permissions" && !requestScreen && !microphone { throw failure("Select --screen and/or --mic to request permission") }
         if command == "open-settings" && !["screen", "microphone"].contains(permission) { throw failure("Use --permission screen or --permission microphone") }
         if ["record", "preview"].contains(command) && windowID == 0 && displayID == 0 { throw failure("An explicit window or display is required") }
-        if fixtureScenario != "normal" && (command != "fixture" || !["clock-reorder", "frame-gaps", "frame-health", "capture-diagnostics", "zero-pts-stop"].contains(fixtureScenario)) { throw failure("Invalid synthetic fixture scenario") }
+        if fixtureScenario != "normal" && (command != "fixture" || !["clock-reorder", "frame-gaps", "frame-health", "capture-diagnostics", "zero-pts-stop",
+            "video-stream-error", "video-target-gone"].contains(fixtureScenario)) { throw failure("Invalid synthetic fixture scenario") }
     }
 }
 
@@ -159,6 +160,10 @@ func captureFilter(_ content: SCShareableContent, _ options: Options) throws -> 
     guard let window = content.windows.first(where: { $0.windowID == options.windowID }) else { throw failure("Selected window is unavailable; select it again") }
     return SCContentFilter(desktopIndependentWindow: window)
 }
+
+// Stream lifecycle, separate from frame availability on a live stream. A
+// stopped stream is reconnected to the same target with bounded backoff.
+enum StreamLink: Equatable { case live, reconnecting(attempt: Int), lost }
 
 // Completed segments are independent files. A crash can leave the current
 // .partial file; it never overwrites any completed segment.
@@ -279,6 +284,9 @@ final class ArchiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     let finishing = DispatchGroup()
     var videoStream: SCStream?
     var audioStream: SCStream?
+    // Whether an audio source is being captured (the SCK audio stream, or the
+    // fixture's synthetic audio).
+    var audioRunning = false
     var video: VideoSegment?
     var audio: [String: AudioSegment] = [:]
     var counts: [String: Int] = [:]
@@ -303,15 +311,24 @@ final class ArchiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     var controls: RecorderControls?
     var fixtureTimer: DispatchSourceTimer?
     var fixtureMode = false
+    // Test-only: whether the synthetic video stream is delivering frames, and
+    // how many synthetic restarts were requested.
+    var fixtureVideoFlowing = true
+    var fixtureRestartAttempts = 0
+    // Seconds before each attempt to restart a stopped stream (about two
+    // minutes in total). Fixtures run the same schedule twenty times faster.
+    static let restartDelays: [Double] = [1, 2, 4, 8, 15, 30, 30, 30]
     var pendingVideos = 0
     // Stream liveness must remain separate from current frame availability:
     // suspended/blank callbacks may recover on the same stream.
-    var videoAvailable = true
+    var videoLink = StreamLink.live
+    var videoAvailable: Bool { videoLink != .lost }
     var hasUsableVideo: Bool { videoAvailable && videoGapStart == nil && lastPixels != nil }
     var videoState: String {
         if !hasStarted { return "starting" }
         if paused { return "paused" }
         if !videoAvailable { return "unavailable" }
+        if case .reconnecting = videoLink { return "reconnecting" }
         if hasUsableVideo { return frameStatusName(frameState) }
         return frameState == SCFrameStatus.idle.rawValue ? "waiting-for-frame" : frameStatusName(frameState)
     }
@@ -321,6 +338,7 @@ final class ArchiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         switch videoState {
         case "suspended": detail = "Video updates from the \(options.targetName) are suspended. Check the recording source; the capture scope has not changed."
         case "blank": detail = "The \(options.targetName) is not providing a picture. Check the recording source."
+        case "reconnecting": detail = "The capture stream for the \(options.targetName) stopped. Reconnecting to the same \(options.captureKind); the capture scope has not changed."
         case "unavailable", "stopped": detail = "The \(options.targetName) is unavailable."
         default: detail = "Waiting for a new video frame from the \(options.targetName)."
         }
@@ -380,7 +398,7 @@ final class ArchiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
             throw failure("Microphone permission is required for the selected microphone source. Use Grant microphone or enable it in System Settings > Privacy & Security > Microphone, then retry recording. You can also start with microphone saving disabled.")
         }
         let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: false)
-        let filter = try captureFilter(content, options)
+        _ = try captureFilter(content, options)
         queue.sync {
             targetProcessID = content.windows.first(where: { $0.windowID == options.windowID })?.owningApplication?.processID
             targetProbe = targetObservation(content).json
@@ -393,10 +411,6 @@ final class ArchiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
                                                 attributes: [.posixPermissions: 0o700])
         try FileManager.default.createDirectory(at: directory.appendingPathComponent("control/results"), withIntermediateDirectories: true,
                                                 attributes: [.posixPermissions: 0o700])
-        let config = configuration(for: filter)
-        let stream = SCStream(filter: filter, configuration: config, delegate: self)
-        videoStream = stream
-        try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
         if options.systemAudio || options.microphone {
             guard let display = content.displays.first(where: { options.displayID == 0 || $0.displayID == options.displayID }) else { throw failure("No display is available for system audio") }
             let ac = SCStreamConfiguration()
@@ -409,8 +423,9 @@ final class ArchiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
             if options.systemAudio { try ast.addStreamOutput(self, type: .audio, sampleHandlerQueue: queue) }
             if options.microphone { try ast.addStreamOutput(self, type: .microphone, sampleHandlerQueue: queue) }
             try await ast.startCapture()
+            queue.sync { audioRunning = true }
         }
-        try await stream.startCapture()
+        try await openVideoStream()
         queue.sync { hasStarted = true }
         emit(["event": "started", "captureKind": options.captureKind, "windowID": options.windowID, "displayID": options.displayID, "width": width, "height": height,
               "fps": options.fps, "micEnabled": micEnabled, "systemAudio": options.systemAudio,
@@ -422,11 +437,10 @@ final class ArchiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
             self.monitorInFlight = true
             Task {
                 do {
-                    let c = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: false)
-                    let observation = self.targetObservation(c)
+                    let observation = try await self.probeTarget()
                     self.queue.async {
-                        self.targetProbe = observation.json
-                        if !observation.exists {
+                        // While reconnecting, the reconnect attempts decide.
+                        if !observation.exists && self.videoLink == .live {
                             self.loseVideo(self.options.displayID > 0 ? "Selected display disconnected; no target replacement" : "Selected window closed; no target replacement")
                         }
                     }
@@ -443,6 +457,41 @@ final class ArchiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
             }
         }
         monitor?.resume()
+    }
+    func probeTarget() async throws -> CaptureTargetObservation {
+        if fixtureMode {
+            // Test-only: a synthetic target that exists unless the scenario removes it.
+            return CaptureTargetObservation(windowID: options.windowID, displayID: options.displayID,
+                observedHostSeconds: CMTimeGetSeconds(CMClockGetTime(CMClockGetHostTimeClock())),
+                exists: options.fixtureScenario != "video-target-gone", isOnScreen: nil, frame: nil,
+                sameApplicationWindowIDs: [], sameApplicationWindowCount: 0)
+        }
+        let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: false)
+        let observation = targetObservation(content)
+        queue.async { self.targetProbe = observation.json }
+        return observation
+    }
+    // Opens a video stream for the selected window or display ID. captureFilter
+    // never substitutes another window or a display.
+    func openVideoStream() async throws {
+        if fixtureMode {
+            try queue.sync {
+                fixtureRestartAttempts += 1
+                if options.fixtureScenario == "video-stream-error" && fixtureRestartAttempts == 1 { throw failure("Synthetic stream start failure") }
+                fixtureVideoFlowing = true
+            }
+            return
+        }
+        let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: false)
+        let filter = try captureFilter(content, options)
+        let stream = SCStream(filter: filter, configuration: configuration(for: filter), delegate: self)
+        try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
+        queue.sync { videoStream = stream }
+        do { try await stream.startCapture() }
+        catch {
+            queue.sync { if videoStream === stream { videoStream = nil } }
+            throw error
+        }
     }
     func targetObservation(_ content: SCShareableContent) -> CaptureTargetObservation {
         if options.displayID > 0 {
@@ -524,6 +573,7 @@ final class ArchiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         // Explicit test mode uses fabricated pixels and sine waves only.
         // It never calls ScreenCaptureKit, EventKit or microphone permissions.
         fixtureMode = true; hasStarted = true; width = 640; height = 360
+        audioRunning = options.microphone || options.systemAudio
         try FileManager.default.createDirectory(at: directory.appendingPathComponent("control/inbox"), withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         try FileManager.default.createDirectory(at: directory.appendingPathComponent("control/results"), withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         installControls()
@@ -534,6 +584,7 @@ final class ArchiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         let fixtureStart = CMClockGetTime(CMClockGetHostTimeClock())
         var previousTick: Int64 = -1
         var sentZeroPTSStop = false
+        var sentStreamError = false
         timer.setEventHandler {
             guard !self.stopping, !self.paused else { return }
             // A synthetic sample clock, rather than callback arrival time.
@@ -590,7 +641,16 @@ final class ArchiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
                         sample = invalidPTS
                     }
                 }
-                if self.options.fixtureScenario == "zero-pts-stop" && elapsed >= 2 {
+                if ["video-stream-error", "video-target-gone"].contains(self.options.fixtureScenario) && elapsed >= 2 && !sentStreamError {
+                    // The error SCK reported in a real meeting while the
+                    // selected window still existed.
+                    sentStreamError = true
+                    self.fixtureVideoFlowing = false
+                    self.videoStreamStopped("Failed to find any displays or windows to capture")
+                }
+                if !self.fixtureVideoFlowing {
+                    // A stopped synthetic stream delivers no video callbacks.
+                } else if self.options.fixtureScenario == "zero-pts-stop" && elapsed >= 2 {
                     // Reproduce SCK's terminal control callback with PTS zero,
                     // then stop video callbacks while independent audio runs.
                     if !sentZeroPTSStop {
@@ -691,9 +751,9 @@ final class ArchiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     }
     func stream(_ stream: SCStream, didStopWithError error: Error) {
         queue.async {
-            if stream === self.videoStream { self.loseVideo(error.localizedDescription) }
+            if stream === self.videoStream { self.videoStreamStopped(error.localizedDescription) }
             else {
-                self.audioStream = nil
+                self.audioStream = nil; self.audioRunning = false
                 emit(["event": "gap", "source": "audio", "reason": error.localizedDescription,
                       "pts": ptsObject(CMClockGetTime(CMClockGetHostTimeClock()))])
                 do { for a in self.audio.values { try a.finish() }; self.audio.removeAll() }
@@ -703,6 +763,8 @@ final class ArchiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         }
     }
     func stream(_ stream: SCStream, didOutputSampleBuffer sample: CMSampleBuffer, of type: SCStreamOutputType) {
+        // A late frame from a replaced stream must not end a gap.
+        if type == .screen && stream !== videoStream { return }
         consume(sample, type: type)
     }
     func consume(_ sample: CMSampleBuffer, type: SCStreamOutputType) {
@@ -884,15 +946,64 @@ final class ArchiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
             }
         }
     }
+    // The stream stopped, but the target may still exist: record a gap and
+    // reconnect to the same target. Frames from the new stream end the gap.
+    func videoStreamStopped(_ detail: String) {
+        guard !stopping else { return }
+        guard videoLink == .live else {
+            // A stream opened by an attempt still in flight stopped; that
+            // attempt sees the missing stream, reports failure and retries.
+            videoStream = nil; return
+        }
+        let now = CMClockGetTime(CMClockGetHostTimeClock())
+        emit(["event": "gap", "source": "video", "reason": "stream-stopped", "detail": detail, "pts": ptsObject(now)])
+        if videoGapStart == nil { videoGapStart = now }
+        if let video = video { finishVideo(video, at: now); self.video = nil }
+        lastPixels = nil
+        let old = videoStream; videoStream = nil
+        Task { try? await old?.stopCapture() }
+        videoLink = .reconnecting(attempt: 0)
+        scheduleVideoReconnect()
+    }
+    func scheduleVideoReconnect() {
+        guard case .reconnecting(let attempt) = videoLink else { return }
+        guard attempt < Self.restartDelays.count else {
+            loseVideo("Could not reconnect to the \(options.targetName) after \(attempt) attempts; no target replacement")
+            return
+        }
+        queue.asyncAfter(deadline: .now() + Self.restartDelays[attempt] * (fixtureMode ? 0.05 : 1)) {
+            guard !self.stopping, self.videoLink == .reconnecting(attempt: attempt) else { return }
+            Task {
+                var detail: String?
+                var target: [String: Any] = [:]
+                do {
+                    let observation = try await self.probeTarget()
+                    target = observation.json
+                    if observation.exists { try await self.openVideoStream() }
+                    else { detail = "The \(self.options.targetName) is not available" }
+                } catch { detail = error.localizedDescription }
+                self.queue.async {
+                    guard !self.stopping, self.videoLink == .reconnecting(attempt: attempt) else { return }
+                    if detail == nil && !self.fixtureMode && self.videoStream == nil { detail = "The reconnected stream stopped" }
+                    var event: [String: Any] = ["event": "stream-restart", "source": "video", "attempt": attempt + 1, "ok": detail == nil,
+                        "target": target, "pts": ptsObject(CMClockGetTime(CMClockGetHostTimeClock()))]
+                    if let detail = detail { event["detail"] = detail }
+                    emit(event)
+                    self.videoLink = detail == nil ? .live : .reconnecting(attempt: attempt + 1)
+                    self.scheduleVideoReconnect()
+                }
+            }
+        }
+    }
     func loseVideo(_ detail: String) {
         guard videoAvailable, !stopping else { return }
-        videoAvailable = false; lastPixels = nil
+        videoLink = .lost; lastPixels = nil
         let now = CMClockGetTime(CMClockGetHostTimeClock())
         emit(["event": "gap", "source": "video", "reason": detail, "pts": ptsObject(now)])
         if let video = video { finishVideo(video, at: now); self.video = nil }
         let old = videoStream; videoStream = nil
         Task { try? await old?.stopCapture() }
-        if audioStream == nil { abort("No available audio source remains after losing the \(options.targetName)") }
+        if !audioRunning { abort("No available audio source remains after losing the \(options.targetName)") }
     }
     func abort(_ detail: String) {
         guard !stopping else { return }
