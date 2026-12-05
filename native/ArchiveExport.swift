@@ -33,6 +33,110 @@ func sourceURL(_ root: URL, _ relative: String) throws -> URL {
     guard url.path.hasPrefix(root.resolvingSymlinksInPath().path + "/"), FileManager.default.fileExists(atPath: url.path) else { throw problem("Source not in this meeting archive") }
     return url
 }
+// One output sample position per source sample period. Every edit is an
+// integer frame index on this grid, so nothing depends on how AVFoundation
+// rounds nanosecond edit times.
+let outputRate = 48_000.0
+struct Placement {
+    let url: URL; let inputRate: Double; let frameOffset: Int64; let frames: Int64
+    let destinationStart: Int64; let destinationFrames: Int64; let trim: Int64
+}
+
+// Streams one source's placements as 48 kHz stereo blocks. Reading, rate
+// conversion and channel mapping happen per span; gaps are never rendered.
+final class SourceStream {
+    let placements: [Placement], limit: Int64, gain: Float
+    var index = 0, file: AVAudioFile?, fileURL: URL?, converter: AVAudioConverter?
+    var remaining: Int64 = 0, emitted: Int64 = 0, open = false
+    var pending: ([Float], [Float]) = ([], []), pendingStart: Int64 = 0
+    init(_ placements: [Placement], limit: Int64, gain: Float) { self.placements = placements; self.limit = limit; self.gain = gain }
+
+    func mix(into left: inout [Float], _ right: inout [Float], at blockStart: Int64) throws {
+        let blockEnd = blockStart + Int64(left.count)
+        while true {
+            let count = Int64(pending.0.count)
+            if count > 0 {
+                let from = max(pendingStart, blockStart), to = min(pendingStart + count, blockEnd)
+                if from < to {
+                    for frame in from..<to {
+                        let source = Int(frame - pendingStart), target = Int(frame - blockStart)
+                        left[target] += pending.0[source] * gain; right[target] += pending.1[source] * gain
+                    }
+                }
+                if pendingStart + count > blockEnd {
+                    let consumed = Int(max(0, blockEnd - pendingStart))
+                    if consumed > 0 { pending.0.removeFirst(consumed); pending.1.removeFirst(consumed); pendingStart = blockEnd }
+                    return
+                }
+                pending = ([], [])
+            }
+            guard try nextChunk() else { return }
+        }
+    }
+
+    // Produces the next rendered run of the current placement into `pending`.
+    func nextChunk() throws -> Bool {
+        while index < placements.count {
+            let placement = placements[index]
+            if !open {
+                if fileURL != placement.url {
+                    file = try AVAudioFile(forReading: placement.url, commonFormat: .pcmFormatFloat32, interleaved: false)
+                    fileURL = placement.url
+                }
+                guard let file else { throw problem("Cannot read audio source") }
+                guard abs(file.processingFormat.sampleRate - placement.inputRate) < 0.5 else { throw problem("Audio sample rate does not match its metadata") }
+                guard placement.frameOffset + placement.frames <= file.length else { throw problem("Audio PTS refers beyond stored samples") }
+                file.framePosition = placement.frameOffset
+                remaining = placement.frames; emitted = 0; open = true
+                converter = nil
+                if placement.inputRate != outputRate {
+                    let output = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: outputRate,
+                                               channels: file.processingFormat.channelCount, interleaved: false)!
+                    guard let value = AVAudioConverter(from: file.processingFormat, to: output) else { throw problem("Cannot convert audio sample rate") }
+                    value.sampleRateConverterQuality = AVAudioQuality.high.rawValue
+                    converter = value
+                }
+            }
+            guard let file else { throw problem("Cannot read audio source") }
+            let capacity: AVAudioFrameCount = 32_768
+            var buffer: AVAudioPCMBuffer, finished: Bool
+            if let converter {
+                buffer = AVAudioPCMBuffer(pcmFormat: converter.outputFormat, frameCapacity: capacity)!
+                var readError: Error?, conversionError: NSError?
+                let status = converter.convert(to: buffer, error: &conversionError) { [self] requested, state in
+                    let count = AVAudioFrameCount(min(Int64(requested), remaining))
+                    guard count > 0, let input = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: count) else { state.pointee = .endOfStream; return nil }
+                    do { try file.read(into: input, frameCount: count) } catch { readError = error; state.pointee = .endOfStream; return nil }
+                    guard input.frameLength > 0 else { state.pointee = .endOfStream; return nil }
+                    remaining -= Int64(input.frameLength); state.pointee = .haveData; return input
+                }
+                if let readError { throw readError }
+                if status == .error { throw conversionError ?? problem("Cannot convert audio sample rate") }
+                finished = status == .endOfStream
+            } else {
+                let count = AVAudioFrameCount(min(Int64(capacity), remaining))
+                buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: max(count, 1))!
+                if count > 0 { try file.read(into: buffer, frameCount: count) }
+                remaining -= Int64(buffer.frameLength)
+                finished = remaining <= 0 || buffer.frameLength == 0
+            }
+            let produced = Int64(buffer.frameLength), first = emitted
+            emitted += produced
+            if finished { open = false; index += 1 }
+            // Drop the overlap trimmed at planning time, any converter
+            // overshoot past the span, and anything past the session end.
+            let from = max(first, placement.trim), to = min(emitted, placement.destinationFrames, limit - placement.destinationStart)
+            guard from < to, let channels = buffer.floatChannelData else { continue }
+            let left = channels[0], right = channels[buffer.format.channelCount > 1 ? 1 : 0]
+            let range = Int(from - first)..<Int(to - first)
+            pending = (Array(UnsafeBufferPointer(start: left + range.lowerBound, count: range.count)),
+                       Array(UnsafeBufferPointer(start: right + range.lowerBound, count: range.count)))
+            pendingStart = placement.destinationStart + from
+            return true
+        }
+        return false
+    }
+}
 
 @MainActor final class ExportWorker {
     let root: URL; let job: URL; let plan: Plan; let statusURL: URL
@@ -85,21 +189,11 @@ func sourceURL(_ root: URL, _ relative: String) throws -> URL {
         }
         return AVURLAsset(url: url)
     }
-    func export(_ composition: AVMutableComposition, preset: String, name: String, type: AVFileType,
-                videoComposition: AVMutableVideoComposition?, audioMix: AVMutableAudioMix, from: Float, to: Float) async throws {
-        guard let session = AVAssetExportSession(asset: composition, presetName: preset) else { throw problem("Cannot create media export session") }
-        let temporary = job.appendingPathComponent(name.replacingOccurrences(of: ".", with: ".partial.", range: name.range(of: ".", options: .backwards)))
-        session.shouldOptimizeForNetworkUse = true
-        session.audioMix = audioMix; session.videoComposition = videoComposition
-        session.timeRange = CMTimeRange(start: .zero, duration: time(plan.durationSeconds))
-        let progress = Task { [self] in
-            for await state in session.states(updateInterval: 0.5) {
-                if Task.isCancelled { break }
-                if case .exporting(let progress) = state { try? update(from + Float(progress.fractionCompleted) * (to - from), name) }
-            }
-        }
-        defer { progress.cancel() }
-        try await session.export(to: temporary, as: type)
+    func partial(_ name: String) -> URL {
+        job.appendingPathComponent(name.replacingOccurrences(of: ".", with: ".partial.", range: name.range(of: ".", options: .backwards)))
+    }
+    // Verifies a finished temporary file and only then gives it its final name.
+    func publish(_ temporary: URL, as name: String, type: AVFileType, progress: Float) async throws -> URL {
         let outputAsset = AVURLAsset(url: temporary)
         let actualDuration = try await outputAsset.load(.duration).seconds
         guard abs(actualDuration - plan.durationSeconds) < 0.1 else { throw problem("Output duration does not preserve session timeline") }
@@ -125,12 +219,121 @@ func sourceURL(_ root: URL, _ relative: String) throws -> URL {
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: output.path)
         files.append(["path": "exports/\(job.lastPathComponent)/\(name)", "durationSeconds": actualDuration,
                       "videoTracks": videoTracks.count, "audioTracks": audioTracks.count, "sha256": try checksum(output)])
-        try update(to, name)
+        try update(progress, name)
+        return output
+    }
+    // Places every span on one integer-frame timeline, mixes the selected
+    // sources and writes one continuous AAC track covering the full session,
+    // silence included. No AVFoundation edit list is involved.
+    func mixAudio(from: Float, to: Float) async throws -> URL {
+        let total = Int64((plan.durationSeconds * outputRate).rounded())
+        let tolerance = Int64((plan.jitterToleranceMs / 1000 * outputRate).rounded()) + 1
+        var streams: [SourceStream] = []
+        for source in Set(plan.audio.map { $0.source }).sorted() {
+            var placements: [Placement] = [], cursor: Int64 = 0
+            for part in plan.audio.filter({ $0.source == source }).sorted(by: { $0.spans[0].startSeconds < $1.spans[0].startSeconds }) {
+                let url = try sourceURL(root, part.path)
+                for span in part.spans {
+                    let start = Int64((span.startSeconds * outputRate).rounded())
+                    let frames = Int64((Double(span.frames) * outputRate / part.sampleRate).rounded())
+                    var trim: Int64 = 0
+                    if start < cursor {
+                        trim = cursor - start
+                        guard trim <= tolerance else { throw problem("Overlapping audio PTS require review") }
+                        adjustments.append(["source": part.path, "frameOffset": span.frameOffset, "leadingTrimSeconds": Double(trim) / outputRate])
+                    }
+                    guard frames > trim, Double(start + frames) / outputRate <= plan.durationSeconds + 0.002 else { throw problem("Invalid audio span") }
+                    placements.append(Placement(url: url, inputRate: part.sampleRate, frameOffset: span.frameOffset, frames: span.frames,
+                                                destinationStart: start, destinationFrames: frames, trim: trim))
+                    cursor = start + frames
+                }
+            }
+            streams.append(SourceStream(placements, limit: total, gain: plan.mixedAudioGainPerSource))
+        }
+        let temporary = partial("recording.m4a")
+        try? FileManager.default.removeItem(at: temporary)
+        let writer = try AVAssetWriter(outputURL: temporary, fileType: .m4a)
+        writer.shouldOptimizeForNetworkUse = true
+        let input = AVAssetWriterInput(mediaType: .audio, outputSettings: [AVFormatIDKey: kAudioFormatMPEG4AAC,
+            AVSampleRateKey: outputRate, AVNumberOfChannelsKey: 2, AVEncoderBitRateKey: 160_000])
+        input.expectsMediaDataInRealTime = false
+        writer.add(input)
+        var description = AudioStreamBasicDescription(mSampleRate: outputRate, mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked, mBytesPerPacket: 8, mFramesPerPacket: 1,
+            mBytesPerFrame: 8, mChannelsPerFrame: 2, mBitsPerChannel: 32, mReserved: 0)
+        var format: CMAudioFormatDescription?
+        guard CMAudioFormatDescriptionCreate(allocator: kCFAllocatorDefault, asbd: &description, layoutSize: 0, layout: nil,
+                magicCookieSize: 0, magicCookie: nil, extensions: nil, formatDescriptionOut: &format) == noErr, let format else { throw problem("Cannot describe mixed audio") }
+        guard writer.startWriting() else { throw writer.error ?? problem("Cannot start the audio writer") }
+        writer.startSession(atSourceTime: .zero)
+        let block = Int64(outputRate) * 2
+        var position: Int64 = 0
+        while position < total {
+            let count = Int(min(block, total - position))
+            var left = [Float](repeating: 0, count: count), right = [Float](repeating: 0, count: count)
+            for stream in streams { try stream.mix(into: &left, &right, at: position) }
+            var interleaved = [Float](repeating: 0, count: count * 2)
+            for frame in 0..<count {
+                interleaved[frame * 2] = min(1, max(-1, left[frame])); interleaved[frame * 2 + 1] = min(1, max(-1, right[frame]))
+            }
+            let bytes = count * 8
+            var data: CMBlockBuffer?
+            guard CMBlockBufferCreateWithMemoryBlock(allocator: kCFAllocatorDefault, memoryBlock: nil, blockLength: bytes,
+                    blockAllocator: kCFAllocatorDefault, customBlockSource: nil, offsetToData: 0, dataLength: bytes,
+                    flags: kCMBlockBufferAssureMemoryNowFlag, blockBufferOut: &data) == noErr, let data,
+                  interleaved.withUnsafeBytes({ CMBlockBufferReplaceDataBytes(with: $0.baseAddress!, blockBuffer: data, offsetIntoDestination: 0, dataLength: bytes) }) == noErr
+            else { throw problem("Cannot allocate mixed audio") }
+            var sample: CMSampleBuffer?
+            guard CMAudioSampleBufferCreateReadyWithPacketDescriptions(allocator: kCFAllocatorDefault, dataBuffer: data,
+                    formatDescription: format, sampleCount: count, presentationTimeStamp: CMTime(value: position, timescale: CMTimeScale(outputRate)),
+                    packetDescriptions: nil, sampleBufferOut: &sample) == noErr, let sample else { throw problem("Cannot package mixed audio") }
+            while !input.isReadyForMoreMediaData {
+                guard writer.status == .writing else { throw writer.error ?? problem("Cannot encode mixed audio") }
+                try await Task.sleep(nanoseconds: 5_000_000)
+            }
+            guard input.append(sample) else { throw writer.error ?? problem("Cannot encode mixed audio") }
+            position += Int64(count)
+            try update(from + Float(Double(position) / Double(total)) * (to - from) * 0.95, "Mixing audio")
+        }
+        input.markAsFinished()
+        writer.endSession(atSourceTime: CMTime(value: total, timescale: CMTimeScale(outputRate)))
+        await writer.finishWriting()
+        guard writer.status == .completed else { throw writer.error ?? problem("Cannot save mixed audio") }
+        return try await publish(temporary, as: "recording.m4a", type: .m4a, progress: to)
+    }
+    func exportVideo(_ composition: AVMutableComposition, videoComposition: AVMutableVideoComposition, from: Float, to: Float) async throws {
+        guard let session = AVAssetExportSession(asset: composition, presetName: AVAssetExportPresetHighestQuality) else { throw problem("Cannot create media export session") }
+        let temporary = partial("meeting.mp4")
+        session.shouldOptimizeForNetworkUse = true
+        session.videoComposition = videoComposition
+        session.timeRange = CMTimeRange(start: .zero, duration: time(plan.durationSeconds))
+        let progress = Task { [self] in
+            for await state in session.states(updateInterval: 0.5) {
+                if Task.isCancelled { break }
+                if case .exporting(let progress) = state { try? update(from + Float(progress.fractionCompleted) * (to - from), "meeting.mp4") }
+            }
+        }
+        defer { progress.cancel() }
+        try await session.export(to: temporary, as: .mp4)
+        _ = try await publish(temporary, as: "meeting.mp4", type: .mp4, progress: to)
     }
     func run() async throws {
         try update(0, "Preparing timeline")
         guard plan.durationSeconds > 0, plan.durationSeconds <= 86400,
               plan.audio.allSatisfy({ !$0.spans.isEmpty && $0.sampleRate >= 8000 && $0.sampleRate <= 384000 && $0.sampleRate.rounded() == $0.sampleRate }) else { throw problem("Invalid export plan") }
+        // The mixed track is both the audio-only file and the movie's sound,
+        // so the movie export never stitches hundreds of WAV edits.
+        let audioShare: Float = plan.video.isEmpty ? 1 : 0.25
+        let mixed = plan.audio.isEmpty ? nil : try await mixAudio(from: 0, to: audioShare)
+        if !plan.video.isEmpty { try await composeVideo(audio: mixed, from: plan.audio.isEmpty ? 0 : audioShare) }
+        try saveJSON(["schemaVersion": "meeting-export-report-1", "durationSeconds": plan.durationSeconds,
+                      "files": files, "jitterToleranceMs": plan.jitterToleranceMs, "leadingTrimAdjustments": adjustments,
+                      "audioSources": Array(Set(plan.audio.map { $0.source })).sorted(), "gainPerSource": plan.mixedAudioGainPerSource,
+                      "audioTimeline": "sample-aligned-\(Int(outputRate))hz",
+                      "gapPolicy": "preserve-time-black-video-silent-audio", "rawUnchanged": true], job.appendingPathComponent("export-report.json"))
+        state["status"] = "ready"; try update(1, "Saved")
+    }
+    func composeVideo(audio: URL?, from: Float) async throws {
         let composition = AVMutableComposition(), total = time(plan.durationSeconds)
         var instructions: [AVVideoCompositionInstructionProtocol] = []
         var canvas = CGSize.zero, lastVideoEnd = 0.0, lastVideoTime = CMTime.zero
@@ -145,101 +348,68 @@ func sourceURL(_ root: URL, _ relative: String) throws -> URL {
             instruction.layerInstructions = background.map { [AVMutableVideoCompositionLayerInstruction(assetTrack: $0)] } ?? []
             instructions.append(instruction)
         }
-        if !plan.video.isEmpty {
-            guard let track = composition.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid) else { throw problem("Cannot add gap track") }
-            let blackAsset = try await blackPlaceholder(placeholder)
-            guard let source = try await blackAsset.loadTracks(withMediaType: .video).first else { throw problem("Cannot read gap placeholder") }
+        guard let track = composition.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid) else { throw problem("Cannot add gap track") }
+        let blackAsset = try await blackPlaceholder(placeholder)
+        guard let blackSource = try await blackAsset.loadTracks(withMediaType: .video).first else { throw problem("Cannot read gap placeholder") }
+        let blackRange = try await blackSource.load(.timeRange)
+        try withExtendedLifetime(blackAsset) { try track.insertTimeRange(blackRange, of: blackSource, at: .zero) }
+        background = track
+        guard let destination = composition.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid) else { throw problem("Cannot add video track") }
+        destination.naturalTimeScale = 1_000_000_000
+        for (index, part) in plan.video.enumerated() {
+            try update(from + 0.02 * Float(index + 1) / Float(plan.video.count), "Preparing video")
+            let asset = AVURLAsset(url: try sourceURL(root, part.path))
+            guard let track = try await asset.loadTracks(withMediaType: .video).first else { throw problem("No video track in source") }
+            let sourceRange = try await track.load(.timeRange)
+            var start = part.startSeconds, skip = 0.0
+            if start < lastVideoEnd {
+                skip = lastVideoEnd - start
+                guard skip <= plan.jitterToleranceMs / 1000 + 0.00001 else { throw problem("Overlapping video PTS require review") }
+                adjustments.append(["source": part.path, "leadingTrimSeconds": skip]); start = lastVideoEnd
+            }
+            let duration = min(part.durationSeconds, sourceRange.duration.seconds) - skip
+            guard duration > 0 else { throw problem("Invalid video duration") }
+            // Adjacent instruction boundaries share exact rational values.
+            // Separately rounding (end - start) creates nanosecond gaps
+            // which AVFoundation rejects as an invalid composition.
+            let startTime = time(start), endTime = time(start + duration)
+            black(lastVideoTime, startTime)
+            try destination.insertTimeRange(CMTimeRange(start: CMTimeAdd(sourceRange.start, time(skip)), duration: CMTimeSubtract(endTime, startTime)), of: track, at: startTime)
+            let naturalSize = try await track.load(.naturalSize), preferred = try await track.load(.preferredTransform)
+            let bounds = CGRect(origin: .zero, size: naturalSize).applying(preferred)
+            let size = CGSize(width: abs(bounds.width), height: abs(bounds.height))
+            if canvas == .zero { canvas = CGSize(width: floor(size.width / 2) * 2, height: floor(size.height / 2) * 2) }
+            let scale = min(1, canvas.width / size.width, canvas.height / size.height)
+            let transform = preferred.concatenating(CGAffineTransform(translationX: -bounds.minX, y: -bounds.minY))
+                .concatenating(CGAffineTransform(scaleX: scale, y: scale))
+                .concatenating(CGAffineTransform(translationX: (canvas.width - size.width * scale) / 2, y: (canvas.height - size.height * scale) / 2))
+            let layer = AVMutableVideoCompositionLayerInstruction(assetTrack: destination); layer.setTransform(transform, at: time(start))
+            let instruction = AVMutableVideoCompositionInstruction()
+            instruction.timeRange = CMTimeRange(start: startTime, end: endTime)
+            instruction.backgroundColor = CGColor(gray: 0, alpha: 1); instruction.layerInstructions = [layer]
+            instructions.append(instruction); lastVideoEnd = start + duration; lastVideoTime = endTime
+        }
+        black(lastVideoTime, total)
+        // The audio track can outlive the last captured frame. Instructions
+        // alone do not extend a composition track: without an empty tail,
+        // AVFoundation stops emitting video and players freeze the last frame.
+        if lastVideoTime < total {
+            destination.insertEmptyTimeRange(CMTimeRange(start: lastVideoTime, end: total))
+        }
+        // One edit of the already mixed, already gap-filled track.
+        let mixedAsset = audio.map { AVURLAsset(url: $0) }
+        if let mixedAsset {
+            guard let source = try await mixedAsset.loadTracks(withMediaType: .audio).first,
+                  let destination = composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) else { throw problem("Cannot add audio track") }
             let range = try await source.load(.timeRange)
-            try withExtendedLifetime(blackAsset) { try track.insertTimeRange(range, of: source, at: .zero) }
-            background = track
-            guard let destination = composition.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid) else { throw problem("Cannot add video track") }
-            destination.naturalTimeScale = 1_000_000_000
-            for part in plan.video {
-                let asset = AVURLAsset(url: try sourceURL(root, part.path))
-                guard let track = try await asset.loadTracks(withMediaType: .video).first else { throw problem("No video track in source") }
-                let sourceRange = try await track.load(.timeRange)
-                var start = part.startSeconds, skip = 0.0
-                if start < lastVideoEnd {
-                    skip = lastVideoEnd - start
-                    guard skip <= plan.jitterToleranceMs / 1000 + 0.00001 else { throw problem("Overlapping video PTS require review") }
-                    adjustments.append(["source": part.path, "leadingTrimSeconds": skip]); start = lastVideoEnd
-                }
-                let duration = min(part.durationSeconds, sourceRange.duration.seconds) - skip
-                guard duration > 0 else { throw problem("Invalid video duration") }
-                // Adjacent instruction boundaries share exact rational values.
-                // Separately rounding (end - start) creates nanosecond gaps
-                // which AVFoundation rejects as an invalid composition.
-                let startTime = time(start), endTime = time(start + duration)
-                black(lastVideoTime, startTime)
-                try destination.insertTimeRange(CMTimeRange(start: CMTimeAdd(sourceRange.start, time(skip)), duration: CMTimeSubtract(endTime, startTime)), of: track, at: startTime)
-                let naturalSize = try await track.load(.naturalSize), preferred = try await track.load(.preferredTransform)
-                let bounds = CGRect(origin: .zero, size: naturalSize).applying(preferred)
-                let size = CGSize(width: abs(bounds.width), height: abs(bounds.height))
-                if canvas == .zero { canvas = CGSize(width: floor(size.width / 2) * 2, height: floor(size.height / 2) * 2) }
-                let scale = min(1, canvas.width / size.width, canvas.height / size.height)
-                let transform = preferred.concatenating(CGAffineTransform(translationX: -bounds.minX, y: -bounds.minY))
-                    .concatenating(CGAffineTransform(scaleX: scale, y: scale))
-                    .concatenating(CGAffineTransform(translationX: (canvas.width - size.width * scale) / 2, y: (canvas.height - size.height * scale) / 2))
-                let layer = AVMutableVideoCompositionLayerInstruction(assetTrack: destination); layer.setTransform(transform, at: time(start))
-                let instruction = AVMutableVideoCompositionInstruction()
-                instruction.timeRange = CMTimeRange(start: startTime, end: endTime)
-                instruction.backgroundColor = CGColor(gray: 0, alpha: 1); instruction.layerInstructions = [layer]
-                instructions.append(instruction); lastVideoEnd = start + duration; lastVideoTime = endTime
-            }
-            black(lastVideoTime, total)
-            // The audio track can outlive the last captured frame. Instructions
-            // alone do not extend a composition track: without an empty tail,
-            // AVFoundation stops emitting video and players freeze the last frame.
-            if lastVideoTime < total {
-                destination.insertEmptyTimeRange(CMTimeRange(start: lastVideoTime, end: total))
-            }
+            try destination.insertTimeRange(CMTimeRange(start: range.start, duration: CMTimeMinimum(range.duration, total)), of: source, at: .zero)
         }
-        let mix = AVMutableAudioMix(); var inputParameters: [AVAudioMixInputParameters] = []
-        for source in Set(plan.audio.map { $0.source }).sorted() {
-            guard let destination = composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) else { throw problem("Cannot add audio track") }
-            destination.naturalTimeScale = 1_000_000_000
-            var end = 0.0
-            for part in plan.audio.filter({ $0.source == source }).sorted(by: { $0.spans[0].startSeconds < $1.spans[0].startSeconds }) {
-                let asset = AVURLAsset(url: try sourceURL(root, part.path))
-                guard let track = try await asset.loadTracks(withMediaType: .audio).first else { throw problem("No audio track in source") }
-                let sourceRange = try await track.load(.timeRange)
-                for span in part.spans {
-                    var start = span.startSeconds, skip = 0.0
-                    if start < end {
-                        skip = end - start
-                        guard skip <= plan.jitterToleranceMs / 1000 + 0.00001 else { throw problem("Overlapping audio PTS require review") }
-                        adjustments.append(["source": part.path, "frameOffset": span.frameOffset, "leadingTrimSeconds": skip]); start = end
-                    }
-                    let duration = Double(span.frames) / part.sampleRate - skip
-                    guard duration > 0, start + duration <= plan.durationSeconds + 0.002 else { throw problem("Invalid audio span") }
-                    let offset = CMTime(value: span.frameOffset, timescale: CMTimeScale(part.sampleRate))
-                    let inputStart = CMTimeAdd(sourceRange.start, CMTimeAdd(offset, time(skip)))
-                    guard inputStart.seconds + duration <= sourceRange.end.seconds + 0.00001 else { throw problem("Audio PTS refers beyond stored samples") }
-                    try destination.insertTimeRange(CMTimeRange(start: inputStart, duration: time(duration)), of: track, at: time(start))
-                    end = start + duration
-                }
-            }
-            if end < plan.durationSeconds { destination.insertEmptyTimeRange(CMTimeRange(start: time(end), duration: time(plan.durationSeconds - end))) }
-            let params = AVMutableAudioMixInputParameters(track: destination); params.setVolume(plan.mixedAudioGainPerSource, at: .zero); inputParameters.append(params)
-        }
-        mix.inputParameters = inputParameters
         if composition.duration < total { composition.insertEmptyTimeRange(CMTimeRange(start: composition.duration, duration: CMTimeSubtract(total, composition.duration))) }
-        if !plan.video.isEmpty {
-            let video = AVMutableVideoComposition(); video.renderSize = canvas; video.frameDuration = CMTime(value: 1, timescale: 30); video.instructions = instructions
-            guard video.isValid(for: try await composition.load(.tracks), assetDuration: total,
-                                timeRange: CMTimeRange(start: .zero, duration: total), validationDelegate: nil) else { throw problem("Video composition timeline is invalid") }
-            try await export(composition, preset: AVAssetExportPresetHighestQuality, name: "meeting.mp4", type: .mp4,
-                             videoComposition: video, audioMix: mix, from: 0, to: plan.audio.isEmpty ? 1 : 0.8)
-        }
-        if !plan.audio.isEmpty {
-            try await export(composition, preset: AVAssetExportPresetAppleM4A, name: "recording.m4a", type: .m4a,
-                             videoComposition: nil, audioMix: mix, from: plan.video.isEmpty ? 0 : 0.8, to: 1)
-        }
-        try saveJSON(["schemaVersion": "meeting-export-report-1", "durationSeconds": plan.durationSeconds,
-                      "files": files, "jitterToleranceMs": plan.jitterToleranceMs, "leadingTrimAdjustments": adjustments,
-                      "audioSources": Array(Set(plan.audio.map { $0.source })).sorted(), "gainPerSource": plan.mixedAudioGainPerSource,
-                      "gapPolicy": "preserve-time-black-video-silent-audio", "rawUnchanged": true], job.appendingPathComponent("export-report.json"))
-        state["status"] = "ready"; try update(1, "Saved")
+        let video = AVMutableVideoComposition(); video.renderSize = canvas; video.frameDuration = CMTime(value: 1, timescale: 30); video.instructions = instructions
+        guard video.isValid(for: try await composition.load(.tracks), assetDuration: total,
+                            timeRange: CMTimeRange(start: .zero, duration: total), validationDelegate: nil) else { throw problem("Video composition timeline is invalid") }
+        defer { withExtendedLifetime(mixedAsset) {} }
+        try await exportVideo(composition, videoComposition: video, from: from + 0.02, to: 1)
     }
 }
 @main struct Main {
