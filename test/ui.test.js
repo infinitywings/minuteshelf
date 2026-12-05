@@ -22,7 +22,7 @@ class Element {
   contains(node) { return node === this || this.children.some(child => child.contains?.(node)); }
   pause() { const playing = !this.paused; this.paused = true; if (playing) this.onpause?.(); }
   async play() { this.paused = false; this.playCount++; await this.onplay?.(); }
-  load() { this.onloadedmetadata?.(); }
+  load() { this.readyState = 4; this.onloadedmetadata?.(); this.onloadeddata?.(); }
   removeAttribute(key) { delete this.attrs[key]; }
   setAttribute(key, value) { this.attrs[key] = String(value); }
   getAttribute(key) { return this.attrs[key] ?? null; }
@@ -87,7 +87,9 @@ function harness(handler = () => { throw new Error('Unexpected request'); }, { n
   // Run the actual controller and event handlers, excluding its network bootstrap.
   vm.runInContext(source.slice(0, source.lastIndexOf('(async () =>')), context);
   const run = code => vm.runInContext(code, context);
-  return { get, run, timers, document, window, nativeMessages, advance(ms) { clock += ms; const audio = get('meeting-audio'); if (!audio.paused && !audio.stalled) audio.currentTime += ms/1000; }, dispatch(name, event) { for (const handler of listeners.get(name) || []) handler(event); }, load(value) { context.fixture = value; run('selected = fixture.manifest.id; renderMeeting(fixture, true); setMeetingLoading(false);'); } };
+  return { get, run, timers, document, window, nativeMessages, advance(ms) { clock += ms; const audio = get('meeting-audio'); if (!audio.paused && !audio.stalled) audio.currentTime += ms/1000;
+    // A playing picture with data advances at its own rate, like a decoder.
+    for (const id of ['video','video-next']) { const video = get(id); if (!video.paused && !video.seeking && video.readyState >= 3) { const step = ms / 1000 * (video.playbackRate || 1); if (video.advanceTime) video.advanceTime(step); else video.currentTime += step; } } }, dispatch(name, event) { for (const handler of listeners.get(name) || []) handler(event); }, load(value) { context.fixture = value; run('selected = fixture.manifest.id; renderMeeting(fixture, true); setMeetingLoading(false);'); } };
 }
 const tick = () => new Promise(resolve => setImmediate(resolve));
 
@@ -1020,6 +1022,49 @@ function sessionPlaybackMeeting(ui, { videoRanges = [[0, 2], [2, 4], [10, 12]], 
   ui.get('video').duration = 2; ui.load(value); return value;
 }
 const fullSessionAudio = [{ pts:{ seconds:100 }, frames:50856, frameOffset:0 }];
+
+// Counts assignments to an element's currentTime, the way a seek is issued.
+function countSeeks(element) {
+  let value = element.currentTime; const seeks = [];
+  Object.defineProperty(element, 'currentTime', { get:() => value, set:next => { seeks.push(next); value = next; }, configurable:true });
+  element.advanceTime = step => { value += step; };
+  return seeks;
+}
+async function playingOneClip(ui) {
+  sessionPlaybackMeeting(ui, { videoRanges:[[0, 30]] }); ui.get('video').duration = 30;
+  await ui.get('play-session').click(); ui.advance(150); await ui.run('updateSessionPlayback()');
+  return ui.get('video');
+}
+
+test('a picture that is still seeking or buffering is never sought again', async () => {
+  const ui = harness(() => fullSessionAudio), video = await playingOneClip(ui), seeks = countSeeks(video);
+  // A slow start: the picture is far behind and its seek has not finished.
+  ui.advance(2000); video.currentTime = 0; seeks.length = 0; await ui.run('updateSessionPlayback()');
+  assert.equal(seeks.length, 1, 'a large offset is corrected by one seek');
+  video.seeking = true;
+  for (let i = 0; i < 10; i++) { ui.advance(150); await ui.run('updateSessionPlayback()'); }
+  assert.equal(seeks.length, 1, 'no new seek while one is pending');
+  video.seeking = false; video.readyState = 2;
+  for (let i = 0; i < 5; i++) { ui.advance(150); await ui.run('updateSessionPlayback()'); }
+  assert.equal(seeks.length, 1, 'no seek while the picture has too little data to play');
+});
+
+test('small picture drift is steered with the playback rate, large drift with one seek', async () => {
+  const ui = harness(() => fullSessionAudio), video = await playingOneClip(ui), seeks = countSeeks(video);
+  const audio = ui.get('meeting-audio');
+  video.currentTime = audio.currentTime - .3; seeks.length = 0;
+  await ui.run('updateSessionPlayback()');
+  assert.equal(seeks.length, 0, 'a 0.3 s lag is not a seek');
+  assert.ok(video.playbackRate > 1, 'a lagging picture speeds up');
+  for (let i = 0; i < 40; i++) { ui.advance(150); await ui.run('updateSessionPlayback()'); }
+  assert.ok(Math.abs(video.currentTime - audio.currentTime) < .05, 'the picture converges on the audio clock');
+  assert.equal(video.playbackRate, 1); assert.equal(seeks.length, 0);
+  video.currentTime = audio.currentTime + .2; seeks.length = 0; await ui.run('updateSessionPlayback()');
+  assert.ok(video.playbackRate < 1, 'a leading picture slows down');
+  video.currentTime = audio.currentTime + 3; seeks.length = 0; await ui.run('updateSessionPlayback()');
+  assert.equal(seeks.length, 1); assert.equal(video.playbackRate, 1);
+  ui.run('pauseRawPlayback()'); assert.equal(video.playbackRate, 1);
+});
 
 test('playback polling derives the segment list once per manifest, not on every tick', async () => {
   const ui = harness(() => fullSessionAudio), value = sessionPlaybackMeeting(ui);

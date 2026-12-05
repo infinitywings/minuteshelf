@@ -576,7 +576,7 @@ async function commitTimelineGesture(source = 'change') {
 function pauseRawPlayback() {
   playbackRevision++;
   rawPosition = sessionPosition(); rawPlaying = false;
-  $('video').pause(); pauseAudio(); renderSessionPosition();
+  $('video').pause(); setPictureRate($('video'), 1); pauseAudio(); renderSessionPosition();
 }
 const clockText = n => { n = Math.max(0, Math.round(n || 0)); return `${Math.floor(n / 60)}:${(n % 60).toString().padStart(2, '0')}`; };
 // Seconds of the meeting covered by each recorded source's committed segments.
@@ -779,6 +779,23 @@ function playRawVideo() {
     if (id === selected && revision === videoLoadRevision && epoch === playbackRevision && playbackGroup === 'raw' && rawPlaying) { videoLoadError = sourceClip?.file; showMessage(`The picture could not play. Meeting audio continues. ${error.message}`); }
   });
 }
+const SEEK_DRIFT = .5, RATE_DRIFT = .03;
+function setPictureRate(video, rate) { if (Math.abs((video.playbackRate || 1) - rate) >= .01) video.playbackRate = rate; }
+// Follow the meeting clock without fighting the decoder: wait out a pending
+// seek or a short buffer, steer small offsets with the playback rate (the
+// picture is muted), and seek only when the picture is far off.
+function followClock(video, target) {
+  if (!rawPlaying) {
+    setPictureRate(video, 1);
+    if (!video.seeking && Math.abs(video.currentTime - target) > .02) video.currentTime = target;
+    return;
+  }
+  if (video.seeking || video.readyState < 3) return;
+  const drift = video.currentTime - target;
+  if (Math.abs(drift) > SEEK_DRIFT) { setPictureRate(video, 1); video.currentTime = target; return; }
+  setPictureRate(video, Math.abs(drift) < RATE_DRIFT ? 1 : Math.round(100 * Math.min(1.25, Math.max(.75, 1 - drift / 2))) / 100);
+  if (video.paused && !video.ended) playRawVideo();
+}
 // The meeting clock, rather than a two-second video file, owns playback time.
 // A missing picture leaves audio on its original PTS timeline.
 function updateSessionVideo() {
@@ -798,8 +815,7 @@ function updateSessionVideo() {
   if (sourceClip?.file !== clip.file) loadVideo(clip);
   else if (!switching) {
     const offset = global - clip.startPTS.seconds;
-    if (Math.abs(video.currentTime - offset) > .25) video.currentTime = Math.min(offset, Number.isFinite(video.duration) ? Math.max(0, video.duration - .01) : offset);
-    if (rawPlaying && video.paused && !video.ended) playRawVideo();
+    followClock(video, Math.min(offset, Number.isFinite(video.duration) ? Math.max(0, video.duration - .01) : offset));
   }
 }
 async function updateSessionPlayback() {
