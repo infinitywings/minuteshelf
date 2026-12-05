@@ -248,7 +248,7 @@ function sleeperExports(t, f) {
   // Real processes named like the worker, so liveness checks behave as in use.
   const binary = path.join(f.root, 'archive-export'); fs.copyFileSync('/bin/sleep', binary); fs.chmodSync(binary, 0o700);
   const children = [];
-  t.after(() => { for (const child of children) try { process.kill(child.pid, 'SIGKILL'); } catch {} });
+  t.after(() => { for (const child of children) { child.removeAllListeners('close'); try { process.kill(child.pid, 'SIGKILL'); } catch {} } });
   const exports = new MediaExports(f.archives, f.artifacts, { binary, killGraceMs: 50,
     spawnWorker: (file, args, options) => { const child = spawn(binary, ['30'], options); children.push(child); return child; } });
   return { exports, children };
@@ -260,4 +260,47 @@ test('retrying playback preparation replaces a running job with a new one', asyn
   assert.equal(retried.status, 'preparing'); assert.notEqual(retried.jobId, first.jobId);
   assert.equal(exports.jobs(f.m.id).find(j => j.id === first.jobId).status, 'cancelled');
   await new Promise(resolve => setTimeout(resolve, 100));
+});
+function withAudio(archives, m) {
+  const raw = archives.raw(m.id);
+  m.status = 'recorded'; m.durationSeconds = 10; m.timeline = { originPTS: { seconds: 0 } };
+  m.segments = ['system', 'microphone'].map(kind => {
+    const file = kind + '-000001.wav', index = kind + '-000001.pts.jsonl';
+    fs.writeFileSync(path.join(raw, file), 'synthetic audio bytes');
+    fs.writeFileSync(path.join(raw, index), JSON.stringify({ pts: { seconds: 0 }, frameOffset: 0, frames: 480000 }) + '\n');
+    return { kind, file, index, sampleRate: 48000, frames: 480000, startPTS: { seconds: 0 }, endPTS: { seconds: 10 } };
+  });
+  archives.save(m); return m;
+}
+function twoMeetings(t) {
+  const f = fixture(t), a = withAudio(f.archives, f.m);
+  const b = withAudio(f.archives, f.archives.create({ window: { id: 2, app: 'Synthetic', title: 'Second' }, microphone: false, systemAudio: true }, defaults.recording, 'Second'));
+  f.archives.refresh = id => ({ [a.id]: a, [b.id]: b })[id];
+  return { ...f, a, b, ...sleeperExports(t, f) };
+}
+test('a job for another meeting waits in a queue instead of being refused, then starts', async t => {
+  const f = twoMeetings(t), { exports } = f;
+  const first = exports.playback(f.a.id, { create: true });
+  const second = exports.playback(f.b.id, { create: true });
+  assert.equal(second.status, 'preparing', 'Meeting B is queued, not blocked');
+  const exported = exports.start(f.b.id);
+  assert.equal(exported.status, 'queued');
+  const waiting = exports.jobs(f.b.id);
+  assert.deepEqual(waiting.map(j => j.status).sort(), ['queued', 'queued'], 'Waiting jobs are not mistaken for interrupted ones');
+  assert.equal(waiting.every(j => !j.pid), true, 'Only one worker runs at a time');
+  assert.equal(exports.playback(f.b.id).queued, true);
+  const running = exports.jobs(f.a.id).find(j => j.id === first.jobId), worker = f.children[0];
+  worker.ref(); const exited = new Promise(resolve => worker.once('close', resolve));
+  process.kill(running.pid, 'SIGKILL'); await exited;
+  const started = exports.jobs(f.b.id).filter(j => j.pid);
+  assert.equal(started.length, 1, 'The next job starts once the running one ends');
+  assert.equal(started[0].id, second.jobId, 'Jobs start in the order they were requested');
+});
+test('a new recording pre-empts running and waiting jobs alike', async t => {
+  const f = twoMeetings(t), { exports } = f;
+  exports.playback(f.a.id, { create: true }); exports.playback(f.b.id, { create: true });
+  exports.cancelForRecording();
+  assert.deepEqual([...exports.jobs(f.a.id), ...exports.jobs(f.b.id)].map(j => j.status), ['interrupted', 'interrupted']);
+  await new Promise(resolve => setTimeout(resolve, 100));
+  assert.equal(f.children.length, 1, 'Nothing waiting starts after pre-emption');
 });

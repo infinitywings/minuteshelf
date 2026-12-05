@@ -572,7 +572,7 @@ function renderMeeting(value, initial) {
   current = value; const m = value.manifest;
   showView('meeting'); $('heading').textContent = m.title;
   const active = ['recording','paused'].includes(m.status), live = active || m.status === 'finalizing';
-  $('export-media').disabled = live || m.status === 'starting' || artifactState?.exports.some(e => ['processing','queued'].includes(e.status));
+  $('export-media').disabled = live || m.status === 'starting' || artifactState?.exports.some(e => e.purpose !== 'playback' && ['processing','queued'].includes(e.status));
   $('state').textContent = stateNames[m.status] || m.status;
   const project = localProjects.find(p => p.id === value.projectId);
   $('meeting-date').textContent = new Date(m.createdAt).toLocaleString('en-US', {month:'long',day:'numeric',hour:'2-digit',minute:'2-digit'});
@@ -647,8 +647,9 @@ function renderPlaybackState() {
     blocked:'Playback preparation is waiting.'
   };
   const pictureOnly = !['ready','video-only','recording'].includes(state) && canPlayMeeting() ? ' You can play the picture without audio meanwhile.' : '';
-  $('playback-state').textContent = (labels[state] || 'Preparing playback…')
-    + (state === 'preparing' ? ` ${Math.round((meetingPlayback.progress || 0) * 100)}%` : '')
+  const waiting = state === 'preparing' && meetingPlayback.queued;
+  $('playback-state').textContent = (waiting ? 'Waiting for another export or playback preparation to finish.' : labels[state] || 'Preparing playback…')
+    + (state === 'preparing' && !waiting ? ` ${Math.round((meetingPlayback.progress || 0) * 100)}%` : '')
     + (meetingPlayback?.error ? ` ${meetingPlayback.error}` : '') + pictureOnly;
   $('playback-prepare').hidden = !['missing','failed','interrupted','cancelled','blocked','preparing'].includes(state);
   $('playback-prepare').textContent = state === 'missing' ? 'Prepare playback' : 'Retry preparation';
@@ -872,13 +873,15 @@ async function loadArtifacts(id = selected, revision = meetingLoadRevision) {
   renderExports(data.exports);
 }
 function renderExports(jobs) {
-  if (current) $('export-media').disabled = ['starting','recording','paused','finalizing'].includes(current.manifest.status) || jobs.some(e => ['processing','queued'].includes(e.status));
+  // Playback preparation is not an export; it waits in the same queue.
+  const userJobs = jobs.filter(job => job.purpose !== 'playback');
+  if (current) $('export-media').disabled = ['starting','recording','paused','finalizing'].includes(current.manifest.status) || userJobs.some(e => ['processing','queued'].includes(e.status));
   if (artifactState) artifactState.exports = jobs;
   exportSignature = JSON.stringify(jobs.map(j => [j.id, j.status, j.files?.length]));
-  const latest = jobs[0];
-  const labels = { queued:'Starting export', processing:'Merging', ready:'Saved', failed:'Export failed', interrupted:'Export interrupted. Try again.', cancelled:'Export cancelled' };
+  const latest = userJobs[0];
+  const labels = { queued:latest?.pid ? 'Starting export' : 'Waiting for another job to finish', processing:'Merging', ready:'Saved', failed:'Export failed', interrupted:'Export interrupted. Try again.', cancelled:'Export cancelled' };
   $('export-state').textContent = latest ? `${labels[latest.status] || latest.status}${latest.status === 'processing' ? ` · ${Math.round((latest.progress || 0) * 100)}%` : ''}${latest.error ? ` · ${latest.error}` : ''}` : 'No merged export yet';
-  const running = jobs.find(job => ['queued','processing'].includes(job.status) && job.purpose !== 'playback');
+  const running = userJobs.find(job => ['queued','processing'].includes(job.status));
   $('export-cancel').hidden = !running; $('export-cancel').dataset.job = running?.id || '';
   const exportedFiles = jobs.flatMap(job => (job.files || []).filter(item => artifactState?.entries.some(e => e.path === item.path)).map(item => [item.path, job.createdAt]));
   updateList('export-files', [selected, exportedFiles], root => {

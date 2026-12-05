@@ -1362,3 +1362,12 @@ test('a running export offers Cancel', async () => {
   ui.run(`renderExports([{ id:'job-9', status:'cancelled', createdAt:'2026-10-04T12:00:00Z' }])`);
   assert.equal(ui.get('export-cancel').hidden, true); assert.match(ui.get('export-state').textContent, /cancelled/);
 });
+
+test('a preparation waiting behind another job says so and can still be cancelled', async () => {
+  const ui = harness(undefined, { playback:() => ({ status:'preparing', queued:true, jobId:'job-3', progress:0 }) });
+  sessionPlaybackMeeting(ui); await ui.run('ensureMeetingPlayback(true)');
+  assert.match(ui.get('playback-state').textContent, /Waiting for another export or playback preparation to finish/);
+  assert.equal(ui.get('playback-cancel').hidden, false); assert.equal(ui.get('play-session').disabled, false);
+  ui.run(`artifactState = { entries:[], exports:[] }; renderExports([{ id:'job-4', status:'queued', createdAt:'2026-10-04T12:00:00Z' }])`);
+  assert.match(ui.get('export-state').textContent, /Waiting for another job to finish/);
+});

@@ -86,7 +86,9 @@ class MediaExports {
     stallMs = STALL_MS, killGraceMs = KILL_GRACE_MS } = {}) {
     this.archives = archives; this.artifacts = artifacts; this.binary = binary; this.spawnWorker = spawnWorker;
     this.stallMs = stallMs; this.killGraceMs = killGraceMs;
-    this.inFlight = new Set();
+    // One worker runs at a time; it shares the media encoders and disk with
+    // every other. Later requests wait here, in order, instead of failing.
+    this.waiting = []; this.running = null; this.retryTimer = null;
   }
   jobs(id) {
     this.archives.manifest(id);
@@ -100,6 +102,7 @@ class MediaExports {
     return fs.readdirSync(root).filter(id => /^[a-f0-9-]{36}$/.test(id)).map(jobId => {
       const file = path.join(root, jobId, 'export-status.json'), state = readJSON(file);
       if (!state) return null;
+      if (state.status === 'queued' && !state.pid && this.waiting.some(item => item.jobId === state.id)) return state;
       if (RUNNING.includes(state.status) && !workerLive(state)) {
         // The independent worker can commit its terminal status and exit
         // between our initial read and the PID check. Preserve that commit.
@@ -135,18 +138,18 @@ class MediaExports {
     }
     // Retry replaces a job that is still running, e.g. one the user judges stuck.
     if (job && RUNNING.includes(job.status) && retry && create) this.terminate(id, job, { status: 'cancelled', reason: 'cancelled', error: 'Replaced by a new attempt.' });
-    else if (job && RUNNING.includes(job.status)) return { status: 'preparing', revision, jobId: job.id, progress: job.progress || 0 };
+    else if (job && RUNNING.includes(job.status)) return { status: 'preparing', revision, jobId: job.id, progress: job.progress || 0, ...(job.pid ? {} : { queued: true }) };
     if (create) {
       try {
         const started = this.start(id, { audioOnly: true, purpose: 'playback', inputRevision: revision });
-        return { status: 'preparing', revision, jobId: started.id, progress: 0 };
+        return { status: 'preparing', revision, jobId: started.id, progress: 0, ...(started.pid ? {} : { queued: true }) };
       } catch (error) { if (error.statusCode === 409) return { status: 'blocked', error: error.message }; throw error; }
     }
     return { status: job?.status === 'ready' ? 'missing' : job?.status || 'missing', revision, error: job?.error };
   }
   start(id, options = {}) {
     if (!fs.existsSync(this.binary)) throw fail('Build the media export helper with npm run build:native first.');
-    if (this.archives.active().length || this.inFlight.size || this.active().length) throw fail('A recording or media export is running. Try again later.', 409);
+    if (this.archives.active().length) throw fail('A recording is in progress. Export after it is saved.', 409);
     const plan = exportPlan(this.archives, id, options), root = this.artifacts.ensure(id), jobId = crypto.randomUUID();
     // A playback cache merges every captured audio source once, retaining PTS
     // gaps. It never waits for full-resolution video re-encoding.
@@ -157,19 +160,44 @@ class MediaExports {
     const state = { id: jobId, meetingId: id, createdAt, status: 'queued', progress: 0, files: [],
       ...(options.purpose === 'playback' ? { purpose: 'playback', inputRevision: options.inputRevision } : {}) };
     atomicWrite(stateFile, JSON.stringify(state, null, 2));
+    this.waiting.push({ meetingId: id, jobId });
+    this.pump();
+    return readJSON(stateFile, state);
+  }
+  statusFile(meetingId, jobId) { return path.join(this.archives.dir(meetingId), 'exports', jobId, 'export-status.json'); }
+  // Starts the oldest waiting job when nothing else runs. A recording keeps
+  // everything waiting; a worker left by an earlier server is waited out.
+  pump() {
+    if (this.running || !this.waiting.length || this.archives.active().length) return;
+    if (this.active().length) {
+      this.retryTimer ||= setTimeout(() => { this.retryTimer = null; this.pump(); }, 2000).unref();
+      return;
+    }
+    while (this.waiting.length) {
+      const { meetingId, jobId } = this.waiting.shift(), state = readJSON(this.statusFile(meetingId, jobId));
+      if (state?.status === 'queued' && !state.pid) return this.launch(meetingId, state);
+    }
+  }
+  launch(meetingId, state) {
+    const stateFile = this.statusFile(meetingId, state.id), directory = path.dirname(stateFile);
     const log = fs.openSync(path.join(directory, 'worker.log'), 'a', 0o600);
+    const finished = () => { if (this.running?.jobId === state.id) { this.running = null; this.pump(); } };
     try {
-      const child = this.spawnWorker(this.binary, ['--archive', root, '--job', jobId], { detached: true, stdio: ['ignore', log, log] });
-      this.inFlight.add(id);
+      const child = this.spawnWorker(this.binary, ['--archive', this.archives.dir(meetingId), '--job', state.id], { detached: true, stdio: ['ignore', log, log] });
+      this.running = { meetingId, jobId: state.id };
       state.pid = child.pid; state.startedAt = new Date().toISOString(); atomicWrite(stateFile, JSON.stringify(state, null, 2));
-      child.on('error', error => { const latest = readJSON(stateFile, state); latest.status = 'failed'; latest.error = error.message; atomicWrite(stateFile, JSON.stringify(latest, null, 2)); });
+      child.on('error', error => {
+        const latest = readJSON(stateFile, state);
+        if (RUNNING.includes(latest.status)) { latest.status = 'failed'; latest.error = error.message; atomicWrite(stateFile, JSON.stringify(latest, null, 2)); }
+        finished();
+      });
       child.on('close', code => {
         try {
           const latest = readJSON(stateFile, state);
-          if (['queued', 'processing'].includes(latest.status)) { latest.status = 'interrupted'; latest.error = `Export did not complete (exit ${code}); the originals are preserved.`; atomicWrite(stateFile, JSON.stringify(latest, null, 2)); }
-        } finally { this.inFlight.delete(id); }
+          if (RUNNING.includes(latest.status)) { latest.status = 'interrupted'; latest.error = `Export did not complete (exit ${code}); the originals are preserved.`; atomicWrite(stateFile, JSON.stringify(latest, null, 2)); }
+        } finally { finished(); }
       });
-      child.unref(); return state;
+      child.unref();
     } finally { fs.closeSync(log); }
   }
   // Records the verdict first, then stops the worker's whole process group.
@@ -179,7 +207,7 @@ class MediaExports {
     const file = path.join(this.archives.dir(meetingId), 'exports', job.id, 'export-status.json');
     const final = { ...(readJSON(file) || job), ...verdict, updatedAt: new Date().toISOString() };
     atomicWrite(file, JSON.stringify(final, null, 2));
-    this.inFlight.delete(meetingId);
+    this.waiting = this.waiting.filter(item => item.jobId !== job.id);
     if (job.pid) {
       const signal = name => { try { process.kill(-job.pid, name); } catch { try { process.kill(job.pid, name); } catch {} } };
       const named = workerLive(job);
@@ -199,6 +227,11 @@ class MediaExports {
     return this.terminate(id, job, { status: 'cancelled', reason: 'cancelled', error: 'Cancelled.' });
   }
   cancelForRecording() {
+    for (const { meetingId, jobId } of [...this.waiting]) {
+      const job = readJSON(this.statusFile(meetingId, jobId));
+      if (job) this.terminate(meetingId, job, { status: 'interrupted', reason: 'recording', error: 'Export stopped to prioritize a new recording. You can export again later.' });
+    }
+    this.waiting = [];
     for (const { meetingId, job } of this.active()) {
       this.terminate(meetingId, job, { status: 'interrupted', reason: 'recording', error: 'Export stopped to prioritize a new recording. You can export again later.' });
     }
