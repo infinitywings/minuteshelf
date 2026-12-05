@@ -146,7 +146,7 @@ struct Options {
         if command == "open-settings" && !["screen", "microphone"].contains(permission) { throw failure("Use --permission screen or --permission microphone") }
         if ["record", "preview"].contains(command) && windowID == 0 && displayID == 0 { throw failure("An explicit window or display is required") }
         if fixtureScenario != "normal" && (command != "fixture" || !["clock-reorder", "frame-gaps", "frame-health", "capture-diagnostics", "zero-pts-stop",
-            "video-stream-error", "video-target-gone", "audio-stream-error", "audio-stream-lost", "commit-backlog", "callback-silence"].contains(fixtureScenario)) { throw failure("Invalid synthetic fixture scenario") }
+            "video-stream-error", "video-target-gone", "audio-stream-error", "audio-stream-lost", "commit-backlog", "callback-silence", "media-queue-hang"].contains(fixtureScenario)) { throw failure("Invalid synthetic fixture scenario") }
     }
 }
 
@@ -284,6 +284,16 @@ final class ArchiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     let options: Options
     let directory: URL
     let queue = DispatchQueue(label: "meeting.archive.media")
+    let controlQueue = DispatchQueue(label: "meeting.archive.control")
+    // Guards the five fields below, shared by the media and control queues.
+    let controlLock = NSLock()
+    var latestStatus: [String: Any] = [:]
+    var statusRefreshedAt: CMTime?
+    var statusRequested = false
+    var stopWatchdogArmed = false
+    var finalStatusWritten = false
+    var commandsInFlight: Set<String> = [] // controlQueue only
+    var stopTimeout: Double { fixtureMode ? 5 : 15 }
     let finishing = DispatchGroup()
     var videoStream: SCStream?
     var audioStream: SCStream?
@@ -603,34 +613,99 @@ final class ArchiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
             diagnosticWriteFailed = true
         }
     }
+    // Heartbeat, control commands and signals run on controlQueue, so they
+    // still run, and Stop still ends the process, while the media queue is
+    // blocked (for example by a writer that never finishes).
     func installControls() {
         // Private, atomic file IPC remains available if the Node parent exits.
-        heartbeat = DispatchSource.makeTimerSource(queue: queue)
+        heartbeat = DispatchSource.makeTimerSource(queue: controlQueue)
         heartbeat?.schedule(deadline: .now(), repeating: 1)
         heartbeat?.setEventHandler { [weak self] in
             guard let self = self else { return }
-            do {
-                try self.writeStatus()
-                let inbox = self.directory.appendingPathComponent("control/inbox")
-                for url in try FileManager.default.contentsOfDirectory(at: inbox, includingPropertiesForKeys: nil).sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
-                    guard url.pathExtension == "json" else { continue }
-                    let object = try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any] ?? [:]
-                    var reply: [String: Any] = ["ok": true]
-                    do { try self.control(object) }
-                    catch { reply = ["ok": false, "error": error.localizedDescription] }
-                    try self.writeStatus()
-                    try atomicJSON(reply, at: self.directory.appendingPathComponent("control/results/" + url.lastPathComponent))
-                    try FileManager.default.removeItem(at: url)
+            self.controlLock.lock()
+            let request = !self.statusRequested
+            self.statusRequested = true
+            self.controlLock.unlock()
+            if request {
+                let refreshed = DispatchSemaphore(value: 0)
+                self.queue.async {
+                    self.refreshStatus()
+                    self.controlLock.lock(); self.statusRequested = false; self.controlLock.unlock()
+                    refreshed.signal()
                 }
-            } catch { self.abort("Control/status persistence failed: \(error.localizedDescription)") }
+                _ = refreshed.wait(timeout: .now() + 0.5)
+            }
+            do {
+                try self.writeStatusFile()
+                try self.processInbox()
+            } catch {
+                let detail = "Control/status persistence failed: \(error.localizedDescription)"
+                self.armStopWatchdog(); self.queue.async { self.abort(detail) }
+            }
         }
         heartbeat?.resume()
         for sig in [SIGINT, SIGTERM] {
             signal(sig, SIG_IGN)
-            let source = DispatchSource.makeSignalSource(signal: sig, queue: queue)
-            source.setEventHandler { [weak self] in self?.stop() }
+            let source = DispatchSource.makeSignalSource(signal: sig, queue: controlQueue)
+            source.setEventHandler { [weak self] in self?.requestStop() }
             source.resume(); signalSources.append(source)
         }
+    }
+    // Control queue. Stop is answered here; other commands change media state
+    // and are answered from the media queue once applied.
+    func processInbox() throws {
+        let inbox = directory.appendingPathComponent("control/inbox")
+        for url in try FileManager.default.contentsOfDirectory(at: inbox, includingPropertiesForKeys: nil).sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+            let name = url.lastPathComponent
+            guard url.pathExtension == "json", !commandsInFlight.contains(name) else { continue }
+            let object = try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any] ?? [:]
+            let result = directory.appendingPathComponent("control/results/" + name)
+            if object["command"] as? String == "stop" {
+                requestStop()
+                try atomicJSON(["ok": true], at: result)
+                try FileManager.default.removeItem(at: url)
+                continue
+            }
+            commandsInFlight.insert(name)
+            queue.async {
+                var reply: [String: Any] = ["ok": true]
+                do { try self.control(object) }
+                catch { reply = ["ok": false, "error": error.localizedDescription] }
+                self.refreshStatus()
+                do {
+                    try self.writeStatusFile()
+                    try atomicJSON(reply, at: result)
+                    try FileManager.default.removeItem(at: url)
+                } catch { self.abort("Control/status persistence failed: \(error.localizedDescription)") }
+                self.controlQueue.async { self.commandsInFlight.remove(name) }
+            }
+        }
+    }
+    func requestStop() { armStopWatchdog(); queue.async { self.stop() } }
+    // Any queue. Once armed, the recorder exits within stopTimeout even if
+    // stopCapture or a segment's finishWriting never completes.
+    func armStopWatchdog() {
+        controlLock.lock(); let armed = stopWatchdogArmed; stopWatchdogArmed = true; controlLock.unlock()
+        guard !armed else { return }
+        let timeout = stopTimeout
+        controlQueue.asyncAfter(deadline: .now() + timeout) { self.stopTimedOut(after: timeout) }
+    }
+    // Leaves every .partial file in place for the server's recovery path.
+    func stopTimedOut(after timeout: Double) {
+        controlLock.lock()
+        guard !finalStatusWritten else { controlLock.unlock(); return }
+        finalStatusWritten = true
+        let end = CMClockGetTime(CMClockGetHostTimeClock())
+        let detail = "Stop and save did not finish within \(Int(timeout)) seconds. Unfinished media was kept for recovery."
+        emit(["event": "error", "reason": "stop-timeout", "detail": detail])
+        emit(["event": "stopped", "clean": false, "needsRecovery": true, "endPTS": ptsObject(end)])
+        var status: [String: Any] = ["state": "needs-recovery", "pid": getpid(), "hostID": hostID, "detail": detail,
+            "updatedAt": ISO8601DateFormatter().string(from: Date()), "endPTS": ptsObject(end)]
+        if let diagnostics = latestStatus["diagnostics"] { status["diagnostics"] = diagnostics }
+        try? atomicJSON(status, at: directory.appendingPathComponent("capture-status.json"))
+        controlLock.unlock()
+        try? eventFile?.synchronize()
+        _exit(1)
     }
     func startFixture() throws {
         // Explicit test mode uses fabricated pixels and sine waves only.
@@ -725,6 +800,10 @@ final class ArchiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
                     self.fixtureAudioFlowing = false
                     self.audioStreamStopped("The stream was stopped by the system")
                 }
+                if self.options.fixtureScenario == "media-queue-hang" && elapsed >= 2 {
+                    // A writer call that never returns blocks the media queue.
+                    Thread.sleep(forTimeInterval: 600)
+                }
                 if !self.fixtureVideoFlowing {
                     // A stopped synthetic stream delivers no video callbacks.
                 } else if self.options.fixtureScenario == "zero-pts-stop" && elapsed >= 2 {
@@ -793,11 +872,27 @@ final class ArchiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         }
         return result
     }
-    func writeStatus() throws {
+    // Media queue: snapshot media state for the status file and refresh the
+    // menu bar. The file itself is written by writeStatusFile.
+    func refreshStatus() {
+        do { try updateStatus() } catch { abort("Control/status persistence failed: \(error.localizedDescription)") }
+    }
+    // Any queue. Adds the heartbeat time and the age of the media snapshot.
+    func writeStatusFile() throws {
+        controlLock.lock(); defer { controlLock.unlock() }
+        guard !finalStatusWritten, !latestStatus.isEmpty else { return }
+        var status = latestStatus
+        status["updatedAt"] = ISO8601DateFormatter().string(from: Date())
+        if let refreshed = statusRefreshedAt {
+            status["mediaQueueAgeSeconds"] = CMTimeGetSeconds(CMTimeSubtract(CMClockGetTime(CMClockGetHostTimeClock()), refreshed))
+        }
+        try atomicJSON(status, at: directory.appendingPathComponent("capture-status.json"))
+    }
+    func updateStatus() throws {
         let audioSources = audioSourceStatus()
         let status: [String: Any] = ["pid": getpid(), "hostID": hostID,
             "state": stopping ? "finalizing" : (!hasStarted ? "starting" : (paused ? "paused" : "recording")),
-            "updatedAt": ISO8601DateFormatter().string(from: Date()), "captureKind": options.captureKind,
+            "stopTimeoutSeconds": stopTimeout, "captureKind": options.captureKind,
             "windowID": options.windowID, "displayID": options.displayID,
             "micEnabled": micEnabled, "micAuthorized": options.microphone, "systemAudio": options.systemAudio,
             "width": width, "height": height, "fixture": fixtureMode,
@@ -806,7 +901,7 @@ final class ArchiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
             "diagnostics": diagnosticSnapshot(reason: "status"),
             "lastWrittenPTS": lastWrittenPTS.mapValues { ptsObject($0) },
             "originPTS": origin.map { ptsObject($0) } ?? [:], "clockPTS": ptsObject(CMClockGetTime(CMClockGetHostTimeClock()))]
-        try atomicJSON(status, at: directory.appendingPathComponent("capture-status.json"))
+        controlLock.lock(); latestStatus = status; statusRefreshedAt = CMClockGetTime(CMClockGetHostTimeClock()); controlLock.unlock()
         persistDiagnostics(reason: "periodic")
         let attrs = try FileManager.default.attributesOfFileSystem(forPath: directory.path)
         let free = (attrs[.systemFreeSize] as? NSNumber)?.int64Value ?? Int64.max
@@ -829,7 +924,7 @@ final class ArchiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         guard !stopping else { throw failure("Recording is finalizing") }
         let now = CMClockGetTime(CMClockGetHostTimeClock())
         switch object["command"] as? String {
-        case "stop": stop()
+        case "stop": requestStop()
         case "pause":
             paused = true
             closeVideo(at: now)
@@ -1161,8 +1256,9 @@ final class ArchiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     func stop() {
         guard !stopping else { return }
         stopping = true
+        armStopWatchdog()
         monitor?.cancel(); fixtureTimer?.cancel(); silenceTimer?.cancel()
-        try? writeStatus()
+        refreshStatus(); try? writeStatusFile()
         Task {
             do { try await videoStream?.stopCapture(); try await audioStream?.stopCapture() }
             catch { emit(["event": "warning", "detail": error.localizedDescription]) }
@@ -1173,6 +1269,11 @@ final class ArchiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
                 catch { self.hasError = true; emit(["event": "error", "detail": error.localizedDescription]) }
                 self.audio.removeAll()
                 self.finishing.notify(queue: self.queue) {
+                    // The stop watchdog may already have written the final status and exited.
+                    self.controlLock.lock()
+                    guard !self.finalStatusWritten else { self.controlLock.unlock(); return }
+                    self.finalStatusWritten = true
+                    defer { self.controlLock.unlock() }
                     self.persistDiagnostics(reason: "stopped")
                     emit(["event": "stopped", "clean": !self.hasError, "endPTS": ptsObject(end)])
                     self.heartbeat?.cancel()
@@ -1213,7 +1314,7 @@ final class RecorderControls: NSObject {
     }
     @objc func toggleMic() { capture?.queue.async { [weak self] in try? self?.capture?.control(["command": "mic", "enabled": !(self?.capture?.micEnabled ?? false)]) } }
     @objc func togglePause() { capture?.queue.async { [weak self] in try? self?.capture?.control(["command": self?.capture?.paused == true ? "resume" : "pause"]) } }
-    @objc func stop() { capture?.queue.async { [weak self] in self?.capture?.stop() } }
+    @objc func stop() { capture?.requestStop() }
 }
 
 func microphones() -> [AVCaptureDevice] {

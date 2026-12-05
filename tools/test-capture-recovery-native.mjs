@@ -9,8 +9,10 @@ import crypto from 'node:crypto';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { createRequire } from 'node:module';
 
 const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
+const { ArchiveStore } = createRequire(import.meta.url)('../server/archive-store');
 const binary = process.env.MEETING_CAPTURE_TEST_BINARY || path.join(root, '.build', 'archivecap');
 const data = fs.mkdtempSync(path.join(os.tmpdir(), 'meeting-capture-recovery-'));
 const children = [];
@@ -221,6 +223,52 @@ try {
     assertAudioContinuous(run, 'callback-silence');
     report.checks.callbackSilenceIsAGap = { passed: true, gapSeconds: gapEnd.pts.seconds - gap.pts.seconds,
       lastVideoEnd: last.endPTS.seconds - run.origin, stopAt: run.final.endPTS.seconds - run.origin };
+  }
+  if (!only || only === 'watchdog') {
+    // Audit 6: a blocked media queue (a writer that never finishes) must not
+    // hang Stop. The heartbeat, control commands and signals keep running, and
+    // the recorder exits within its bound, leaving .partial files to recover.
+    for (const how of ['control', 'signal']) {
+      const raw = path.join(data, `media-queue-hang-${how}`); fs.mkdirSync(raw);
+      const child = spawn(binary, ['fixture', '--dir', raw, '--window', '1', '--mic', '--system-audio', '--max-edge', '640',
+        '--segment-seconds', '5', '--fixture-scenario', 'media-queue-hang'], { stdio: 'ignore' });
+      children.push(child);
+      const statusFile = path.join(raw, 'capture-status.json');
+      // The media queue blocks 2 s after the fixture starts.
+      await wait(() => read(statusFile)?.state === 'recording', 10000, 'recording');
+      await sleep(3500);
+      const blocked = read(statusFile);
+      await sleep(1500);
+      const later = read(statusFile);
+      assert(Date.parse(later.updatedAt) > Date.parse(blocked.updatedAt), `${how}: the heartbeat runs while the media queue is blocked`);
+      assert(later.mediaQueueAgeSeconds > 2, `${how}: status reports how long the media queue has been unresponsive`);
+      const stopAt = Date.now();
+      if (how === 'control') {
+        const name = `${crypto.randomUUID()}.json`, command = path.join(raw, 'control', 'inbox', name);
+        fs.writeFileSync(command + '.tmp', JSON.stringify({ command: 'stop' })); fs.renameSync(command + '.tmp', command);
+        const reply = await wait(() => read(path.join(raw, 'control', 'results', name)), 3000, 'stop acknowledgment');
+        assert.equal(reply.ok, true, 'stop is acknowledged while the media queue is blocked');
+      } else child.kill('SIGTERM');
+      await wait(() => child.exitCode !== null, 15000, `${how}: exit within the stop bound`);
+      const stopSeconds = (Date.now() - stopAt) / 1000;
+      assert(stopSeconds < 8, `${how}: Stop finishes within a bounded time`);
+      assert.equal(child.exitCode, 1);
+      const final = read(statusFile), events = lines(path.join(raw, 'capture_events.jsonl'));
+      assert.equal(final.state, 'needs-recovery', `${how}: final status marks the recording as needing recovery`);
+      const stopped = events.findLast(event => event.event === 'stopped');
+      assert(stopped?.clean === false && stopped.needsRecovery === true, `${how}: the event log is flushed with a stop record`);
+      assert(fs.readdirSync(raw).some(name => /^video-\d{6}\.partial\.mp4$/.test(name)), `${how}: the open segment stays as a .partial file`);
+      // The existing server recovery path takes over: not live, partial, with an interrupted tail.
+      const store = new ArchiveStore(path.join(data, `store-${how}`)), id = `hang-${how}`;
+      fs.mkdirSync(store.dir(id));
+      fs.cpSync(raw, store.raw(id), { recursive: true });
+      store.save({ id, title: 'hang', status: 'finalizing', createdAt: new Date().toISOString(), segments: [], gaps: [], interruptedTail: [] });
+      const manifest = store.refresh(id);
+      assert.equal(manifest.status, 'partial', `${how}: the server no longer reports finalizing`);
+      assert(manifest.interruptedTail.some(name => name.endsWith('.partial.mp4')), `${how}: the .partial files are offered for recovery`);
+      assert.deepEqual(store.active(), [], `${how}: the recorder is not treated as active`);
+      report.checks[`stopWatchdog_${how}`] = { passed: true, stopSeconds, interruptedTail: manifest.interruptedTail };
+    }
   }
   const output = path.join(data, 'capture-recovery-validation.json');
   fs.writeFileSync(output, JSON.stringify(report, null, 2));
