@@ -1013,6 +1013,17 @@ test('coverage is not shown while recording', () => {
   assert.equal(ui.get('coverage').hidden, true);
 });
 
+// The picture a viewer sees: the video element that is neither hidden nor
+// marked aria-hidden. Which of the two elements it is does not matter.
+function shownVideo(ui) {
+  const shown = ['video','video-next'].map(id => ui.get(id)).filter(v => !v.hidden && v.getAttribute('aria-hidden') !== 'true');
+  assert(shown.length <= 1, 'at most one picture is shown'); return shown[0] || null;
+}
+async function playTo(ui, seconds) {
+  while (ui.get('meeting-audio').currentTime + .1 < seconds) { ui.advance(100); await ui.run('updateSessionPlayback()'); }
+}
+function deferLoad(element) { let loads = 0; element.load = () => { loads++; }; return () => loads; }
+function finishLoad(element) { element.readyState = 4; element.onloadedmetadata(); element.onloadeddata?.(); }
 function sessionPlaybackMeeting(ui, { videoRanges = [[0, 2], [2, 4], [10, 12]], duration = 50.856 } = {}) {
   const value = meeting('session'); value.manifest.durationSeconds = duration; value.manifest.timeline.originPTS.seconds = 100;
   value.manifest.segments = [
@@ -1086,6 +1097,98 @@ test('while the audio waits for data the picture pauses, and both resume togethe
   assert.equal(video.paused, true); assert.equal(audio.paused, true);
 });
 
+test('the next segment loads ahead and is swapped in on the boundary without emptying the picture', async () => {
+  const ui = harness(() => fullSessionAudio); sessionPlaybackMeeting(ui);
+  await ui.get('play-session').click(); await playTo(ui, 1.5);
+  const first = shownVideo(ui), next = ui.get('video-next');
+  assert.equal(first.src, '/api/meetings/session/media/video-0.mp4');
+  assert.equal(next.src, '/api/meetings/session/media/video-1.mp4', 'the next segment is loading before its start');
+  assert.equal(next.currentTime, 0); assert.equal(next.paused, true);
+  await playTo(ui, 1.95);
+  // The swap is timed to the boundary rather than left to the next poll.
+  const timers = [...ui.timers.values()]; ui.advance(120); await timers.at(-1)();
+  assert.equal(shownVideo(ui), next); assert.equal(next.paused, false);
+  assert.equal(first.paused, true); assert.equal(first.src, '/api/meetings/session/media/video-0.mp4', 'the outgoing picture was never emptied');
+  assert.equal(ui.get('video-gap').hidden, true);
+});
+
+test('a manifest refresh during playback reloads neither picture', async () => {
+  const ui = harness(() => fullSessionAudio), shown = ui.get('video'), next = ui.get('video-next');
+  const shownLoads = deferLoad(shown), nextLoads = deferLoad(next); sessionPlaybackMeeting(ui);
+  finishLoad(shown); await ui.get('play-session').click(); await playTo(ui, 1.5);
+  assert.equal(shownLoads(), 1); assert.equal(nextLoads(), 1);
+  // The periodic refresh returns equal clips as new objects.
+  ui.run('renderMeeting(JSON.parse(JSON.stringify(current)), false)'); await playTo(ui, 1.8);
+  assert.equal(shownLoads(), 1); assert.equal(nextLoads(), 1, 'the preloaded segment is kept');
+  finishLoad(next); await playTo(ui, 2.2);
+  assert.equal(shownVideo(ui), next); assert.equal(shownLoads(), 1); assert.equal(nextLoads(), 1);
+});
+
+test('the old picture stays until the next one has a decoded frame', async () => {
+  const ui = harness(() => fullSessionAudio), next = ui.get('video-next'), loads = deferLoad(next); sessionPlaybackMeeting(ui);
+  await ui.get('play-session').click(); await playTo(ui, 2.3);
+  assert.equal(loads(), 1);
+  assert.equal(shownVideo(ui), ui.get('video'), 'no blank picture while the next segment loads');
+  assert.equal(ui.get('video-gap').hidden, true);
+  finishLoad(next);
+  assert.equal(shownVideo(ui), next); assert.ok(Math.abs(next.currentTime - (ui.get('meeting-audio').currentTime - 2)) < .01, 'it starts where the clock is');
+  assert.equal(loads(), 1);
+});
+
+test('a gap shows the placeholder, never a stale picture, and the segment after it is ready on time', async () => {
+  const ui = harness(() => fullSessionAudio); sessionPlaybackMeeting(ui, { videoRanges:[[0, 2], [4, 6]] });
+  await ui.get('play-session').click(); await playTo(ui, 3);
+  assert.equal(shownVideo(ui), null); assert.equal(ui.get('video').hidden, true); assert.equal(ui.get('video-next').hidden, true);
+  assert.equal(ui.get('video-gap').hidden, false); assert.match(ui.get('video-gap').textContent, /next saved picture starts at 00:04/);
+  assert.equal(ui.get('video-next').src, '/api/meetings/session/media/video-1.mp4', 'loaded behind the placeholder');
+  await playTo(ui, 4.1);
+  assert.equal(shownVideo(ui).src, '/api/meetings/session/media/video-1.mp4'); assert.equal(ui.get('video-gap').hidden, true);
+  assert.equal(shownVideo(ui).paused, false);
+});
+
+test('a seek while the next segment preloads reuses it and waits for its pending seek', async () => {
+  const ui = harness(() => fullSessionAudio), next = ui.get('video-next'), loads = deferLoad(next); sessionPlaybackMeeting(ui);
+  await ui.get('play-session').click(); await playTo(ui, 1.5);
+  await ui.run('seek(3.2, false)');
+  finishLoad(next);
+  assert.equal(loads(), 1, 'the preloaded element is not reloaded');
+  assert.equal(shownVideo(ui), next); assert.ok(Math.abs(next.currentTime - 1.2) < .01);
+  const seeks = countSeeks(next); next.seeking = true;
+  await ui.run('seek(3.8, false)'); await ui.run('updateSessionPlayback()');
+  assert.equal(seeks.length, 0, 'no new seek while one is pending');
+  next.seeking = false; next.onseeked();
+  assert.equal(seeks.length, 1); assert.ok(Math.abs(next.currentTime - 1.8) < .01);
+  assert.equal(next.paused, true); assert.equal(ui.get('video').paused, true);
+});
+
+test('pause and resume move only the shown picture, and seeks work from the end and from a gap', async () => {
+  const ui = harness(() => fullSessionAudio); sessionPlaybackMeeting(ui);
+  await ui.get('play-session').click(); await playTo(ui, 1.5);
+  await ui.get('play-session').click();
+  assert.equal(ui.get('video').paused, true); assert.equal(ui.get('video-next').paused, true);
+  await ui.get('play-session').click(); await playTo(ui, 1.7);
+  assert.equal(shownVideo(ui).paused, false); assert.equal(ui.get('video-next').playCount, 0, 'the preloading picture never plays');
+  ui.advance(60000); await ui.run('updateSessionPlayback()');
+  assert.equal(ui.get('play-session').textContent, 'Replay'); assert.equal(shownVideo(ui), null);
+  await ui.run('seek(1, false)');
+  assert.equal(shownVideo(ui).src, '/api/meetings/session/media/video-0.mp4'); assert.ok(Math.abs(shownVideo(ui).currentTime - 1) < .01);
+  await ui.run('seek(6, false)'); assert.equal(shownVideo(ui), null); assert.equal(ui.get('video-gap').hidden, false);
+  await ui.run('seek(11, true)');
+  assert.equal(shownVideo(ui).src, '/api/meetings/session/media/video-2.mp4'); assert.ok(Math.abs(shownVideo(ui).currentTime - 1) < .01);
+  assert.equal(shownVideo(ui).paused, false);
+});
+
+test('switching meetings while the next segment preloads discards it', async () => {
+  const ui = harness(() => fullSessionAudio), next = ui.get('video-next'); deferLoad(next); sessionPlaybackMeeting(ui);
+  await ui.get('play-session').click(); await playTo(ui, 1.5);
+  const metadata = next.onloadedmetadata;
+  ui.load(meeting('other'));
+  assert.equal(next.getAttribute('src'), null); assert.equal(next.hidden, true);
+  next.readyState = 4; next.currentTime = 0; metadata();
+  assert.equal(next.currentTime, 0); assert.equal(next.playCount, 0); assert.equal(next.hidden, true);
+  assert.equal(shownVideo(ui), null);
+});
+
 test('playback polling derives the segment list once per manifest, not on every tick', async () => {
   const ui = harness(() => fullSessionAudio), value = sessionPlaybackMeeting(ui);
   await ui.get('play-session').click();
@@ -1105,8 +1208,8 @@ test('meeting playback shows full duration and traverses video fragments without
   assert.equal(ui.get('playback-duration').textContent, '00:50'); assert.equal(ui.get('timeline').max, 50.856);
   assert.equal(ui.get('video').duration, 2); assert.equal(ui.get('video').playCount, 0);
   await ui.get('play-session').click(); ui.advance(2500); await ui.run('updateSessionPlayback()');
-  assert.equal(ui.get('video').src, '/api/meetings/session/media/video-1.mp4');
-  assert.equal(ui.get('video').currentTime, .5); assert.equal(Number(ui.get('timeline').value), 2.5);
+  assert.equal(shownVideo(ui).src, '/api/meetings/session/media/video-1.mp4');
+  assert.equal(shownVideo(ui).currentTime, .5); assert.equal(Number(ui.get('timeline').value), 2.5);
   assert.equal(ui.get('meeting-audio').currentTime, 2.5); assert.equal(ui.get('play-session').textContent, 'Pause');
 });
 
@@ -1440,7 +1543,7 @@ test('while meeting audio prepares or fails, the picture plays without audio and
   assert.match(ui.get('playback-state').textContent, /4%.*picture without audio/);
   await ui.get('play-session').click(); ui.advance(2500); await ui.run('updateSessionPlayback()');
   assert.equal(Number(ui.get('timeline').value), 2.5, 'The session clock runs without audio');
-  assert.equal(ui.get('video').src, '/api/meetings/session/media/video-1.mp4'); assert(ui.get('video').playCount > 0);
+  assert.equal(shownVideo(ui).src, '/api/meetings/session/media/video-1.mp4'); assert(shownVideo(ui).playCount > 0);
   assert.equal(ui.get('meeting-audio').playCount, 0);
   ui.run('pauseRawPlayback()');
   requests.length = 0; await ui.get('playback-cancel').click();

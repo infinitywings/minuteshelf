@@ -1,7 +1,7 @@
 'use strict';
 const $ = id => document.getElementById(id);
 const stateNames = { starting:'Starting', recording:'Recording', paused:'Paused', finalizing:'Saving', recorded:'Saved', partial:'Partially saved · Gaps detected', failed:'Recording failed', unavailable:'Archive unavailable' };
-let current = null, selected = null, previewID = null, connected = false, switching = false, sourceClip = null, notesDirty = false;
+let current = null, selected = null, previewID = null, connected = false, notesDirty = false;
 let captureSources = { windows:[], displays:[] }, sourceListRevision = 0, previewRequestRevision = 0;
 let localProjects = [], meetingCatalog = [], deletedMeetings = [], projectFilter = null, projectViewId = null, view = 'home', firstRefresh = true;
 let artifactState = null, exportSignature = '', exportPolling = false;
@@ -10,7 +10,7 @@ let meetingLoadRevision = 0, meetingLoading = false;
 let meetingPlayback = null, playbackRequest = null, audioReady = null, meetingPlayError = null;
 let sourceJumpRevision = 0;
 let playbackGroup = 'raw';
-let rawPosition = 0, rawPlaying = false, rawStartedAt = 0, rawStartedPosition = 0, videoLoadRevision = 0, playbackRevision = 0, videoLoadError = null, audioWaiting = false;
+let rawPosition = 0, rawPlaying = false, rawStartedAt = 0, rawStartedPosition = 0, playbackRevision = 0, videoLoadError = null, audioWaiting = false;
 let timelineGesture = null, lastTimelineCommit = null;
 const audioIndexes = new Map();
 let permissionState = null, permissionTask = null, archiveRoot = '', settingsReturnFocus = null, closeTask = null, composingText = false;
@@ -482,7 +482,7 @@ async function openMeeting(id) {
     const value = await api(`/api/meetings/${id}`);
     if (revision !== meetingLoadRevision) return;
     // Commit the selected meeting and its editor together, only after a successful load.
-    pauseRawPlayback(); selected = id; sourceClip = null; $('video').pause(); $('video').removeAttribute('src'); resetMeetingAudio();
+    pauseRawPlayback(); selected = id; resetPictures(); resetMeetingAudio();
     pauseAudio(); showView('meeting'); selectMeetingTab('notes');
     artifactState = null; exportSignature = ''; $('archive-path').textContent = 'Loading meeting folder…';
     $('document-list').replaceChildren(); $('artifact-list').replaceChildren(); $('export-files').replaceChildren(); $('document-state').textContent = 'Up to 100 MB per file';
@@ -576,7 +576,7 @@ async function commitTimelineGesture(source = 'change') {
 function pauseRawPlayback() {
   playbackRevision++;
   rawPosition = sessionPosition(); rawPlaying = false; audioWaiting = false;
-  $('video').pause(); setPictureRate($('video'), 1); pauseAudio(); renderSessionPosition();
+  pausePictures(); pauseAudio(); renderSessionPosition();
 }
 const clockText = n => { n = Math.max(0, Math.round(n || 0)); return `${Math.floor(n / 60)}:${(n % 60).toString().padStart(2, '0')}`; };
 // Seconds of the meeting covered by each recorded source's committed segments.
@@ -638,7 +638,7 @@ function renderMeeting(value, initial) {
   $('write-health').textContent = m.status === 'paused' ? 'Recording paused' : unavailable ? 'No current video from the selected source' : (active && Number.isFinite(elapsed) ? `Last video write ${elapsed.toFixed(1)} seconds ago` : 'Original media saved');
   $('timeline').max = Math.max(1, m.durationSeconds || 1);
   $('manifest').href = `/api/meetings/${selected}/manifest`;
-  if (initial) { rawPlaying = false; rawPosition = 0; playbackGroup = 'raw'; videoLoadError = null; videoLoadRevision++; sourceClip = null; $('video').pause(); resetMeetingAudio(); notesMeetingId = m.id; $('notes').value = value.notes; sizeNotes(); notesDirty = false; notesRevision++; $('notes-state').textContent = value.notes ? 'Saved' : ''; $('meeting-project').value = value.projectId || ''; }
+  if (initial) { rawPlaying = false; rawPosition = 0; playbackGroup = 'raw'; videoLoadError = null; resetPictures(); resetMeetingAudio(); notesMeetingId = m.id; $('notes').value = value.notes; sizeNotes(); notesDirty = false; notesRevision++; $('notes-state').textContent = value.notes ? 'Saved' : ''; $('meeting-project').value = value.projectId || ''; }
   $('open-project').hidden = !value.projectId;
   updateList('gaps', [m.id, m.gaps, m.interruptedTail, origin()], root => {
   root.replaceChildren();
@@ -757,67 +757,134 @@ async function ensureMeetingPlayback(create = false) {
   catch (error) { if (id === selected && revision === meetingLoadRevision) applyPlaybackState({status:'failed',error:error.message}); throw error; }
   finally { if (playbackRequest === request) playbackRequest = null; }
 }
-function loadVideo(clip) {
-  sourceClip = clip; const video = $('video'); switching = true;
-  const revision = ++videoLoadRevision, id = selected;
-  video.src = `/api/meetings/${selected}/media/${clip.file}`;
-  video.onloadedmetadata = () => {
-    if (revision !== videoLoadRevision || id !== selected || sourceClip !== clip) return;
-    const target = origin() + sessionPosition() - clip.startPTS.seconds;
-    if (target < 0 || target >= clip.endPTS.seconds - clip.startPTS.seconds) { switching = false; updateSessionVideo(); return; }
-    video.currentTime = Math.min(Math.max(0, target), Number.isFinite(video.duration) ? Math.max(0, video.duration - .01) : Math.max(0, target));
-    switching = false;
-    if (rawPlaying && playbackGroup === 'raw') playRawVideo();
-  };
-  video.muted = true;
-  video.onerror = () => { if (revision === videoLoadRevision && id === selected) { switching = false; videoLoadError = clip.file; sourceClip = null; updateSessionVideo(); } };
-  video.load();
+// Two <video> elements alternate as the picture. The front one is shown; the
+// other loads the next segment and seeks to its start ahead of time, so a
+// boundary swaps in a decoded picture instead of emptying the element and
+// fetching, parsing and decoding the next file while nothing is shown.
+const pictures = ['video', 'video-next'].map(id => ({ element:$(id), clip:null, positioned:false, generation:0 }));
+let front = 0, boundaryTimer = null;
+const PRELOAD_SECONDS = 4, SEEK_DRIFT = .5, RATE_DRIFT = .03;
+const frontPicture = () => pictures[front], backPicture = () => pictures[1 - front];
+function pictureTarget(picture, global = origin() + sessionPosition()) {
+  const { element, clip } = picture, end = Number.isFinite(element.duration) ? element.duration : clip.endPTS.seconds - clip.startPTS.seconds;
+  return Math.min(Math.max(0, global - clip.startPTS.seconds), Math.max(0, end - .01));
 }
-function playRawVideo() {
-  const id = selected, revision = videoLoadRevision, epoch = playbackRevision;
-  $('video').play().catch(error => {
-    if (id === selected && revision === videoLoadRevision && epoch === playbackRevision && playbackGroup === 'raw' && rawPlaying) { videoLoadError = sourceClip?.file; showMessage(`The picture could not play. Meeting audio continues. ${error.message}`); }
+// The front picture is on top; a loaded back picture stays rendered under it
+// so swapping never waits for a new video layer. A gap shows neither.
+function showPictures(visible) {
+  for (const picture of pictures) {
+    const isFront = picture === frontPicture(), hidden = !visible || !(isFront || picture.clip);
+    if (picture.element.hidden !== hidden) picture.element.hidden = hidden;
+    picture.element.classList.toggle('picture-back', !isFront);
+    picture.element.setAttribute('aria-hidden', String(!isFront));
+  }
+}
+function pausePictures() {
+  for (const { element } of pictures) { element.pause(); setPictureRate(element, 1); }
+}
+function resetPictures() {
+  clearTimeout(boundaryTimer); boundaryTimer = null; front = 0;
+  for (const picture of pictures) {
+    picture.generation++; picture.clip = null; picture.positioned = false;
+    picture.element.pause(); picture.element.removeAttribute('src');
+  }
+}
+// Ready means positioned at its target with a decoded frame to show.
+function pictureReady(picture) {
+  return !!picture.clip && picture.positioned && picture.element.readyState >= 2 && !picture.element.seeking;
+}
+// One seek at a time: a pending seek ends in 'seeked', which re-evaluates.
+function positionPicture(picture, target, tolerance = .02) {
+  const { element } = picture;
+  if (picture.positioned && !element.seeking && Math.abs(element.currentTime - target) > tolerance) element.currentTime = target;
+}
+function loadPicture(picture, clip) {
+  const { element } = picture, generation = ++picture.generation, id = selected;
+  const valid = () => generation === picture.generation && id === selected;
+  picture.clip = clip; picture.positioned = false;
+  element.onloadedmetadata = () => {
+    if (!valid()) return;
+    picture.positioned = true;
+    const target = pictureTarget(picture);
+    if (target > 0) element.currentTime = target;
+    updateSessionVideo();
+  };
+  element.onloadeddata = element.onseeked = () => { if (valid()) updateSessionVideo(); };
+  element.onerror = () => { if (valid()) { videoLoadError = clip.file; picture.clip = null; updateSessionVideo(); } };
+  element.muted = true; element.preload = 'auto';
+  element.src = `/api/meetings/${selected}/media/${clip.file}`;
+  element.load();
+}
+function playPicture(picture) {
+  const id = selected, generation = picture.generation, epoch = playbackRevision;
+  picture.element.play().catch(error => {
+    if (id === selected && generation === picture.generation && epoch === playbackRevision && playbackGroup === 'raw' && rawPlaying && picture === frontPicture()) {
+      videoLoadError = picture.clip?.file; showMessage(`The picture could not play. Meeting audio continues. ${error.message}`);
+    }
   });
 }
-const SEEK_DRIFT = .5, RATE_DRIFT = .03;
 function setPictureRate(video, rate) { if (Math.abs((video.playbackRate || 1) - rate) >= .01) video.playbackRate = rate; }
 // Follow the meeting clock without fighting the decoder: wait out a pending
 // seek or a short buffer, steer small offsets with the playback rate (the
 // picture is muted), and seek only when the picture is far off.
-function followClock(video, target) {
-  if (!rawPlaying) {
-    setPictureRate(video, 1);
-    if (!video.seeking && Math.abs(video.currentTime - target) > .02) video.currentTime = target;
-    return;
-  }
+function followClock(picture, target) {
+  const video = picture.element;
+  if (!rawPlaying) { setPictureRate(video, 1); positionPicture(picture, target); return; }
   if (audioWaiting) { if (!video.paused) video.pause(); setPictureRate(video, 1); return; }
-  if (video.seeking || video.readyState < 3) return;
+  if (!picture.positioned || video.seeking || video.readyState < 3) return;
   const drift = video.currentTime - target;
-  if (Math.abs(drift) > SEEK_DRIFT) { setPictureRate(video, 1); video.currentTime = target; return; }
+  if (Math.abs(drift) > SEEK_DRIFT) { setPictureRate(video, 1); positionPicture(picture, target); return; }
   setPictureRate(video, Math.abs(drift) < RATE_DRIFT ? 1 : Math.round(100 * Math.min(1.25, Math.max(.75, 1 - drift / 2))) / 100);
-  if (video.paused && !video.ended) playRawVideo();
+  if (video.paused && !video.ended) playPicture(picture);
 }
-// The meeting clock, rather than a two-second video file, owns playback time.
+// Polling runs every 150 ms; a timer lands the swap on the boundary itself.
+function scheduleBoundary(secondsAhead) {
+  clearTimeout(boundaryTimer); boundaryTimer = null;
+  if (rawPlaying && secondsAhead > 0 && secondsAhead < 1) boundaryTimer = setTimeout(() => { boundaryTimer = null; updateSessionPlayback(); }, Math.ceil(secondsAhead * 1000) + 1);
+}
+// A manifest refresh returns new clip objects for the same files, so a
+// picture is matched to its clip by file.
+const pictureFor = clip => pictures.find(picture => picture.clip?.file === clip.file);
+function preloadPicture(clip, global) {
+  if (!clip || clip.startPTS.seconds - global >= PRELOAD_SECONDS || pictureFor(clip)) return;
+  loadPicture(backPicture(), clip);
+}
+// The meeting clock, rather than a ten-second video file, owns playback time.
 // A missing picture leaves audio on its original PTS timeline.
 function updateSessionVideo() {
   if (!current || playbackGroup !== 'raw') return;
-  const global = origin() + sessionPosition();
-  const clip = videoClips().find(value => value.startPTS.seconds <= global && value.endPTS.seconds > global);
-  const video = $('video'), placeholder = $('video-gap');
-  if (clip?.file === videoLoadError) { video.hidden = true; placeholder.hidden = false; placeholder.textContent = 'The original video could not be loaded. Press Play to retry.'; return; }
-  video.hidden = !clip; placeholder.hidden = !!clip;
+  const clips = videoClips(), global = origin() + sessionPosition(), placeholder = $('video-gap');
+  const index = clips.findIndex(value => value.startPTS.seconds <= global && value.endPTS.seconds > global), clip = clips[index];
+  if (clip && clip.file === videoLoadError) {
+    pausePictures(); showPictures(false); placeholder.hidden = false;
+    placeholder.textContent = 'The original video could not be loaded. Press Play to retry.'; return;
+  }
   if (!clip) {
-    if (sourceClip || switching) { videoLoadRevision++; sourceClip = null; switching = false; video.pause(); }
-    const next = videoClips().find(value => value.startPTS.seconds > global);
-    const audioHint = hasMeetingAudio() ? ' Available audio continues during playback.' : ' No audio was saved for this recording.';
-    placeholder.textContent = (next ? `Video unavailable at this time. The next saved picture starts at ${seconds(next.startPTS.seconds - origin())}.` : 'Video unavailable at this time.') + audioHint;
+    // A gap shows the placeholder, never the last picture before it.
+    pausePictures(); showPictures(false); placeholder.hidden = false;
+    const next = clips.find(value => value.startPTS.seconds > global);
+    placeholder.textContent = (next ? `Video unavailable at this time. The next saved picture starts at ${seconds(next.startPTS.seconds - origin())}.` : 'Video unavailable at this time.')
+      + (hasMeetingAudio() ? ' Available audio continues during playback.' : ' No audio was saved for this recording.');
+    preloadPicture(next, global);
+    scheduleBoundary(next ? next.startPTS.seconds - global : Infinity);
     return;
   }
-  if (sourceClip?.file !== clip.file) loadVideo(clip);
-  else if (!switching) {
-    const offset = global - clip.startPTS.seconds;
-    followClock(video, Math.min(offset, Number.isFinite(video.duration) ? Math.max(0, video.duration - .01) : offset));
+  const showing = !!frontPicture().clip && !frontPicture().element.hidden;
+  let picture = pictureFor(clip);
+  if (!picture) { picture = showing ? backPicture() : frontPicture(); loadPicture(picture, clip); }
+  // A waiting picture that fell more than two frames behind the clock (a
+  // seek, or a poll that came late) moves to it before it is shown.
+  if (picture !== frontPicture() && picture.element.paused) positionPicture(picture, pictureTarget(picture, global), .15);
+  // The old picture stays until the new one has a decoded frame.
+  if (picture !== frontPicture() && (pictureReady(picture) || !showing)) {
+    const previous = frontPicture().element;
+    front = pictures.indexOf(picture); previous.pause(); setPictureRate(previous, 1);
   }
+  placeholder.hidden = true; showPictures(true);
+  if (picture !== frontPicture()) return;
+  followClock(picture, pictureTarget(picture, global));
+  preloadPicture(clips[index + 1], global);
+  scheduleBoundary(clip.endPTS.seconds - global);
 }
 async function updateSessionPlayback() {
   if (!current || playbackGroup !== 'raw') return;
@@ -855,7 +922,8 @@ async function seek(relative, play) {
     }
   }
   // Explicit seeks reposition even within the same fragment.
-  if (sourceClip && sourceClip.startPTS.seconds <= origin() + rawPosition && sourceClip.endPTS.seconds > origin() + rawPosition) $('video').currentTime = Math.max(0, origin() + rawPosition - sourceClip.startPTS.seconds);
+  const global = origin() + rawPosition, picture = pictures.find(value => value.clip && value.clip.startPTS.seconds <= global && value.clip.endPTS.seconds > global);
+  if (picture) positionPicture(picture, pictureTarget(picture, global));
   await updateSessionPlayback();
 }
 // Evidence timestamps belong to the session clock. Audio WAV offsets do not:
@@ -998,7 +1066,7 @@ function renderProjectNavigation() {
   updateNavigationCurrent();
   fillProjects($('setup-project'), 'No project'); fillProjects($('meeting-project'), 'No project');
 }
-function clearPlayback() { clearTimeout(notesTimer); pauseRawPlayback(); videoLoadRevision++; meetingLoadRevision++; selected = null; notesMeetingId = null; setMeetingLoading(false); current = null; sourceClip = null; resetMeetingAudio(); }
+function clearPlayback() { clearTimeout(notesTimer); pauseRawPlayback(); meetingLoadRevision++; selected = null; notesMeetingId = null; setMeetingLoading(false); current = null; resetPictures(); resetMeetingAudio(); }
 async function openProject(id = null) {
   const revision = ++meetingLoadRevision;
   let committed = false;
@@ -1151,8 +1219,12 @@ $('meeting-audio').onended = () => { if (meetingPlayback?.status === 'ready') { 
 $('meeting-audio').onwaiting = () => { if (!rawPlaying || !meetingAudioActive()) return; audioWaiting = true; $('playback-state').textContent = 'Buffering meeting audio…'; updateSessionVideo(); };
 $('meeting-audio').onplaying = () => { audioWaiting = false; if (!rawPlaying) pauseAudio(); else { renderPlaybackState(); updateSessionVideo(); } };
 $('meeting-audio').ontimeupdate = () => { if (rawPlaying) { renderSessionPosition(); updateSessionVideo(); } };
-$('video').onplay = () => { if (playbackGroup !== 'raw' || !rawPlaying) $('video').pause(); };
-$('video').onended = run(updateSessionPlayback);
+// Only the front picture plays, and only while the meeting plays; a late play
+// event from either element cannot resurrect a paused session.
+for (const picture of pictures) {
+  picture.element.onplay = () => { if (playbackGroup !== 'raw' || !rawPlaying || picture !== frontPicture()) picture.element.pause(); };
+  picture.element.onended = run(updateSessionPlayback);
+}
 setInterval(() => { if (connected && selected) updateSessionPlayback().catch(e=>showMessage(e.message)); },150);
 setInterval(() => { if (connected && !pendingDesktopCommands) refresh().catch(e=>showMessage(e.message)); },2500);
 setInterval(() => { if (connected) pollExports().catch(e=>showMessage(e.message)); },2000);

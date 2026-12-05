@@ -821,6 +821,12 @@ video {
   background: var(--media-surface);
   margin-top: 18px;
 }
+/* Two pictures share one box: the front one in flow and on top, the other
+   loading the next segment underneath it. */
+.picture { position: relative; margin-top: 18px; }
+.picture video { position: relative; z-index: 1; margin-top: 0; display: block; }
+.picture video.picture-back { position: absolute; top: 0; left: 0; height: 100%; z-index: 0; }
+.picture video[hidden] { display: none; }
 .audio-options {
   display: flex;
   gap: 18px;

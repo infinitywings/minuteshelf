@@ -94,7 +94,7 @@
     <section id="panel-playback" role="tabpanel" aria-labelledby="tab-playback" hidden>
       <section class="card media-card"><div class="label-row"><h2>Meeting recording</h2><button id="playback-export-link" class="quiet">Export recording ↗</button></div>
         <p id="playback-state" class="hint" role="status"></p><button id="playback-prepare" class="secondary" hidden>Prepare playback</button><button id="playback-cancel" class="secondary" hidden>Cancel</button>
-        <video id="video" preload="metadata" playsinline muted aria-label="Meeting picture"></video>
+        <div class="picture"><video id="video" preload="metadata" playsinline muted aria-label="Meeting picture"></video><video id="video-next" class="picture-back" preload="auto" playsinline muted aria-label="Meeting picture" aria-hidden="true" hidden></video></div>
         <div id="video-gap" class="video-gap" role="status" hidden>Video unavailable at this time. Available audio continues during playback.</div>
         <p id="video-empty" class="hint">No video has been saved. You can play available audio on the meeting timeline.</p>
         <label>Meeting timeline<input type="range" id="timeline" min="0" max="1" step="0.1" value="0"></label>
