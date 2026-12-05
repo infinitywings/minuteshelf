@@ -146,7 +146,7 @@ struct Options {
         if command == "open-settings" && !["screen", "microphone"].contains(permission) { throw failure("Use --permission screen or --permission microphone") }
         if ["record", "preview"].contains(command) && windowID == 0 && displayID == 0 { throw failure("An explicit window or display is required") }
         if fixtureScenario != "normal" && (command != "fixture" || !["clock-reorder", "frame-gaps", "frame-health", "capture-diagnostics", "zero-pts-stop",
-            "video-stream-error", "video-target-gone", "audio-stream-error", "audio-stream-lost"].contains(fixtureScenario)) { throw failure("Invalid synthetic fixture scenario") }
+            "video-stream-error", "video-target-gone", "audio-stream-error", "audio-stream-lost", "commit-backlog"].contains(fixtureScenario)) { throw failure("Invalid synthetic fixture scenario") }
     }
 }
 
@@ -320,10 +320,14 @@ final class ArchiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     var fixtureVideoFlowing = true
     var fixtureAudioFlowing = true
     var fixtureRestartAttempts: [StreamKind: Int] = [:]
+    // Test-only: video segment commits wait until this time.
+    var fixtureCommitHold: DispatchTime?
     // Seconds before each attempt to restart a stopped stream (about two
     // minutes in total). Fixtures run the same schedule twenty times faster.
     static let restartDelays: [Double] = [1, 2, 4, 8, 15, 30, 30, 30]
     var pendingVideos = 0
+    // Earlier segments are still committing; video frames are dropped as a gap.
+    var videoBacklogged = false
     // Stream liveness must remain separate from current frame availability:
     // suspended/blank callbacks may recover on the same stream.
     var videoLink = StreamLink.live
@@ -334,6 +338,7 @@ final class ArchiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         if paused { return "paused" }
         if !videoAvailable { return "unavailable" }
         if case .reconnecting = videoLink { return "reconnecting" }
+        if videoBacklogged { return "commit-backlog" }
         if hasUsableVideo { return frameStatusName(frameState) }
         return frameState == SCFrameStatus.idle.rawValue ? "waiting-for-frame" : frameStatusName(frameState)
     }
@@ -344,6 +349,7 @@ final class ArchiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         case "suspended": detail = "Video updates from the \(options.targetName) are suspended. Check the recording source; the capture scope has not changed."
         case "blank": detail = "The \(options.targetName) is not providing a picture. Check the recording source."
         case "reconnecting": detail = "The capture stream for the \(options.targetName) stopped. Reconnecting to the same \(options.captureKind); the capture scope has not changed."
+        case "commit-backlog": detail = "Video is paused while earlier video segments finish saving."
         case "unavailable", "stopped": detail = "The \(options.targetName) is unavailable."
         default: detail = "Waiting for a new video frame from the \(options.targetName)."
         }
@@ -361,7 +367,7 @@ final class ArchiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     var receivedVideoStatus: [String: Int] = ["complete": 0, "idle": 0, "blank": 0, "suspended": 0,
         "started": 0, "stopped": 0, "missing": 0, "unknown": 0]
     var droppedVideo: [String: Int] = ["paused": 0, "invalidSample": 0, "invalidPTS": 0,
-        "videoUnavailable": 0, "missingPixels": 0, "encoderBackpressure": 0]
+        "videoUnavailable": 0, "missingPixels": 0, "encoderBackpressure": 0, "commitBacklog": 0]
     var videoFramesWritten = 0
     var lastReceivedHostPTS: [String: CMTime] = [:]
     var lastReceivedMediaPTS: [String: CMTime] = [:]
@@ -595,6 +601,7 @@ final class ArchiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         // It never calls ScreenCaptureKit, EventKit or microphone permissions.
         fixtureMode = true; hasStarted = true; width = 640; height = 360
         if options.microphone || options.systemAudio { audioLink = .live }
+        if options.fixtureScenario == "commit-backlog" { fixtureCommitHold = .now() + 4 }
         try FileManager.default.createDirectory(at: directory.appendingPathComponent("control/inbox"), withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         try FileManager.default.createDirectory(at: directory.appendingPathComponent("control/results"), withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         installControls()
@@ -648,6 +655,12 @@ final class ArchiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
                     (attachments[0] as! NSMutableDictionary)[SCStreamFrameInfo.status.rawValue] = status.rawValue
                 }
                 let elapsed = Double(tick) / Double(self.options.fps)
+                if self.options.fixtureScenario == "commit-backlog" {
+                    // Each short blank finishes a segment; held commits pile up.
+                    let blank = [1.0, 1.4, 1.8].contains { elapsed >= $0 && elapsed < $0 + 0.2 }
+                    let attachments = CMSampleBufferGetSampleAttachmentsArray(sample!, createIfNecessary: true)! as NSArray
+                    (attachments[0] as! NSMutableDictionary)[SCStreamFrameInfo.status.rawValue] = (blank ? SCFrameStatus.blank : .complete).rawValue
+                }
                 if self.options.fixtureScenario == "capture-diagnostics" {
                     let status: SCFrameStatus = elapsed >= 1 && elapsed < 3 ? .idle : elapsed >= 3 && elapsed < 9 ? .suspended : .complete
                     let attachments = CMSampleBufferGetSampleAttachmentsArray(sample!, createIfNecessary: true)! as NSArray
@@ -926,16 +939,27 @@ final class ArchiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
             lastPixels = nil
             return
         }
-        if let gap = videoGapStart {
-            emit(["event": "gap-end", "source": "video", "reason": "frame-available", "startPTS": ptsObject(gap), "pts": ptsObject(time)])
-            videoGapStart = nil
-        }
         // An idle frame repeats the last actual image; no screen is synthesized.
         if let old = video, CMTimeGetSeconds(CMTimeSubtract(time, old.start)) >= options.segmentSeconds {
             finishVideo(old, at: time); video = nil
         }
+        if video == nil && pendingVideos >= 3 {
+            // Bound memory: drop frames instead of opening a fourth writer,
+            // and record a video gap. Audio is unaffected.
+            droppedVideo["commitBacklog", default: 0] += 1
+            if !videoBacklogged {
+                videoBacklogged = true
+                emit(["event": "gap", "source": "video", "reason": "commit-backlog", "pendingSegments": pendingVideos, "pts": ptsObject(time)])
+            }
+            if videoGapStart == nil { videoGapStart = time }
+            return
+        }
+        videoBacklogged = false
+        if let gap = videoGapStart {
+            emit(["event": "gap-end", "source": "video", "reason": "frame-available", "startPTS": ptsObject(gap), "pts": ptsObject(time)])
+            videoGapStart = nil
+        }
         if video == nil {
-            guard pendingVideos < 3 else { throw failure("Video commit backlog exceeded three segments; stopped to bound memory") }
             counts["video", default: 0] += 1
             video = try VideoSegment(directory: directory, sequence: counts["video"]!, start: time,
                                      width: width, height: height, options: options)
@@ -999,17 +1023,20 @@ final class ArchiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     func finishVideo(_ segment: VideoSegment, at time: CMTime) {
         pendingVideos += 1
         finishing.enter()
-        segment.finish(at: time) { error in
-            self.queue.async {
-                self.pendingVideos -= 1
-                if let error = error {
-                    self.hasError = true
-                    emit(["event": "error", "detail": error.localizedDescription])
-                    if !self.stopping { self.stop() }
+        let commit = {
+            segment.finish(at: time) { error in
+                self.queue.async {
+                    self.pendingVideos -= 1
+                    if let error = error {
+                        self.hasError = true
+                        emit(["event": "error", "detail": error.localizedDescription])
+                        if !self.stopping { self.stop() }
+                    }
+                    self.finishing.leave()
                 }
-                self.finishing.leave()
             }
         }
+        if let hold = fixtureCommitHold { queue.asyncAfter(deadline: hold, execute: commit) } else { commit() }
     }
     // The stream stopped, but the target may still exist: record a gap and
     // reconnect to the same target. Frames from the new stream end the gap.

@@ -169,6 +169,28 @@ try {
     report.checks.audioLivenessIsReported = { passed: true,
       restartAttempts: lost.events.filter(event => event.event === 'stream-restart' && event.source === 'audio').length };
   }
+  if (!only || only === 'backlog') {
+    // Defect 3: three video segments still committing. Video pauses as a gap;
+    // the recording and its audio continue.
+    const run = await fixture('commit-backlog', 7);
+    assert.deepEqual(run.errors, [], 'a commit backlog does not abort the recording');
+    assert.equal(run.exitCode, 0);
+    assert.equal(run.final.state, 'recorded');
+    const gap = run.events.find(event => event.event === 'gap' && event.source === 'video' && event.reason === 'commit-backlog');
+    assert(gap, 'the backlog is recorded as a video gap');
+    const gapEnd = run.events.find(event => event.event === 'gap-end' && event.source === 'video' && event.pts.seconds > gap.pts.seconds);
+    assert(gapEnd, 'video resumes once the backlog clears');
+    assert(gapEnd.pts.seconds - run.origin > 3.5, 'video waits for the held commits instead of queueing frames');
+    const video = ofKind(run, 'video');
+    assert(!video.some(segment => segment.startPTS.seconds >= gap.pts.seconds && segment.startPTS.seconds < gapEnd.pts.seconds),
+      'no segment is opened during the backlog, so memory stays bounded');
+    assert(video.some(segment => segment.startPTS.seconds >= gapEnd.pts.seconds), 'video segments are saved after the backlog');
+    assert(video.at(-1).endPTS.seconds > run.final.endPTS.seconds - 0.5, 'video continues to the end');
+    assert(run.final.diagnostics.counters.dropped.commitBacklog > 0, 'dropped frames are counted');
+    assertAudioContinuous(run, 'commit-backlog');
+    report.checks.commitBacklogIsAGap = { passed: true, gapSeconds: gapEnd.pts.seconds - gap.pts.seconds,
+      droppedFrames: run.final.diagnostics.counters.dropped.commitBacklog };
+  }
   const output = path.join(data, 'capture-recovery-validation.json');
   fs.writeFileSync(output, JSON.stringify(report, null, 2));
   console.log(JSON.stringify({ ...report, reportFile: output }, null, 2));

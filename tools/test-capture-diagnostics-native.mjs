@@ -152,7 +152,7 @@ try {
     assert.deepEqual(snapshot.targetProbe, {}, 'synthetic diagnostics never enumerate real windows');
     assert.deepEqual(Object.keys(counters(snapshot, 'received')).sort(), ['microphone', 'system', 'video']);
     assert.deepEqual(Object.keys(counters(snapshot, 'videoStatus')).sort(), ['blank', 'complete', 'idle', 'missing', 'started', 'stopped', 'suspended', 'unknown']);
-    assert.deepEqual(Object.keys(counters(snapshot, 'dropped')).sort(), ['encoderBackpressure', 'invalidPTS', 'invalidSample', 'missingPixels', 'paused', 'videoUnavailable']);
+    assert.deepEqual(Object.keys(counters(snapshot, 'dropped')).sort(), ['commitBacklog', 'encoderBackpressure', 'invalidPTS', 'invalidSample', 'missingPixels', 'paused', 'videoUnavailable']);
     for (const group of ['received', 'videoStatus', 'dropped']) {
       for (const count of Object.values(counters(snapshot, group))) assert(Number.isSafeInteger(count) && count >= 0);
     }
