@@ -1021,6 +1021,20 @@ function sessionPlaybackMeeting(ui, { videoRanges = [[0, 2], [2, 4], [10, 12]], 
 }
 const fullSessionAudio = [{ pts:{ seconds:100 }, frames:50856, frameOffset:0 }];
 
+test('playback polling derives the segment list once per manifest, not on every tick', async () => {
+  const ui = harness(() => fullSessionAudio), value = sessionPlaybackMeeting(ui);
+  await ui.get('play-session').click();
+  // Count every traversal of the manifest's segment lists from here on.
+  let reads = 0;
+  ui.run('current.manifest').segments = new Proxy(value.manifest.segments, { get(target, key) { if (key === Symbol.iterator || key === 'length') reads++; return Reflect.get(target, key); } });
+  for (let i = 0; i < 20; i++) { ui.advance(150); await ui.run('updateSessionPlayback()'); }
+  assert.equal(reads, 0, 'a tick must reuse the list derived for this manifest');
+  assert.ok(Math.abs(Number(ui.get('timeline').value) - 3) < 1e-9);
+  ui.run('renderMeeting(JSON.parse(JSON.stringify(current)), false)');
+  ui.advance(150); await ui.run('updateSessionPlayback()');
+  assert.ok(Math.abs(Number(ui.get('timeline').value) - 3.15) < 1e-9, 'a refreshed manifest is derived again and playback continues');
+});
+
 test('meeting playback shows full duration and traverses video fragments without restarting its clock', async () => {
   const ui = harness(() => fullSessionAudio); sessionPlaybackMeeting(ui);
   assert.equal(ui.get('playback-duration').textContent, '00:50'); assert.equal(ui.get('timeline').max, 50.856);

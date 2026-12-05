@@ -497,8 +497,21 @@ async function openMeeting(id) {
   }
 }
 function origin() { return current?.manifest.timeline?.originPTS?.seconds || 0; }
-function allClips() { return [...(current?.manifest.segments || []), ...(current?.manifest.recovered || [])]; }
-function videoClips() { return allClips().filter(s => s.kind === 'video').sort((a,b) => a.startPTS.seconds - b.startPTS.seconds); }
+// Playback polls several times a second; derive the clip list once for each
+// manifest the server returns, not on every tick.
+const clipIndexes = new WeakMap();
+function clipIndex(manifest = current?.manifest) {
+  if (!manifest) return { video:[], hasAudio:false };
+  let index = clipIndexes.get(manifest);
+  if (!index) {
+    const clips = [...(manifest.segments || []), ...(manifest.recovered || [])];
+    index = { video:clips.filter(s => s.kind === 'video').sort((a,b) => a.startPTS.seconds - b.startPTS.seconds),
+      hasAudio:clips.some(c => ['system','microphone'].includes(c.kind)) };
+    clipIndexes.set(manifest, index);
+  }
+  return index;
+}
+function videoClips() { return clipIndex().video; }
 const playbackNow = () => typeof performance !== 'undefined' ? performance.now() : Date.now();
 function sessionDuration() { return Math.max(0, Number(current?.manifest.durationSeconds) || 0); }
 // The picture plays on the session clock while meeting audio is preparing,
@@ -649,7 +662,7 @@ function renderMeeting(value, initial) {
   if (initial) { meetingPlayback = hasMeetingAudio() ? null : {status:'video-only'}; renderPlaybackState(); }
   if (meetingTab === 'playback' && !meetingPlayback) void ensureMeetingPlayback(true).catch(e => showMessage(e.message));
 }
-function hasMeetingAudio() { return allClips().some(c => ['system','microphone'].includes(c.kind)); }
+function hasMeetingAudio() { return clipIndex().hasAudio; }
 function resetMeetingAudio() {
   const audio = $('meeting-audio'); audio.pause();
   audioReady?.reject(new Error('Playback selection changed.'));
@@ -778,7 +791,7 @@ function updateSessionVideo() {
   if (!clip) {
     if (sourceClip || switching) { videoLoadRevision++; sourceClip = null; switching = false; video.pause(); }
     const next = videoClips().find(value => value.startPTS.seconds > global);
-    const audioHint = allClips().some(value => ['microphone','system'].includes(value.kind)) ? ' Available audio continues during playback.' : ' No audio was saved for this recording.';
+    const audioHint = hasMeetingAudio() ? ' Available audio continues during playback.' : ' No audio was saved for this recording.';
     placeholder.textContent = (next ? `Video unavailable at this time. The next saved picture starts at ${seconds(next.startPTS.seconds - origin())}.` : 'Video unavailable at this time.') + audioHint;
     return;
   }
