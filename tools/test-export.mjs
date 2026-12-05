@@ -82,6 +82,25 @@ async function fragmentedAudioRegression() {
 }
 const fragmented = await fragmentedAudioRegression();
 console.log(`Fragmented audio regression: ${fragmented.spans} spans mixed in ${fragmented.seconds.toFixed(1)} s`);
+// A worker that stops advancing must end itself with a clear reason. A FIFO
+// with no writer blocks the first read forever, like a parked AVFoundation.
+async function stalledWorkerRegression() {
+  const meeting = path.join(data, 'meetings', 'stalled-worker-fixture'), raw = path.join(meeting, 'raw'), jobId = crypto.randomUUID(), job = path.join(meeting, 'exports', jobId);
+  fs.mkdirSync(raw, { recursive: true }); fs.mkdirSync(job, { recursive: true });
+  execFileSync('/usr/bin/mkfifo', [path.join(raw, 'microphone-000001.wav')]);
+  fs.writeFileSync(path.join(job, 'export-plan.json'), JSON.stringify({ durationSeconds: 5, video: [], mixedAudioGainPerSource: 1, jitterToleranceMs: 2,
+    audio: [{ path: 'raw/microphone-000001.wav', source: 'microphone', sampleRate: 48000, spans: [{ startSeconds: 0, frameOffset: 0, frames: 48000 }] }] }));
+  fs.writeFileSync(path.join(job, 'export-status.json'), JSON.stringify({ id: jobId, createdAt: new Date().toISOString(), status: 'queued', files: [] }));
+  const started = Date.now(), worker = spawn(exportBinary, ['--archive', meeting, '--job', jobId], { stdio: 'ignore', env: { ...process.env, MEETING_EXPORT_STALL_SECONDS: '2' } });
+  const exit = await Promise.race([new Promise(resolve => worker.on('exit', code => resolve(code))), sleep(20000).then(() => 'timeout')]);
+  if (exit === 'timeout') worker.kill('SIGKILL');
+  assert.notEqual(exit, 'timeout', 'A stalled worker must stop itself');
+  const status = JSON.parse(fs.readFileSync(path.join(job, 'export-status.json')));
+  assert.equal(status.status, 'failed'); assert.equal(status.reason, 'stalled'); assert.match(status.error, /without progress/);
+  assert(Date.now() - started < 10000, 'The stall is detected near its limit');
+}
+await stalledWorkerRegression();
+console.log('Stalled worker regression: failed itself with reason "stalled"');
 const m = archives.create({ window: { id: 1, app: 'Fixture', title: 'Synthetic export validation' }, microphone: true, systemAudio: true }, defaults.recording, '合成数据 · 会议资料和音视频合并');
 const child = spawn(path.join(root, '.build', 'archivecap'), ['fixture', '--dir', archives.raw(m.id), '--mic', '--system-audio', '--segment-seconds', '5'], { stdio: 'ignore' });
 async function wait(fn, timeout = 30000) { const end = Date.now() + timeout; while (Date.now() < end) { const value = fn(); if (value) return value; await sleep(100); } throw new Error('Export validation timed out'); }

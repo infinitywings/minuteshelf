@@ -6,6 +6,10 @@ const { atomicWrite, readJSON, jsonLines, isLive } = require('./archive-store');
 const { relativeFile } = require('./meeting-artifacts');
 const fail = (message, statusCode = 400) => Object.assign(new Error(message), { statusCode });
 const JITTER_SECONDS = 0.002;
+// The worker stops itself after 2 minutes without progress; this is the
+// server's backstop for a worker that cannot (a hung process, an old build).
+const STALL_MS = 5 * 60 * 1000, KILL_GRACE_MS = 5000;
+const RUNNING = ['queued', 'processing'];
 
 // Map sample spans to PTS. Coalesce only if accumulated drift stays below 2ms;
 // pauses/discontinuities create new spans, never disappear by concatenation.
@@ -61,7 +65,7 @@ function exportPlan(archives, id, { audioSources = ['system', 'microphone'] } = 
     interruptedTail: manifest.interruptedTail, rawUnchanged: true };
 }
 function workerLive(state) {
-  if (!state?.pid || !['queued', 'processing'].includes(state.status)) return false;
+  if (!state?.pid || !RUNNING.includes(state.status)) return false;
   try { process.kill(state.pid, 0); } catch { return false; }
   const command = spawnSync('/bin/ps', ['-p', String(state.pid), '-o', 'comm='], { encoding: 'utf8' }).stdout?.trim() || '';
   return /(?:^|\/)archive-export$/.test(command);
@@ -78,8 +82,10 @@ function playbackRevision(archives, manifest) {
   return crypto.createHash('sha256').update(JSON.stringify({ version: 1, duration: manifest.durationSeconds, origin: manifest.timeline?.originPTS, files })).digest('hex');
 }
 class MediaExports {
-  constructor(archives, artifacts, { binary = path.join(__dirname, '..', '.build', 'archive-export'), spawnWorker = spawn } = {}) {
+  constructor(archives, artifacts, { binary = path.join(__dirname, '..', '.build', 'archive-export'), spawnWorker = spawn,
+    stallMs = STALL_MS, killGraceMs = KILL_GRACE_MS } = {}) {
     this.archives = archives; this.artifacts = artifacts; this.binary = binary; this.spawnWorker = spawnWorker;
+    this.stallMs = stallMs; this.killGraceMs = killGraceMs;
     this.inFlight = new Set();
   }
   jobs(id) {
@@ -94,20 +100,27 @@ class MediaExports {
     return fs.readdirSync(root).filter(id => /^[a-f0-9-]{36}$/.test(id)).map(jobId => {
       const file = path.join(root, jobId, 'export-status.json'), state = readJSON(file);
       if (!state) return null;
-      if (['queued', 'processing'].includes(state.status) && !workerLive(state)) {
+      if (RUNNING.includes(state.status) && !workerLive(state)) {
         // The independent worker can commit its terminal status and exit
         // between our initial read and the PID check. Preserve that commit.
         const latest = readJSON(file);
-        if (!latest || !['queued', 'processing'].includes(latest.status) || latest.pid !== state.pid) return latest;
+        if (!latest || !RUNNING.includes(latest.status) || latest.pid !== state.pid) return latest;
         latest.status = 'interrupted'; latest.error = 'Export was interrupted. Try exporting again; the originals are preserved.';
         atomicWrite(file, JSON.stringify(latest, null, 2));
         return latest;
+      }
+      // A live process proves nothing: judge by when progress last advanced.
+      // updatedAt is rewritten even while the worker is stuck.
+      const advancedAt = Date.parse(state.progressAt || state.startedAt || state.createdAt);
+      if (RUNNING.includes(state.status) && Date.now() - advancedAt > this.stallMs) {
+        return this.terminate(id, state, { status: 'failed', reason: 'stalled',
+          error: `Stopped after ${Math.round(this.stallMs / 60000)} minutes without progress. Try again; the originals are preserved.` });
       }
       return state;
     }).filter(Boolean).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
   }
   active() { return this.archives.ids().flatMap(id => this.jobStates(id).filter(workerLive).map(job => ({ meetingId: id, job }))); }
-  playback(id, { create = false } = {}) {
+  playback(id, { create = false, retry = false } = {}) {
     const manifest = this.archives.refresh(id);
     if (['starting', 'recording', 'paused', 'finalizing'].includes(manifest.status) || isLive(this.archives.status(id))) return { status: 'recording' };
     if (![...manifest.segments, ...(manifest.recovered || [])].some(s => ['system', 'microphone'].includes(s.kind))) return { status: 'video-only' };
@@ -120,7 +133,9 @@ class MediaExports {
         if (fs.statSync(file).size > 0) return { status: 'ready', revision, jobId: job.id, path: audio.path, durationSeconds: manifest.durationSeconds };
       } catch { /* Rebuild a missing cache; raw recordings are unchanged. */ }
     }
-    if (job && ['queued', 'processing'].includes(job.status)) return { status: 'preparing', revision, jobId: job.id, progress: job.progress || 0 };
+    // Retry replaces a job that is still running, e.g. one the user judges stuck.
+    if (job && RUNNING.includes(job.status) && retry && create) this.terminate(id, job, { status: 'cancelled', reason: 'cancelled', error: 'Replaced by a new attempt.' });
+    else if (job && RUNNING.includes(job.status)) return { status: 'preparing', revision, jobId: job.id, progress: job.progress || 0 };
     if (create) {
       try {
         const started = this.start(id, { audioOnly: true, purpose: 'playback', inputRevision: revision });
@@ -146,7 +161,7 @@ class MediaExports {
     try {
       const child = this.spawnWorker(this.binary, ['--archive', root, '--job', jobId], { detached: true, stdio: ['ignore', log, log] });
       this.inFlight.add(id);
-      state.pid = child.pid; atomicWrite(stateFile, JSON.stringify(state, null, 2));
+      state.pid = child.pid; state.startedAt = new Date().toISOString(); atomicWrite(stateFile, JSON.stringify(state, null, 2));
       child.on('error', error => { const latest = readJSON(stateFile, state); latest.status = 'failed'; latest.error = error.message; atomicWrite(stateFile, JSON.stringify(latest, null, 2)); });
       child.on('close', code => {
         try {
@@ -157,11 +172,35 @@ class MediaExports {
       child.unref(); return state;
     } finally { fs.closeSync(log); }
   }
+  // Records the verdict first, then stops the worker's whole process group.
+  // The verdict is written again once the worker is gone, so a status write
+  // racing the signal cannot resurrect the job.
+  terminate(meetingId, job, verdict) {
+    const file = path.join(this.archives.dir(meetingId), 'exports', job.id, 'export-status.json');
+    const final = { ...(readJSON(file) || job), ...verdict, updatedAt: new Date().toISOString() };
+    atomicWrite(file, JSON.stringify(final, null, 2));
+    this.inFlight.delete(meetingId);
+    if (job.pid) {
+      const signal = name => { try { process.kill(-job.pid, name); } catch { try { process.kill(job.pid, name); } catch {} } };
+      const named = workerLive(job);
+      if (named) signal('SIGTERM');
+      setTimeout(() => {
+        if (named && workerLive(job)) signal('SIGKILL');
+        // The meeting may have been moved to the trash meanwhile.
+        try { atomicWrite(file, JSON.stringify(final, null, 2)); } catch {}
+      }, this.killGraceMs).unref();
+    }
+    return final;
+  }
+  cancel(id, jobId) {
+    const job = this.jobStates(id).find(j => j.id === jobId);
+    if (!job) throw fail('Export not found.', 404);
+    if (!RUNNING.includes(job.status)) return job;
+    return this.terminate(id, job, { status: 'cancelled', reason: 'cancelled', error: 'Cancelled.' });
+  }
   cancelForRecording() {
     for (const { meetingId, job } of this.active()) {
-      try { process.kill(job.pid, 'SIGTERM'); } catch {}
-      const stateFile = path.join(this.archives.dir(meetingId), 'exports', job.id, 'export-status.json');
-      atomicWrite(stateFile, JSON.stringify({ ...job, status: 'interrupted', error: 'Export stopped to prioritize a new recording. You can export again later.' }, null, 2));
+      this.terminate(meetingId, job, { status: 'interrupted', reason: 'recording', error: 'Export stopped to prioritize a new recording. You can export again later.' });
     }
   }
 }

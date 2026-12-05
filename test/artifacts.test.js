@@ -188,3 +188,76 @@ test('HTTP artifact import/download and folder opening require auth; documents j
   assert.equal(opened, archives.dir(m.id));
   assert.equal((await fetch(`${base}/artifact?path=..%2Fmanifest.json`, { headers })).status, 404);
 });
+async function sleeper(t, root) {
+  // A harmless sleeper named like the worker exercises the PID/name check,
+  // its own process group and real signals. A copied system binary may exit
+  // by SIGKILL on any signal, so tests assert that it stops, not how.
+  const binary=path.join(root,'archive-export');fs.copyFileSync('/bin/sleep',binary);fs.chmodSync(binary,0o700);
+  const child=spawn(binary,['30'],{stdio:'ignore',detached:true});
+  const exited=new Promise(resolve=>child.once('exit',(code,signal)=>resolve(signal||code)));
+  t.after(async()=>{try{process.kill(child.pid,'SIGKILL');}catch{}await exited;});
+  await new Promise((resolve,reject)=>{child.once('spawn',resolve);child.once('error',reject);});
+  return {child,exited};
+}
+function liveJob(archives,m,pid,extra={}) {
+  const jobId=crypto.randomUUID(), jobDir=path.join(archives.dir(m.id),'exports',jobId);fs.mkdirSync(jobDir,{recursive:true});
+  const state={id:jobId,meetingId:m.id,pid,status:'processing',progress:.037,createdAt:new Date(Date.now()-3600000).toISOString(),...extra};
+  atomicWrite(path.join(jobDir,'export-status.json'),JSON.stringify(state));
+  return {jobId,jobDir,read:()=>JSON.parse(fs.readFileSync(path.join(jobDir,'export-status.json')))};
+}
+test('a live export that stops advancing is terminated and marked stalled even while it rewrites its status', async t => {
+  const {root,archives,artifacts,m}=fixture(t), worker=await sleeper(t,root);
+  const now=Date.now(), job=liveJob(archives,m,worker.child.pid,{updatedAt:new Date(now).toISOString(),progressAt:new Date(now-11*60000).toISOString()});
+  const exports=new MediaExports(archives,artifacts,{stallMs:10*60000,killGraceMs:50});
+  const [state]=exports.jobs(m.id);
+  assert.equal(state.status,'failed');assert.equal(state.reason,'stalled');assert.match(state.error,/progress/);
+  assert.ok(await worker.exited,'The worker process is stopped');assert.equal(exports.active().length,0);
+  await new Promise(resolve=>setTimeout(resolve,100));
+  assert.equal(job.read().status,'failed','The stalled verdict survives a late worker write');
+});
+test('a slow export that still advances is left running', async t => {
+  const {root,archives,artifacts,m}=fixture(t), worker=await sleeper(t,root);
+  liveJob(archives,m,worker.child.pid,{progressAt:new Date(Date.now()-60000).toISOString()});
+  const exports=new MediaExports(archives,artifacts,{stallMs:10*60000});
+  assert.equal(exports.jobs(m.id)[0].status,'processing');assert.equal(exports.active().length,1);
+});
+test('cancel stops a running export, records it and is harmless to repeat', async t => {
+  const {root,archives,artifacts,m}=fixture(t), worker=await sleeper(t,root);
+  const job=liveJob(archives,m,worker.child.pid,{progressAt:new Date().toISOString()});
+  const exports=new MediaExports(archives,artifacts,{killGraceMs:50});
+  const cancelled=exports.cancel(m.id,job.jobId);
+  assert.equal(cancelled.status,'cancelled');assert.ok(await worker.exited,'The worker process is stopped');
+  assert.equal(exports.cancel(m.id,job.jobId).status,'cancelled');
+  assert.throws(()=>exports.cancel(m.id,crypto.randomUUID()),/not found/);
+});
+test('HTTP cancel stops an export job and requires auth', async t => {
+  const { root, archives, m } = fixture(t), worker = await sleeper(t, root);
+  const job = liveJob(archives, m, worker.child.pid, { progressAt: new Date().toISOString() });
+  const runtime = createRecorderServer({ dataDir: root, store: archives, config: defaults, token: 'cancel-test' });
+  runtime.exports.killGraceMs = 50;
+  await new Promise(resolve => runtime.server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => { runtime.server.close(resolve); runtime.server.closeAllConnections(); }));
+  const url = `http://127.0.0.1:${runtime.server.address().port}/api/meetings/${m.id}/export-cancel/${job.jobId}`;
+  assert.equal((await fetch(url, { method: 'POST' })).status, 401);
+  const response = await fetch(url, { method: 'POST', headers: { Authorization: 'Bearer cancel-test' } });
+  assert.equal(response.status, 200); assert.equal((await response.json()).status, 'cancelled');
+  assert.ok(await worker.exited); assert.equal(job.read().status, 'cancelled');
+  await new Promise(resolve => setTimeout(resolve, 100));
+});
+function sleeperExports(t, f) {
+  // Real processes named like the worker, so liveness checks behave as in use.
+  const binary = path.join(f.root, 'archive-export'); fs.copyFileSync('/bin/sleep', binary); fs.chmodSync(binary, 0o700);
+  const children = [];
+  t.after(() => { for (const child of children) try { process.kill(child.pid, 'SIGKILL'); } catch {} });
+  const exports = new MediaExports(f.archives, f.artifacts, { binary, killGraceMs: 50,
+    spawnWorker: (file, args, options) => { const child = spawn(binary, ['30'], options); children.push(child); return child; } });
+  return { exports, children };
+}
+test('retrying playback preparation replaces a running job with a new one', async t => {
+  const f = playbackFixture(t), { exports } = sleeperExports(t, f), first = exports.playback(f.m.id, { create: true });
+  assert.equal(exports.playback(f.m.id, { create: true }).jobId, first.jobId, 'Without retry the running job is reused');
+  const retried = exports.playback(f.m.id, { create: true, retry: true });
+  assert.equal(retried.status, 'preparing'); assert.notEqual(retried.jobId, first.jobId);
+  assert.equal(exports.jobs(f.m.id).find(j => j.id === first.jobId).status, 'cancelled');
+  await new Promise(resolve => setTimeout(resolve, 100));
+});

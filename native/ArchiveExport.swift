@@ -33,6 +33,38 @@ func sourceURL(_ root: URL, _ relative: String) throws -> URL {
     guard url.path.hasPrefix(root.resolvingSymlinksInPath().path + "/"), FileManager.default.fileExists(atPath: url.path) else { throw problem("Source not in this meeting archive") }
     return url
 }
+func removePartials(_ job: URL) {
+    for name in (try? FileManager.default.contentsOfDirectory(atPath: job.path)) ?? [] where name.contains(".partial.") {
+        try? FileManager.default.removeItem(at: job.appendingPathComponent(name))
+    }
+}
+
+// AVFoundation can park every CoreMedia thread without returning or failing.
+// The watchdog runs on its own thread so it still fires when the main actor
+// is blocked, records why the job stopped, and ends the process.
+final class Watchdog: @unchecked Sendable {
+    let lock = NSLock(), limit: TimeInterval, job: URL
+    var lastAdvance = Date(), phase = "Starting"
+    init(job: URL, limit: TimeInterval) { self.job = job; self.limit = limit }
+    func advanced(_ phase: String) { lock.lock(); lastAdvance = Date(); self.phase = phase; lock.unlock() }
+    func start() {
+        Thread.detachNewThread { [self] in
+            while true {
+                Thread.sleep(forTimeInterval: min(1, limit / 4))
+                lock.lock(); let idle = Date().timeIntervalSince(lastAdvance), current = phase; lock.unlock()
+                guard idle > limit else { continue }
+                let statusURL = job.appendingPathComponent("export-status.json")
+                var state = ((try? JSONSerialization.jsonObject(with: Data(contentsOf: statusURL))) as? [String: Any]) ?? [:]
+                state["status"] = "failed"; state["reason"] = "stalled"; state["phase"] = "Failed"
+                state["error"] = "Stopped after \(Int(limit)) seconds without progress (\(current)). Try again; the originals are preserved."
+                state["updatedAt"] = ISO8601DateFormatter().string(from: Date())
+                try? saveJSON(state, statusURL); removePartials(job)
+                fputs("Export stalled during \(current)\n", stderr); exit(3)
+            }
+        }
+    }
+}
+
 // One output sample position per source sample period. Every edit is an
 // integer frame index on this grid, so nothing depends on how AVFoundation
 // rounds nanosecond edit times.
@@ -139,19 +171,27 @@ final class SourceStream {
 }
 
 @MainActor final class ExportWorker {
-    let root: URL; let job: URL; let plan: Plan; let statusURL: URL
+    let root: URL; let job: URL; let plan: Plan; let statusURL: URL; let watchdog: Watchdog
     var state: [String: Any]; var files: [[String: Any]] = []; var adjustments: [[String: Any]] = []
-    init(root: URL, jobId: String) throws {
-        self.root = root; job = root.appendingPathComponent("exports/" + jobId)
+    var lastProgress: Float = -1, lastPhase = ""
+    init(root: URL, jobId: String, watchdog: Watchdog) throws {
+        self.root = root; self.watchdog = watchdog; job = root.appendingPathComponent("exports/" + jobId)
         statusURL = job.appendingPathComponent("export-status.json")
         guard let saved = try JSONSerialization.jsonObject(with: Data(contentsOf: statusURL)) as? [String: Any] else { throw problem("Invalid export status") }
         state = saved
         plan = try JSONDecoder().decode(Plan.self, from: Data(contentsOf: job.appendingPathComponent("export-plan.json")))
         state["pid"] = getpid(); state["status"] = "processing"
     }
+    // progressAt moves only when work advances, so a reader can tell a slow
+    // job from a stuck one; updatedAt alone moves on every status write.
     func update(_ progress: Float, _ phase: String) throws {
+        let now = ISO8601DateFormatter().string(from: Date())
+        if progress > lastProgress || phase != lastPhase {
+            lastProgress = max(lastProgress, progress); lastPhase = phase
+            state["progressAt"] = now; watchdog.advanced(phase)
+        }
         state["progress"] = progress; state["phase"] = phase; state["files"] = files
-        state["updatedAt"] = ISO8601DateFormatter().string(from: Date()); try saveJSON(state, statusURL)
+        state["updatedAt"] = now; try saveJSON(state, statusURL)
     }
     func blackPlaceholder(_ url: URL) async throws -> AVURLAsset {
         // Gap instructions without a real source sample can disappear from an
@@ -472,7 +512,10 @@ final class SourceStream {
                 print(String(data: try JSONSerialization.data(withJSONObject: report, options: [.sortedKeys]), encoding: .utf8)!); exit(0)
             }
             guard args.count == 5, args[1] == "--archive", args[3] == "--job", UUID(uuidString: args[4]) != nil else { throw problem("Use --archive <meeting-directory> --job <uuid>") }
-            let value = try ExportWorker(root: URL(fileURLWithPath: args[2]), jobId: args[4]); worker = value
+            let root = URL(fileURLWithPath: args[2])
+            let limit = Double(ProcessInfo.processInfo.environment["MEETING_EXPORT_STALL_SECONDS"] ?? "") ?? 120
+            let watchdog = Watchdog(job: root.appendingPathComponent("exports/" + args[4]), limit: max(1, limit)); watchdog.start()
+            let value = try ExportWorker(root: root, jobId: args[4], watchdog: watchdog); worker = value
             try await value.run(); exit(0)
         } catch {
             if let worker { worker.state["status"] = "failed"; worker.state["error"] = error.localizedDescription; try? worker.update(0, "Failed") }

@@ -501,9 +501,15 @@ function allClips() { return [...(current?.manifest.segments || []), ...(current
 function videoClips() { return allClips().filter(s => s.kind === 'video').sort((a,b) => a.startPTS.seconds - b.startPTS.seconds); }
 const playbackNow = () => typeof performance !== 'undefined' ? performance.now() : Date.now();
 function sessionDuration() { return Math.max(0, Number(current?.manifest.durationSeconds) || 0); }
-function canPlayMeeting() { return sessionDuration() > 0 && ['ready','video-only'].includes(meetingPlayback?.status); }
+// The picture plays on the session clock while meeting audio is preparing,
+// failed or cancelled; audio joins only once its prepared file is ready.
+function canPlayMeeting() {
+  const state = meetingPlayback?.status;
+  return sessionDuration() > 0 && (['ready','video-only'].includes(state) || (!!state && state !== 'recording' && videoClips().length > 0));
+}
+function meetingAudioActive() { return hasMeetingAudio() && meetingPlayback?.status === 'ready'; }
 function sessionPosition() {
-  if (rawPlaying && hasMeetingAudio() && meetingPlayback?.status === 'ready') return Math.min(sessionDuration(), $('meeting-audio').currentTime || 0);
+  if (rawPlaying && meetingAudioActive()) return Math.min(sessionDuration(), $('meeting-audio').currentTime || 0);
   return rawPlaying ? Math.min(sessionDuration(), rawStartedPosition + (playbackNow() - rawStartedAt) / 1000) : rawPosition;
 }
 function currentTimelineGesture(gesture = timelineGesture) { return gesture && gesture.id === selected && gesture.revision === meetingLoadRevision; }
@@ -637,17 +643,23 @@ function renderPlaybackState() {
     missing:'Prepare this meeting for continuous playback.',
     failed:'Playback preparation failed.',
     interrupted:'Playback preparation was interrupted.',
+    cancelled:'Playback preparation was cancelled.',
     blocked:'Playback preparation is waiting.'
   };
+  const pictureOnly = !['ready','video-only','recording'].includes(state) && canPlayMeeting() ? ' You can play the picture without audio meanwhile.' : '';
   $('playback-state').textContent = (labels[state] || 'Preparing playback…')
     + (state === 'preparing' ? ` ${Math.round((meetingPlayback.progress || 0) * 100)}%` : '')
-    + (meetingPlayback?.error ? ` ${meetingPlayback.error}` : '');
-  $('playback-prepare').hidden = !['missing','failed','interrupted','blocked'].includes(state);
+    + (meetingPlayback?.error ? ` ${meetingPlayback.error}` : '') + pictureOnly;
+  $('playback-prepare').hidden = !['missing','failed','interrupted','cancelled','blocked','preparing'].includes(state);
   $('playback-prepare').textContent = state === 'missing' ? 'Prepare playback' : 'Retry preparation';
+  $('playback-cancel').hidden = state !== 'preparing' || !meetingPlayback?.jobId;
   $('play-session').disabled = !canPlayMeeting();
   if (state === 'ready' && audioReady && !audioReady.loaded) $('playback-state').textContent = 'Loading meeting audio…';
 }
 function applyPlaybackState(state) {
+  // Picture-only playback ran on the wall clock. Stop it where it is, so the
+  // audio clock takes over from the same position on the next Play.
+  if (state.status === 'ready' && meetingPlayback?.status !== 'ready' && rawPlaying) pauseRawPlayback();
   meetingPlayback = state;
   if (state.status === 'ready') {
     const audio = $('meeting-audio'), url = artifactURL(selected, state.path, true);
@@ -691,7 +703,9 @@ async function ensureMeetingPlayback(create = false) {
   const request = (async () => {
     let state = await api(`/api/meetings/${id}/playback`);
     if (id !== selected || revision !== meetingLoadRevision) return;
-    if (create && !['ready','preparing','recording','video-only'].includes(state.status)) state = await post(`/api/meetings/${id}/playback`);
+    // Only a never-prepared meeting starts on its own. A failed, cancelled or
+    // interrupted attempt waits for Retry, so Play cannot restart a stuck job.
+    if (create && ['missing','blocked'].includes(state.status)) state = await post(`/api/meetings/${id}/playback`);
     if (id !== selected || revision !== meetingLoadRevision) return;
     if (create && state.status === 'ready' && meetingPlayback?.status === 'failed') $('meeting-audio').dataset.clip = '';
     applyPlaybackState(state); return state;
@@ -763,15 +777,17 @@ async function seek(relative, play) {
     try { await ensureMeetingPlayback(true); }
     catch (error) { if (id !== selected || revision !== playbackRevision) return; throw error; }
     if (id !== selected || revision !== playbackRevision) return;
-    if (meetingPlayback?.status !== 'ready') { renderSessionPosition(); updateSessionVideo(); return; }
-    try { await audioReady?.promise; }
-    catch (error) { if (id !== selected || revision !== playbackRevision) return; throw error; }
-    if (id !== selected || revision !== playbackRevision) return;
-    $('meeting-audio').currentTime = rawPosition;
+    if (meetingAudioActive()) {
+      try { await audioReady?.promise; }
+      catch (error) { if (id !== selected || revision !== playbackRevision) return; throw error; }
+      if (id !== selected || revision !== playbackRevision) return;
+      $('meeting-audio').currentTime = rawPosition;
+    }
   }
+  if (play && !canPlayMeeting()) { renderSessionPosition(); updateSessionVideo(); return; }
   if (play && rawPosition < sessionDuration()) {
     rawPlaying = true; rawStartedAt = playbackNow(); rawStartedPosition = rawPosition;
-    if (hasMeetingAudio()) {
+    if (meetingAudioActive()) {
       try { await $('meeting-audio').play(); }
       catch (error) { if (id === selected && revision === playbackRevision) { pauseRawPlayback(); meetingPlayError = `Meeting audio could not start: ${error.message}. Press Play to retry.`; throw new Error(meetingPlayError); } }
       if (id !== selected || revision !== playbackRevision) { if (!rawPlaying) pauseAudio(); return; }
@@ -860,8 +876,10 @@ function renderExports(jobs) {
   if (artifactState) artifactState.exports = jobs;
   exportSignature = JSON.stringify(jobs.map(j => [j.id, j.status, j.files?.length]));
   const latest = jobs[0];
-  const labels = { queued:'Starting export', processing:'Merging', ready:'Saved', failed:'Export failed', interrupted:'Export interrupted. Try again.' };
+  const labels = { queued:'Starting export', processing:'Merging', ready:'Saved', failed:'Export failed', interrupted:'Export interrupted. Try again.', cancelled:'Export cancelled' };
   $('export-state').textContent = latest ? `${labels[latest.status] || latest.status}${latest.status === 'processing' ? ` · ${Math.round((latest.progress || 0) * 100)}%` : ''}${latest.error ? ` · ${latest.error}` : ''}` : 'No merged export yet';
+  const running = jobs.find(job => ['queued','processing'].includes(job.status) && job.purpose !== 'playback');
+  $('export-cancel').hidden = !running; $('export-cancel').dataset.job = running?.id || '';
   const exportedFiles = jobs.flatMap(job => (job.files || []).filter(item => artifactState?.entries.some(e => e.path === item.path)).map(item => [item.path, job.createdAt]));
   updateList('export-files', [selected, exportedFiles], root => {
     root.replaceChildren();
@@ -893,6 +911,11 @@ $('documents-import').onclick = run(async () => {
     if (selected === id) { $('document-state').textContent = `Local document copies saved: ${count}`; $('document-files').value = ''; await loadArtifacts(id); }
   } catch (error) { if (selected === id) $('document-state').textContent = `Imported ${count}; ${error.message}`; throw error; }
   finally { $('documents-import').disabled = false; }
+});
+$('export-cancel').onclick = run(async () => {
+  const id = selected, jobId = $('export-cancel').dataset.job;
+  if (!jobId) return;
+  await post(`/api/meetings/${id}/export-cancel/${jobId}`); if (selected === id) await loadArtifacts(id);
 });
 $('export-media').onclick = run(async () => {
   const id = selected;
@@ -1043,7 +1066,23 @@ $('timeline').onkeydown = event => {
 };
 $('timeline').onkeyup = event => { if (timelineKeys.has(event.key)) return run(() => commitTimelineGesture('release'))(); };
 $('play-session').onclick = run(async () => { if (rawPlaying) pauseRawPlayback(); else await seek(rawPosition >= sessionDuration() ? 0 : rawPosition, true); });
-$('playback-prepare').onclick = run(() => ensureMeetingPlayback(true));
+// Retry always starts a fresh preparation, replacing one that is running.
+async function retryMeetingPlayback() {
+  if (!selected || !current) return;
+  const id = selected, revision = meetingLoadRevision;
+  if (meetingPlayback?.status === 'missing') return ensureMeetingPlayback(true);
+  const state = await post(`/api/meetings/${id}/playback`, { retry:true });
+  if (id !== selected || revision !== meetingLoadRevision) return;
+  $('meeting-audio').dataset.clip = ''; applyPlaybackState(state);
+}
+async function cancelMeetingPlayback() {
+  const id = selected, jobId = meetingPlayback?.jobId;
+  if (!id || !jobId) return;
+  await post(`/api/meetings/${id}/export-cancel/${jobId}`);
+  if (id === selected) applyPlaybackState(await api(`/api/meetings/${id}/playback`));
+}
+$('playback-prepare').onclick = run(retryMeetingPlayback);
+$('playback-cancel').onclick = run(cancelMeetingPlayback);
 $('playback-volume').oninput = () => { $('meeting-audio').volume = Math.max(0, Math.min(1, Number($('playback-volume').value))); };
 $('meeting-audio').onended = () => { if (meetingPlayback?.status === 'ready') { pauseRawPlayback(); rawPosition = sessionDuration(); renderSessionPosition(); updateSessionVideo(); } };
 $('meeting-audio').onwaiting = () => { if (rawPlaying) $('playback-state').textContent = 'Buffering meeting audio…'; };

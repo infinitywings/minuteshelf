@@ -159,10 +159,15 @@ function createRecorderServer(options = {}) {
           if (!action && req.method === 'GET') return json(res, 200, { ...store.meeting(id), projectId: projects.assignment(id) });
           if (action === 'playback' && req.method === 'GET') return json(res, 200, exports.playback(id));
           if (action === 'playback' && req.method === 'POST') {
-            await body(req);
+            const retry = (await body(req))?.retry === true;
             if (server.shuttingDown) return json(res, 503, { error: 'The app is quitting.' });
             if (analysis.worker || analysis.install?.running) return json(res, 200, { status: 'blocked', error: 'Pause analysis before preparing playback.' });
-            return json(res, 200, exports.playback(id, { create: true }));
+            return json(res, 200, exports.playback(id, { create: true, retry }));
+          }
+          if (action === 'export-cancel' && req.method === 'POST') {
+            await body(req);
+            if (!/^[a-f0-9-]{36}$/.test(file || '')) return json(res, 404, { error: 'Export not found.' });
+            return json(res, 200, exports.cancel(id, file));
           }
           if (action === 'analysis' && req.method === 'GET') return json(res, 200, file ? analysis.result(id, file) : analysis.state(id));
           if (action === 'analysis-preview' && req.method === 'POST') return json(res, 200, analysis.preview(id, await body(req)));
