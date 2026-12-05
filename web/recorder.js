@@ -559,6 +559,23 @@ function pauseRawPlayback() {
   rawPosition = sessionPosition(); rawPlaying = false;
   $('video').pause(); pauseAudio(); renderSessionPosition();
 }
+const clockText = n => { n = Math.max(0, Math.round(n || 0)); return `${Math.floor(n / 60)}:${(n % 60).toString().padStart(2, '0')}`; };
+// Seconds of the meeting covered by each recorded source's committed segments.
+function sourceCoverage(m) {
+  const origin = m.timeline?.originPTS?.seconds, duration = m.durationSeconds;
+  if (!Number.isFinite(origin) || !(duration > 0)) return [];
+  const covered = kind => {
+    const spans = [...(m.segments || []), ...(m.recovered || [])]
+      .filter(s => s.kind === kind && Number.isFinite(s.startPTS?.seconds) && Number.isFinite(s.endPTS?.seconds))
+      .map(s => [Math.max(0, s.startPTS.seconds - origin), Math.min(duration, s.endPTS.seconds - origin)])
+      .sort((a, b) => a[0] - b[0]);
+    let total = 0, reached = 0;
+    for (const [start, end] of spans) if (end > reached) { total += end - Math.max(start, reached); reached = end; }
+    return total;
+  };
+  return [['Picture', 'video', true], ['Microphone', 'microphone', m.selection?.microphone], ['Meeting audio', 'system', m.selection?.systemAudio]]
+    .filter(([, , selected]) => selected).map(([label, kind]) => ({ label, seconds:covered(kind) }));
+}
 function renderMeeting(value, initial) {
   const audioKey = manifest => JSON.stringify([manifest?.durationSeconds, manifest?.timeline?.originPTS,
     [...(manifest?.segments || []), ...(manifest?.recovered || [])].filter(s => ['system','microphone'].includes(s.kind)).map(s => [s.file,s.frames,s.startPTS,s.endPTS,s.recovered])]);
@@ -574,8 +591,19 @@ function renderMeeting(value, initial) {
   $('project-quick').textContent = project?.name || '＋ Add to project';
   document.querySelector('.capture-bar').classList.toggle('live', live);
   const unavailable = m.capture?.videoAvailable === false && m.status === 'recording';
-  $('capture-warning').hidden = !unavailable && !(m.interruptedTail?.length || m.gaps?.some(e => ['gap','error'].includes(e.event) || (e.event === 'frame-state' && e.usable === false)));
-  $('capture-warning').textContent = unavailable ? captureVideoWarning(m) : 'Recording gaps detected. See playback for details.';
+  const coverage = live || m.status === 'starting' ? [] : sourceCoverage(m), total = m.durationSeconds;
+  $('coverage').hidden = !coverage.length;
+  $('coverage').textContent = coverage.map((c, i) => `${c.label} ${clockText(c.seconds)}${i ? '' : ` of ${clockText(total)}`}`).join(' · ');
+  // A saved meeting is judged by how much of it each source covers, so a
+  // sub-second gap never raises the banner; low coverage is named exactly.
+  const low = coverage.filter(c => c.seconds < 0.95 * total);
+  const gapsDetected = m.interruptedTail?.length || m.gaps?.some(e => e.event === 'error') || (coverage.length
+    ? coverage.some(c => total - c.seconds >= 1)
+    : m.gaps?.some(e => e.event === 'gap' || (e.event === 'frame-state' && e.usable === false)));
+  $('capture-warning').textContent = unavailable ? captureVideoWarning(m)
+    : low.length ? `${low.map(c => `${c.label} was recorded for ${clockText(c.seconds)} of ${clockText(total)} (${Math.round(100 * c.seconds / total)}%).`).join(' ')} See playback for details.`
+    : 'Recording gaps detected. See playback for details.';
+  $('capture-warning').hidden = !unavailable && !low.length && !gapsDetected;
   const sourceLabel = m.selection.display ? `Entire display · ${m.selection.display.name || 'Display'}` : `${m.selection.window?.app || 'Window'} · ${m.selection.window?.title || 'Untitled window'}`;
   $('target').textContent = `${sourceLabel} · ${m.preset.fps} fps · ${m.audioScope === 'all-system' ? 'All system audio' : 'System audio off'}`;
   $('stop').hidden = !active; $('pause').hidden = !active; $('pause').textContent = m.status === 'paused' ? 'Resume' : 'Pause';

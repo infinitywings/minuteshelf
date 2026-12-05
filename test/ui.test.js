@@ -972,6 +972,44 @@ test('a video-only display archive labels its source and never claims audio is r
   assert.doesNotMatch(ui.get('write-health').textContent, /audio continues/i);
 });
 
+function savedMeeting({ duration = 4546, video = [[0, 267]], microphone = [[0, 4546]], system = [[0, 4546]], gaps = [] } = {}) {
+  const value = meeting('coverage'); value.manifest.durationSeconds = duration; value.manifest.timeline.originPTS.seconds = 100;
+  value.manifest.selection = { window:{ app:'zoom.us', title:'Zoom Meeting' }, microphone:true, systemAudio:true };
+  const span = kind => ([start, end], index) => ({ kind, file:`${kind}-${index}`, startPTS:{ seconds:100 + start }, endPTS:{ seconds:100 + end } });
+  value.manifest.segments = [...video.map(span('video')), ...microphone.map(span('microphone')), ...system.map(span('system'))];
+  value.manifest.gaps = gaps;
+  return value;
+}
+
+test('a saved meeting summarizes picture and audio coverage and names low coverage instead of a generic banner', () => {
+  const ui = harness(); ui.load(savedMeeting({ video:[[0, 200], [150, 267]] }));
+  assert.equal(ui.get('coverage').hidden, false);
+  assert.equal(ui.get('coverage').textContent, 'Picture 4:27 of 75:46 · Microphone 75:46 · Meeting audio 75:46');
+  assert.equal(ui.get('capture-warning').hidden, false);
+  assert.match(ui.get('capture-warning').textContent, /Picture was recorded for 4:27 of 75:46 \(6%\)/);
+  assert.doesNotMatch(ui.get('capture-warning').textContent, /Recording gaps detected/);
+});
+
+test('audio coverage below 95% is named; brief gaps under one second do not raise the banner', () => {
+  const low = harness(); low.load(savedMeeting({ video:[[0, 4546]], microphone:[[0, 1000], [2000, 4546]] }));
+  assert.match(low.get('capture-warning').textContent, /Microphone was recorded for 59:06 of 75:46 \(78%\)/);
+  assert.doesNotMatch(low.get('capture-warning').textContent, /Picture was recorded/);
+  const brief = harness();
+  brief.load(savedMeeting({ video:[[0, 2000], [2000.4, 4546]], gaps:[{ event:'gap', source:'video', reason:'frame-unavailable', pts:{ seconds:2100 } },
+    { event:'frame-state', usable:false, pts:{ seconds:2100 } }, { event:'gap-end', source:'video', pts:{ seconds:2100.4 } }] }));
+  assert.equal(brief.get('capture-warning').hidden, true, 'a 0.4 s picture gap is not a recording problem');
+  assert.equal(brief.get('coverage').textContent, 'Picture 75:46 of 75:46 · Microphone 75:46 · Meeting audio 75:46');
+  const longer = harness(); longer.load(savedMeeting({ video:[[0, 2000], [2030, 4546]] }));
+  assert.equal(longer.get('capture-warning').hidden, false, 'a 30 s gap above 95% coverage still shows the gaps banner');
+  assert.match(longer.get('capture-warning').textContent, /Recording gaps detected/);
+});
+
+test('coverage is not shown while recording', () => {
+  const ui = harness(), value = savedMeeting(); value.manifest.status = 'recording'; value.manifest.capture = { videoAvailable:true };
+  ui.load(value);
+  assert.equal(ui.get('coverage').hidden, true);
+});
+
 function sessionPlaybackMeeting(ui, { videoRanges = [[0, 2], [2, 4], [10, 12]], duration = 50.856 } = {}) {
   const value = meeting('session'); value.manifest.durationSeconds = duration; value.manifest.timeline.originPTS.seconds = 100;
   value.manifest.segments = [
