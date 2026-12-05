@@ -131,7 +131,7 @@ import WebKit
         }
     }
     func audioMeasurement(_ name:String, expected:Double) async throws -> [String:Any] {
-        try await script("const a=document.getElementById('meeting-audio'), v=document.getElementById('video'), samples=new Float32Array(__analyser.fftSize);__analyser.getFloatTimeDomainData(samples);return {name,expected,audioTime:a.currentTime,audioRMS:Math.sqrt(samples.reduce((s,x)=>s+x*x,0)/samples.length),paused:a.paused,seeking:a.seeking,audioURL:a.currentSrc,videoFile:sourceClip?.file||'',videoMuted:v.muted,position:Number(document.getElementById('timeline').value),audioEvents:__audioEvents.slice(-8)}",["name":name,"expected":expected]) as! [String:Any]
+        try await script("const a=document.getElementById('meeting-audio'), v=document.getElementById('video'), samples=new Float32Array(__analyser.fftSize);__analyser.getFloatTimeDomainData(samples);return {name,expected,audioTime:a.currentTime,audioRMS:Math.sqrt(samples.reduce((s,x)=>s+x*x,0)/samples.length),paused:a.paused,seeking:a.seeking,audioURL:a.currentSrc,videoFile:frontPicture().clip?.file||'',videoMuted:v.muted,position:Number(document.getElementById('timeline').value),audioEvents:__audioEvents.slice(-8)}",["name":name,"expected":expected]) as! [String:Any]
     }
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
         if let value = message.body as? [String:Any], let state = ArchiveShellSnapshot(value) { shell?.apply(state) }
@@ -214,11 +214,25 @@ setInterval(() => {
   const gap = document.getElementById('video-gap');
   S.samples.push({ t:performance.now(), at:position(), audioPaused:audio().paused, video:[...document.querySelectorAll('video')].some(shown), placeholder:!gap.hidden && gap.getBoundingClientRect().height > 0 });
 }, 40);
-S.reset = () => { S.writes = []; S.events = []; S.frames = []; S.samples = []; };
+// The screen series: on every animation frame, the frame number of the video
+// on top. A preloaded picture presented its first frame while underneath, so
+// only this sampling sees it appear when it is swapped on top.
+let lastScreen = null;
+const screen = () => {
+  requestAnimationFrame(screen);
+  if (!S.frames) return;
+  const videos = [...document.querySelectorAll('video')], top = videos.find(shown), frame = top ? frameNumber(top) : -3;
+  const key = top ? frame + '/' + videos.indexOf(top) : 'none';
+  if (key === lastScreen) return;
+  lastScreen = key;
+  S.frames.push({ t:performance.now(), screen:true, element:videos.indexOf(top), shown:!!top, frame, at:position(), audioPaused:audio().paused });
+};
+requestAnimationFrame(screen);
+S.reset = () => { S.writes = []; S.events = []; S.frames = []; S.samples = []; lastScreen = null; };
 S.report = () => {
   const interval = 1000 / config.fps, { boundaries, gap } = config, time = f => f.frame / config.fps;
   const shownFrames = [];
-  for (const f of S.frames) if (f.shown && f.frame >= 0 && (!shownFrames.length || shownFrames.at(-1).frame !== f.frame)) shownFrames.push(f);
+  for (const f of S.frames) if (f.screen && f.shown && f.frame >= 0 && (!shownFrames.length || shownFrames.at(-1).frame !== f.frame)) shownFrames.push(f);
   const intervals = shownFrames.slice(1).map((f, i) => f.t - shownFrames[i].t).filter(v => v < 1000).sort((a, b) => a - b);
   const quantile = q => intervals.length ? Math.round(intervals[Math.min(intervals.length - 1, Math.floor(q * intervals.length))]) : null;
   const near = (at, b) => at >= b - 3 && at <= b + 2;
@@ -231,13 +245,13 @@ S.report = () => {
       currentTimeWrites:S.writes.filter(w => w.name === 'currentTime' && near(w.at, b)).length,
       srcWrites:S.writes.filter(w => w.name === 'src' && near(w.at, b)).length,
       videoSeeks:S.events.filter(e => e.name === 'seeking' && e.video && near(e.at, b)).length,
-      trace:[...S.frames.filter(f => f.frame >= 0 && time(f) >= b - .4 && time(f) < b + .4).map(f => ({ t:Math.round(f.t), frame:f.frame, element:f.element, shown:f.shown, at:+f.at.toFixed(3) })),
+      trace:[...S.frames.filter(f => f.frame >= 0 && time(f) >= b - .4 && time(f) < b + .4).map(f => ({ t:Math.round(f.t), screen:!!f.screen, frame:f.frame, element:f.element, shown:f.shown, at:+f.at.toFixed(3) })),
         ...S.writes.filter(w => w.at >= b - .5 && w.at < b + .5).map(w => ({ t:Math.round(w.t), write:w.name, value:w.value.slice(-24), at:+w.at.toFixed(3) }))].sort((x, y) => x.t - y.t) };
   });
   const playing = shownFrames.filter(f => !f.audioPaused && f.at > 1);
   const offsets = playing.map(f => Math.abs(time(f) - f.at)).sort((a, b) => a - b);
   const inGap = S.samples.filter(s => s.at > gap[0] + 0.2 && s.at < gap[1] - 0.2);
-  const exit = shownFrames.find(f => time(f) >= gap[1]), exitSample = S.samples.find(s => s.at >= gap[1]);
+  const exit = shownFrames.find(f => time(f) >= gap[1] && f.at > gap[0]), exitSample = S.samples.find(s => s.at >= gap[1]);
   const stalls = perBoundary.map(b => b.stallMs);
   return {
     perBoundary,
@@ -250,10 +264,13 @@ S.report = () => {
     videoSeeks:S.events.filter(e => e.name === 'seeking' && e.video).length,
     videoWaiting:S.events.filter(e => e.name === 'waiting' && e.video).length,
     maxOffsetMs:offsets.length ? Math.round(1000 * offsets.at(-1)) : null,
+    worstOffset:(f => f ? { at:+f.at.toFixed(3), frame:f.frame } : null)(playing.reduce((w, f) => !w || Math.abs(time(f) - f.at) > Math.abs(time(w) - w.at) ? f : w, null)),
     p95OffsetMs:offsets.length ? Math.round(1000 * offsets[Math.floor(.95 * (offsets.length - 1))]) : null,
     gap:{ samples:inGap.length, staleVideoSamples:inGap.filter(s => s.video).length, placeholderSamples:inGap.filter(s => s.placeholder).length,
       exitLatencyMs:exit && exitSample ? Math.round(exit.t - exitSample.t) : null },
-    undecodableShownFrames:S.frames.filter(f => f.shown && f.frame < 0).length
+    undecodableShownFrames:S.frames.filter(f => f.screen && f.shown && f.frame < 0).length,
+    screen:S.frames.filter(f => f.screen).map(f => [Math.round(f.t), f.frame, +f.at.toFixed(3), f.element]),
+    writes:S.writes.map(w => [Math.round(w.t), w.name, w.value.slice(-24), +w.at.toFixed(3)])
   };
 };
 return true;
