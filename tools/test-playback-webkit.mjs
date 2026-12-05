@@ -103,7 +103,7 @@ try {
     const summary=runs.map(r=>({ run:r.run, maxBoundaryStallMs:r.maxBoundaryStallMs, stallMsPerBoundary:r.perBoundary.map(b=>b.stallMs),
       currentTimeWrites:r.currentTimeWrites, currentTimeWritesNearBoundaries:r.perBoundary.map(b=>b.currentTimeWrites), srcWrites:r.srcWrites, playbackRateWrites:r.playbackRateWrites,
       videoSeeks:r.videoSeeks, maxOffsetMs:r.maxOffsetMs, p95OffsetMs:r.p95OffsetMs, frameIntervalMs:r.frameIntervalMs,
-      distinctFramesShown:r.distinctFramesShown, framesExpected:r.framesExpected, gap:r.gap, undecodableShownFrames:r.undecodableShownFrames }));
+      distinctFramesShown:r.distinctFramesShown, framesExpected:r.framesExpected, gap:r.gap, undecodableShownFrames:r.undecodableShownFrames, misreadFrames:r.misreadFrames, backwardJumps:r.backwardJumps }));
     fs.writeFileSync(path.join(output,'webkit-report.json'),JSON.stringify(report,null,2));
     console.log(JSON.stringify({ output, summary },null,2));
     if(process.argv.includes('--check')) for(const r of runs) {

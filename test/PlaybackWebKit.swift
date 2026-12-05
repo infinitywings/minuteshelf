@@ -232,7 +232,12 @@ S.reset = () => { S.writes = []; S.events = []; S.frames = []; S.samples = []; l
 S.report = () => {
   const interval = 1000 / config.fps, { boundaries, gap } = config, time = f => f.frame / config.fps;
   const shownFrames = [];
-  for (const f of S.frames) if (f.screen && f.shown && f.frame >= 0 && (!shownFrames.length || shownFrames.at(-1).frame !== f.frame)) shownFrames.push(f);
+  const onScreen = S.frames.filter(f => f.screen && f.shown && f.frame >= 0);
+  // A lone reading that its neighbours contradict is a compression-blurred
+  // code cell, not a picture: the frames before and after it are adjacent.
+  const misread = onScreen.filter((f, i) => i > 0 && i < onScreen.length - 1 && Math.abs(f.frame - onScreen[i - 1].frame) > 3
+    && onScreen[i + 1].frame - onScreen[i - 1].frame >= 0 && onScreen[i + 1].frame - onScreen[i - 1].frame <= 3);
+  for (const f of onScreen) if (!misread.includes(f) && (!shownFrames.length || shownFrames.at(-1).frame !== f.frame)) shownFrames.push(f);
   const intervals = shownFrames.slice(1).map((f, i) => f.t - shownFrames[i].t).filter(v => v < 1000).sort((a, b) => a - b);
   const quantile = q => intervals.length ? Math.round(intervals[Math.min(intervals.length - 1, Math.floor(q * intervals.length))]) : null;
   const near = (at, b) => at >= b - 3 && at <= b + 2;
@@ -268,7 +273,8 @@ S.report = () => {
     p95OffsetMs:offsets.length ? Math.round(1000 * offsets[Math.floor(.95 * (offsets.length - 1))]) : null,
     gap:{ samples:inGap.length, staleVideoSamples:inGap.filter(s => s.video).length, placeholderSamples:inGap.filter(s => s.placeholder).length,
       exitLatencyMs:exit && exitSample ? Math.round(exit.t - exitSample.t) : null },
-    undecodableShownFrames:S.frames.filter(f => f.screen && f.shown && f.frame < 0).length,
+    undecodableShownFrames:S.frames.filter(f => f.screen && f.shown && f.frame < 0).length, misreadFrames:misread.length,
+    backwardJumps:shownFrames.filter((f, i) => i > 0 && f.at > .5 && f.element === shownFrames[i - 1].element && f.frame < shownFrames[i - 1].frame - 2).map(f => ({ at:+f.at.toFixed(3), frame:f.frame })),
     screen:S.frames.filter(f => f.screen).map(f => [Math.round(f.t), f.frame, +f.at.toFixed(3), f.element]),
     writes:S.writes.map(w => [Math.round(w.t), w.name, w.value.slice(-24), +w.at.toFixed(3)])
   };
