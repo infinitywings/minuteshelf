@@ -8,10 +8,11 @@ Version **0.2.0 development preview** supports Apple Silicon Macs running macOS 
 2. Open it and drag **MinuteShelf.app** to **Applications**.
 3. Eject the disk image and open **MinuteShelf** from Applications.
 4. Use **Settings → General → Permissions** to request access when needed. Grant Screen & System Audio Recording for screen capture, and Microphone if you enable that source. Accessibility is not required by the current recorder.
+5. The first time a recording starts while the app is open, macOS asks whether MinuteShelf may send notifications. Allow them if you want to be told when the meeting picture stops being recorded. Recording works without them.
 
 The ZIP contains the same app. Unzip it and move **MinuteShelf.app** to Applications. Do not run from inside the mounted DMG or keep editing the app bundle after installation.
 
-Node.js and Codex are bundled. Local Qwen transcription needs an explicit model installation, and its MLX option also needs Python 3.11+; Claude Code needs its own official native runtime. Cloud providers require your account and permission to send the selected content.
+Node.js and Codex are bundled. Local speech recognition needs an explicit model installation. The default Neural Engine engine downloads about 2.7 GB and transcribes Chinese and English only. The MLX option also needs Python 3.11+. Claude Code needs its own official native runtime. Cloud providers require your account and permission to send the selected content.
 
 ## Signing and first launch
 
@@ -33,6 +34,7 @@ The checksum file lists both the DMG and ZIP; a missing-file message means the c
 2. Move the old **Meeting Archive.app** out of Applications before installing **MinuteShelf.app**. You may keep a zipped backup of the old app for rollback. Do not delete the archive data directory.
 3. Install and launch MinuteShelf, then verify that your meetings appear.
 4. In **Settings → General → Permissions**, check screen and microphone access. Use **Request Access** or **Open Settings…** as appropriate, and restart the app if macOS requests it.
+5. Saved analysis settings that selected the removed MiMo or whisper.cpp speech options now use the Neural Engine engine. The app says so once. Their downloaded model files stay in the data directory and are no longer used.
 
 The new app retains these compatibility identifiers:
 
@@ -53,6 +55,8 @@ Use **Settings → Analysis → Check Connection** to verify the existing Codex 
 
 To install local Qwen speech recognition, save the selected model and use **Settings → Analysis → Speech recognition → Install / Update Local STT…**. Downloading requires separate confirmation. The control waits for recording, analysis, export, or another installation to finish; returning to Analysis refreshes that state.
 
+For the default **Local Qwen3-ASR (Neural Engine)** option, the app downloads 24 files of a pinned model revision from Hugging Face into the data directory and checks each file's size and SHA-256 before it uses the model. An interrupted download resumes. A new recording cancels the installation, and the next attempt resumes it. After the files verify, the app runs a short self-test. If the self-test finds that the model does not run on the Neural Engine, transcription stops with the measured numbers. macOS keeps a compiled copy of the model of about 1.9 GB in your user Caches folder; do not move the installed model folder, or macOS compiles another copy.
+
 ## Screen access still fails after an update
 
 Ad-hoc rebuilds change the code hash used by macOS to identify the app. A stale grant can remain switched on in System Settings while the updated app reports no access. Renaming or signing the app again does not transfer that grant.
@@ -71,4 +75,6 @@ After authorization, verify the app reports access and can preview the specific 
 
 ## Release verification scope
 
-The release is checked for bundled runtimes, declared files, intact signatures, isolated startup, and synthetic media handling. These checks do not record a real meeting, grant system consent, or validate every meeting platform and long-session scenario. See [capture support](CAPTURE_SUPPORT.md) for the separate real-capture evidence and known limitations.
+The release is checked for bundled runtimes, declared files, intact signatures, isolated startup, and synthetic media handling. These checks do not record a real meeting, grant system consent, or validate every meeting platform and long-session scenario.
+
+For 0.2.0, the recorder's stream recovery, gap detection, notification and stop timeout passed automated tests with injected errors. Playback-audio preparation, export and Neural Engine transcription also ran on copies of real recordings. This build has not yet recorded a live meeting, and its installed-app permissions have not been checked. The model download has been tested only against a local test server. See [capture support](CAPTURE_SUPPORT.md) for the separate real-capture evidence and known limitations.

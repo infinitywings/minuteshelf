@@ -1,6 +1,6 @@
 # Capture support and share following
 
-Status: **0.1.9 development preview**, reviewed October 13, 2026. This page separates observed capture results from features proposed for future implementation.
+Status: **0.2.0 development preview**, reviewed December 5, 2026. The controlled tests below were run with earlier builds in October 2026 and have not been repeated with 0.2.0. This page separates observed capture results from features proposed for future implementation.
 
 ## What the current recorder selects
 
@@ -9,6 +9,21 @@ The user selects either a window or a display, previews it, and confirms that ex
 The existing controls support stop, pause, resume, microphone control, and bookmarks. They do not support changing the video source during a recording. To change sources, stop and save, then select and preview the new source.
 
 When the selected window becomes unavailable, the archive records the gap and continues available audio. It never silently records the whole display instead.
+
+## Recovery during a recording (0.2.0)
+
+| Event | What the recorder does |
+| --- | --- |
+| The video stream stops with an error | Records a gap and retries after 1, 2, 4, 8, 15, 30, 30, and 30 seconds. Each attempt reopens the stream only if the same window ID or display ID still exists. After the last failed attempt, video is unavailable and audio continues. |
+| The audio stream stops with an error | Records a gap for each audio source and retries on the same schedule. The status shows each source's state, and the menu bar says **Audio Interrupted**. If video and audio are both gone, the recording ends. |
+| macOS stops delivering frames without an error | After one second without video callbacks, closes the current segment and records a gap. A static screen still delivers callbacks and keeps recording. |
+| Video segments cannot be written fast enough | Drops frames and records a gap instead of ending the recording. Audio continues. |
+| Picture is missing for about 10 seconds | The app posts a notification, and another when the picture returns. |
+| Stop or save does not finish within 15 seconds | The recorder marks the meeting for recovery and exits, so the meeting does not stay in "Saving". |
+
+After a recording, the meeting page shows how much of the meeting has picture and each audio source. A recovered stream cannot restore what was missed during the gap.
+
+These behaviors passed automated tests that inject the same errors through the recorder's handlers. They have not yet been observed in a live meeting with 0.2.0. In particular, they do not change what happens when you present from this Mac in Zoom: the original meeting window can still stop delivering frames. The recorder now records that interval as a gap and notifies you.
 
 ## Controlled tests
 

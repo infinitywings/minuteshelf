@@ -70,7 +70,7 @@ Interface examples from an isolated synthetic demo of 0.1.10. Version 0.1.12 sim
 4. **Review & analyze** when ready. Choose providers and review which content may leave your Mac.
 5. **Revisit** the recording, inspect the evidence behind a note, or export the meeting.
 
-Closing the app window leaves recording running. Quitting asks to stop and save. The recorder's microphone switch is independent of Zoom's mute button. Current system-audio capture includes **all system audio**, not just the meeting application.
+Closing the app window leaves recording running. Quitting asks to stop and save; if a recording is still being saved, quitting waits for it to finish. The recorder's microphone switch is independent of Zoom's mute button. Current system-audio capture includes **all system audio**, not just the meeting application.
 
 ## Get started
 
@@ -110,7 +110,7 @@ npm run package:app
 
 Open the resulting DMG in `dist/` and drag **MinuteShelf** to **Applications**. Current builds use ad-hoc signing and are **not Apple-notarized**. After rebuilding or replacing the app, recheck recording access inside the installed app; macOS may require renewed permission.
 
-The app requests screen/system-audio access and, when enabled, microphone access. Accessibility permission is not required by the current recorder. Inform participants before recording and follow the meeting's policy.
+The app requests screen/system-audio access and, when enabled, microphone access. When a recording starts while the app is open, it also asks for notification permission, which it uses to tell you when the meeting picture stops being recorded. Accessibility permission is not required by the current recorder. Inform participants before recording and follow the meeting's policy.
 
 ### Run the development interface
 
@@ -127,7 +127,7 @@ Configure **STT**, **VLM**, and **LLM** independently in **Settings → Analysis
 
 | Task | Implemented options | Setup |
 | --- | --- | --- |
-| **STT — audio → transcript** | **Qwen3-ASR-1.7B on the Neural Engine** by default; Qwen3-ASR-1.7B MLX, a dedicated STT API, or transcript import | Both local options need **Install / Update Local STT…** in Settings → Analysis → Speech recognition; the MLX option also requires Python 3.11+. API transcription needs an endpoint and any required credentials. |
+| **STT — audio → transcript** | **Qwen3-ASR-1.7B on the Neural Engine** by default (Chinese and English only); Qwen3-ASR-1.7B MLX, a dedicated STT API, or transcript import | Both local options need **Install / Update Local STT…** in Settings → Analysis → Speech recognition. The Neural Engine model is a separate download of about 2.7 GB, checked against pinned SHA-256 checksums, followed by a short self-test. The MLX option also requires Python 3.11+. API transcription needs an endpoint and any required credentials. |
 | **VLM — selected frames → visual evidence** | Codex, Claude Code, Anthropic API, OpenAI-compatible endpoints, local Ollama | Select an image-capable model available to your account/runtime. Remote image processing requires image-upload permission. |
 | **LLM — evidence + context → notes** | Codex, Claude Code, Anthropic API, OpenAI-compatible endpoints, local Ollama | Select independently from the VLM. Review permissions for transcripts, notes, and any included background documents. |
 
@@ -136,6 +136,8 @@ For example, use **Qwen locally for STT**, an **image-capable cloud model for VL
 Use **Connect Codex** for the bundled runtime's browser sign-in. Claude Code requires the official native CLI and its provider-specific credential field. API providers have separate key and endpoint settings. Credentials are stored in macOS Keychain by the native app; account access and usage limits depend on the provider.
 
 Model fields accept custom identifiers. Codex and Claude offer refreshable catalogs; a listed model is not proof of account access. Saving preferences or signing in does not start analysis or upload a meeting.
+
+The Neural Engine speech engine runs a self-test before its first transcription. If the model does not run on the Neural Engine, transcription stops and shows the measured numbers instead of running slowly on the CPU. Its accuracy has not been measured against reference transcripts.
 
 Screen analysis currently samples a bounded set of images from the saved video. It does not send an entire audio/video recording to a coding agent and assume it will transcribe it. Local Qwen timestamps currently describe chunks, not word-level alignment. Stable whole-meeting speaker separation and automatic real-name assignment are still on the roadmap.
 
@@ -156,7 +158,9 @@ meetings/<meeting-id>/
 
 Imported documents are copied into the archive. Current analysis reads text files and text-layer PDFs; scanned PDFs and full Office-document parsing need further work. Background context remains distinct from what was actually said or shown in the meeting.
 
-Original recordings are retained by default. Analysis runs and exports have separate outputs. Project grouping and chronological note views are implemented; automatic AI summaries across multiple meetings are not yet available.
+Original recordings are retained by default. Analysis runs and exports have separate outputs.
+
+The first time you play a meeting, MinuteShelf prepares one continuous meeting audio track. You can watch the picture while the audio is prepared. **Cancel** stops a preparation or export, and **Retry preparation** starts a new one. Jobs for different meetings wait in a queue, and a job that stops making progress fails by itself. A new recording interrupts export work. Project grouping and chronological note views are implemented; automatic AI summaries across multiple meetings are not yet available.
 
 ## Privacy and control
 
@@ -174,7 +178,7 @@ The default archive is outside the repository and common cloud-sync folders. You
 
 **Zoom presenting from this Mac:** the original Zoom meeting window can become unavailable to capture while sharing. Select the **actual document/application window** or explicitly choose **Entire display** instead. A controlled test of the actual shared document window passed. Recording does **not** automatically follow Zoom's chosen sharing source; changing the recorder's source currently requires stopping and selecting again.
 
-MinuteShelf never silently expands a window recording to the whole display. A hidden, suspended, protected, or unavailable source can leave a gap. See [capture support and planned share following](docs/CAPTURE_SUPPORT.md) for the tested boundaries and proposed improvements.
+MinuteShelf never silently expands a window recording to the whole display. A hidden, suspended, protected, or unavailable source can leave a gap. If the video or audio stream stops with an error, the recorder retries the same source a limited number of times and keeps the other stream recording. Missing picture is recorded as a gap, also when macOS stops delivering frames without an error. A notification appears after about 10 seconds without picture, and the meeting page shows how much picture and audio was recorded. These recovery behaviors have passed automated tests with injected errors, not yet a live meeting. See [capture support and planned share following](docs/CAPTURE_SUPPORT.md) for the tested boundaries and proposed improvements.
 
 ## How it works
 
