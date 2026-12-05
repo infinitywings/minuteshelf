@@ -68,7 +68,49 @@ import WebKit
         try check(refreshed.contains(where: { $0.key == "project-note:other:note-9" }), "Reassignment must add the new child row")
         try check(refreshed.first(where: { $0.key == "project-note:project:note-0" })?.title == "Renamed note", "Polling must update child titles without changing stable IDs")
         try pictureLossNotifications()
+        try await quitWhileSaving()
         print("MeetingArchiveShellTests: \(checks) checks passed (no UI, permissions, or user data opened).")
+    }
+
+    // Quitting stops only recordings that can still be stopped and waits,
+    // visibly, for recordings that are already being saved.
+    @MainActor static func quitWhileSaving() async throws {
+        var active: [[String: Any]] = [["id": "live", "status": "recording"], ["id": "held", "status": "paused"],
+            ["id": "saving", "status": "finalizing"]]
+        var stopped: [String] = [], progress: [String] = [], polls = 0
+        var clock = Date(timeIntervalSince1970: 0)
+        let flow = RecordingQuitFlow(
+            activeRecordings: {
+                polls += 1
+                // Each recording finishes saving one poll after it was stopped.
+                if polls == 2 { active.removeAll { $0["id"] as? String == "saving" } }
+                if polls == 3 { active.removeAll() }
+                return active
+            },
+            stop: { id in
+                // The recorder refuses a second stop for a recording it is saving.
+                guard active.first(where: { $0["id"] as? String == id })?["status"] as? String != "finalizing" else {
+                    throw NSError(domain: "Recorder", code: 1, userInfo: [NSLocalizedDescriptionKey: "Recording is finalizing"])
+                }
+                stopped.append(id)
+                for index in active.indices where active[index]["id"] as? String == id { active[index]["status"] = "finalizing" }
+            },
+            showProgress: { progress.append($0) },
+            sleep: { clock.addTimeInterval(0.5) },
+            now: { clock })
+        try check(RecordingQuitFlow.needsConfirmation(active), "Recording and paused meetings need confirmation before quitting")
+        try check(!RecordingQuitFlow.needsConfirmation([["id": "saving", "status": "finalizing"]]), "A recording being saved needs no stop confirmation")
+        try await flow.run(active)
+        try check(stopped == ["live", "held"], "Quit stops only recordings that are starting, recording or paused")
+        try check(progress.last == "Saving the recording…", "Quit shows that it is waiting for the save")
+        try check(active.isEmpty && polls == 3, "Quit waits until every recording is saved")
+
+        active = [["id": "slow", "status": "finalizing"]]; stopped = []; progress = []
+        let stuck = RecordingQuitFlow(activeRecordings: { active }, stop: { stopped.append($0) }, showProgress: { progress.append($0) },
+                                      sleep: { clock.addTimeInterval(5) }, now: { clock })
+        do { try await stuck.run(active); try check(false, "A save that never finishes must not quit") }
+        catch { try check(error.localizedDescription.contains("still being saved"), "A slow save keeps the app open with an explanation") }
+        try check(stopped.isEmpty && progress == ["Saving the recording…"], "A finalizing-only quit sends no stop and shows the saving state")
     }
 
     final class FakeNotifier: RecordingNotifier {

@@ -95,6 +95,38 @@ protocol RecordingNotifier: AnyObject {
         }
     }
 }
+// Quit sends Stop only to recordings that can still be stopped. A recording
+// already being saved answers Stop with an error, so it is only waited for.
+@MainActor struct RecordingQuitFlow {
+    static let stoppable: Set<String> = ["starting", "recording", "paused"]
+    var activeRecordings: () async throws -> [[String: Any]]
+    var stop: (String) async throws -> Void
+    var showProgress: (String) -> Void
+    var sleep: () async throws -> Void
+    var now: () -> Date = Date.init
+    var timeout: TimeInterval = 30
+    static func needsConfirmation(_ active: [[String: Any]]) -> Bool {
+        active.contains { stoppable.contains($0["status"] as? String ?? "") }
+    }
+    func run(_ active: [[String: Any]]) async throws {
+        let toStop = active.filter { Self.stoppable.contains($0["status"] as? String ?? "") }
+        if !toStop.isEmpty { showProgress("Stopping and saving the recording…") }
+        for recording in toStop {
+            guard let id = recording["id"] as? String, id.range(of: "^[a-z0-9-]{1,100}$", options: .regularExpression) != nil else {
+                throw NSError(domain: "MeetingArchiveApp", code: 1, userInfo: [NSLocalizedDescriptionKey: "The recording ID is invalid."])
+            }
+            try await stop(id)
+        }
+        showProgress("Saving the recording…")
+        let deadline = now().addingTimeInterval(timeout)
+        while !(try await activeRecordings()).isEmpty {
+            guard now() < deadline else {
+                throw NSError(domain: "MeetingArchiveApp", code: 1, userInfo: [NSLocalizedDescriptionKey: "The recording is still being saved. Try quitting again shortly."])
+            }
+            try await sleep()
+        }
+    }
+}
 struct ArchiveShellSnapshot {
     let view: String
     let selectedMeetingId: String?
