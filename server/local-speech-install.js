@@ -88,6 +88,7 @@ async function installModel({ dataDirectory, signal, onProgress = () => {}, fetc
         throw error;
       }
       downloaded += Math.max(0, size(target) - before);
+      if (size(target) < entry.bytes) throw failure(`The download of ${entry.file} ended early. Retry the installation to resume it.`);
       if (size(target) === entry.bytes && sha256(target) === entry.sha256) break;
       // A complete file with the wrong content cannot be resumed: discard it and fetch it once more.
       done -= Math.max(0, size(target)); fs.rmSync(target, { force: true });

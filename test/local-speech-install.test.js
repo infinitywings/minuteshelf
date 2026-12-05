@@ -127,3 +127,17 @@ test('a new recording cancels the install; the next attempt resumes and complete
   assert.equal(server.requests.find(r => r.range)?.range, 'bytes=50000-');
   assert.equal(localSpeech.modelInstalled(data, lock), true);
 });
+
+test('a response that ends early keeps the partial file for the next attempt', async t => {
+  const data = temporary(t), lock = fakeModel(contents), server = await fakeServer(t, contents); let short = true;
+  const fetchImpl = async (url, options) => {
+    if (short && url.endsWith('weight.bin')) { short = false; return new Response(Buffer.alloc(1000, 7), { status: 200 }); }
+    return fetch(url, options);
+  };
+  await assert.rejects(installModel({ dataDirectory: data, lock, baseURL: server.baseURL, fetchImpl }), /ended early/);
+  const partial = path.join(data, 'connections', 'local-speech', 'downloads', lock.revision, 'encoder.mlmodelc', 'weights', 'weight.bin');
+  assert.equal(fs.statSync(partial).size, 1000);
+  await installModel({ dataDirectory: data, lock, baseURL: server.baseURL, fetchImpl });
+  assert.equal(server.requests.find(r => r.range)?.range, 'bytes=1000-');
+  assert.equal(localSpeech.modelInstalled(data, lock), true);
+});
