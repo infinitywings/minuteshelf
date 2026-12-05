@@ -1282,3 +1282,27 @@ test('a delayed project refresh cannot put a deleted meeting back into its proje
   stale.resolve({ meetings:[original], durationSeconds:5 }); await refresh;
   assert.match(ui.get('project-stats').textContent, /^0 meetings/); assert.equal(ui.get('project-timeline').children.length, 0);
 });
+
+test('live audio meters report per-source liveness instead of a stale level', () => {
+  const ui = harness(), value = meeting('audio');
+  value.manifest.status = 'recording';
+  value.manifest.selection = { ...value.manifest.selection, microphone:true, systemAudio:true };
+  value.manifest.capture = { videoAvailable:true, micEnabled:true, micAuthorized:true, levels:{ microphone:0, system:0.3 },
+    audioSources:{ microphone:{ state:'restarting', level:0, lastWriteAgeSeconds:4 }, system:{ state:'live', level:0.3, lastWriteAgeSeconds:0.02 } } };
+  value.manifest.gaps = [
+    { event:'gap', source:'microphone', reason:'stream-stopped', pts:{ seconds:1 } },
+    { event:'gap-end', source:'microphone', reason:'stream-restarted', pts:{ seconds:2 } },
+    { event:'gap-end', source:'video', reason:'frame-available', pts:{ seconds:3 } }
+  ];
+  ui.load(value);
+  assert.equal(ui.get('level-mic').textContent, 'Microphone reconnecting');
+  assert.equal(ui.get('level-system').textContent, 'System audio 0.30');
+  value.manifest.capture.audioSources.microphone = { state:'stalled', level:0, lastWriteAgeSeconds:6.4 };
+  value.manifest.capture.audioSources.system = { state:'unavailable', level:0, lastWriteAgeSeconds:12 };
+  ui.load(value);
+  assert.equal(ui.get('level-mic').textContent, 'Microphone no audio for 6 s');
+  assert.equal(ui.get('level-system').textContent, 'System audio unavailable');
+  const rows = ui.get('gaps').children.map(row => row.textContent);
+  assert.match(rows[1], /Audio restored/);
+  assert.match(rows[2], /Video restored/);
+});

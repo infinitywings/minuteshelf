@@ -146,7 +146,7 @@ struct Options {
         if command == "open-settings" && !["screen", "microphone"].contains(permission) { throw failure("Use --permission screen or --permission microphone") }
         if ["record", "preview"].contains(command) && windowID == 0 && displayID == 0 { throw failure("An explicit window or display is required") }
         if fixtureScenario != "normal" && (command != "fixture" || !["clock-reorder", "frame-gaps", "frame-health", "capture-diagnostics", "zero-pts-stop",
-            "video-stream-error", "video-target-gone"].contains(fixtureScenario)) { throw failure("Invalid synthetic fixture scenario") }
+            "video-stream-error", "video-target-gone", "audio-stream-error", "audio-stream-lost"].contains(fixtureScenario)) { throw failure("Invalid synthetic fixture scenario") }
     }
 }
 
@@ -164,6 +164,9 @@ func captureFilter(_ content: SCShareableContent, _ options: Options) throws -> 
 // Stream lifecycle, separate from frame availability on a live stream. A
 // stopped stream is reconnected to the same target with bounded backoff.
 enum StreamLink: Equatable { case live, reconnecting(attempt: Int), lost }
+// The video stream targets the selected window or display; one audio stream
+// carries both the microphone and system audio.
+enum StreamKind: String { case video, audio }
 
 // Completed segments are independent files. A crash can leave the current
 // .partial file; it never overwrites any completed segment.
@@ -284,9 +287,10 @@ final class ArchiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     let finishing = DispatchGroup()
     var videoStream: SCStream?
     var audioStream: SCStream?
-    // Whether an audio source is being captured (the SCK audio stream, or the
-    // fixture's synthetic audio).
-    var audioRunning = false
+    // Nil when no audio source was selected.
+    var audioLink: StreamLink?
+    var audioGapStart: [String: CMTime] = [:]
+    var lastWrittenHost: [String: CMTime] = [:]
     var video: VideoSegment?
     var audio: [String: AudioSegment] = [:]
     var counts: [String: Int] = [:]
@@ -311,10 +315,11 @@ final class ArchiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     var controls: RecorderControls?
     var fixtureTimer: DispatchSourceTimer?
     var fixtureMode = false
-    // Test-only: whether the synthetic video stream is delivering frames, and
+    // Test-only: whether the synthetic streams are delivering samples, and
     // how many synthetic restarts were requested.
     var fixtureVideoFlowing = true
-    var fixtureRestartAttempts = 0
+    var fixtureAudioFlowing = true
+    var fixtureRestartAttempts: [StreamKind: Int] = [:]
     // Seconds before each attempt to restart a stopped stream (about two
     // minutes in total). Fixtures run the same schedule twenty times faster.
     static let restartDelays: [Double] = [1, 2, 4, 8, 15, 30, 30, 30]
@@ -412,18 +417,8 @@ final class ArchiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         try FileManager.default.createDirectory(at: directory.appendingPathComponent("control/results"), withIntermediateDirectories: true,
                                                 attributes: [.posixPermissions: 0o700])
         if options.systemAudio || options.microphone {
-            guard let display = content.displays.first(where: { options.displayID == 0 || $0.displayID == options.displayID }) else { throw failure("No display is available for system audio") }
-            let ac = SCStreamConfiguration()
-            ac.width = 2; ac.height = 2; ac.minimumFrameInterval = CMTime(seconds: 1, preferredTimescale: 600)
-            ac.capturesAudio = options.systemAudio; ac.excludesCurrentProcessAudio = true; ac.sampleRate = 48000; ac.channelCount = 2
-            ac.captureMicrophone = options.microphone; ac.microphoneCaptureDeviceID = options.microphoneID
-            // This stream saves only audio. No desktop frames are registered or saved.
-            let ast = SCStream(filter: SCContentFilter(display: display, excludingWindows: []), configuration: ac, delegate: self)
-            audioStream = ast
-            if options.systemAudio { try ast.addStreamOutput(self, type: .audio, sampleHandlerQueue: queue) }
-            if options.microphone { try ast.addStreamOutput(self, type: .microphone, sampleHandlerQueue: queue) }
-            try await ast.startCapture()
-            queue.sync { audioRunning = true }
+            try await openAudioStream()
+            queue.sync { audioLink = .live }
         }
         try await openVideoStream()
         queue.sync { hasStarted = true }
@@ -471,17 +466,21 @@ final class ArchiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         queue.async { self.targetProbe = observation.json }
         return observation
     }
+    // Test-only: a synthetic stream restart. Scenarios fail the first or every attempt.
+    func openFixtureStream(_ kind: StreamKind) throws {
+        try queue.sync {
+            fixtureRestartAttempts[kind, default: 0] += 1
+            let scenario = options.fixtureScenario
+            if scenario == "audio-stream-lost" && kind == .audio { throw failure("Synthetic stream start failure") }
+            if (scenario == "video-stream-error" && kind == .video) || (scenario == "audio-stream-error" && kind == .audio),
+               fixtureRestartAttempts[kind] == 1 { throw failure("Synthetic stream start failure") }
+            if kind == .video { fixtureVideoFlowing = true } else { fixtureAudioFlowing = true }
+        }
+    }
     // Opens a video stream for the selected window or display ID. captureFilter
     // never substitutes another window or a display.
     func openVideoStream() async throws {
-        if fixtureMode {
-            try queue.sync {
-                fixtureRestartAttempts += 1
-                if options.fixtureScenario == "video-stream-error" && fixtureRestartAttempts == 1 { throw failure("Synthetic stream start failure") }
-                fixtureVideoFlowing = true
-            }
-            return
-        }
+        if fixtureMode { return try openFixtureStream(.video) }
         let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: false)
         let filter = try captureFilter(content, options)
         let stream = SCStream(filter: filter, configuration: configuration(for: filter), delegate: self)
@@ -490,6 +489,28 @@ final class ArchiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         do { try await stream.startCapture() }
         catch {
             queue.sync { if videoStream === stream { videoStream = nil } }
+            throw error
+        }
+    }
+    // System audio is all-system, so the display only anchors the stream: the
+    // main display unless a display was explicitly selected.
+    func openAudioStream() async throws {
+        if fixtureMode { return try openFixtureStream(.audio) }
+        let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: false)
+        let displayID = options.displayID > 0 ? options.displayID : CGMainDisplayID()
+        guard let display = content.displays.first(where: { $0.displayID == displayID }) else { throw failure("No display is available for system audio") }
+        let ac = SCStreamConfiguration()
+        ac.width = 2; ac.height = 2; ac.minimumFrameInterval = CMTime(seconds: 1, preferredTimescale: 600)
+        ac.capturesAudio = options.systemAudio; ac.excludesCurrentProcessAudio = true; ac.sampleRate = 48000; ac.channelCount = 2
+        ac.captureMicrophone = options.microphone; ac.microphoneCaptureDeviceID = options.microphoneID
+        // This stream saves only audio. No desktop frames are registered or saved.
+        let stream = SCStream(filter: SCContentFilter(display: display, excludingWindows: []), configuration: ac, delegate: self)
+        if options.systemAudio { try stream.addStreamOutput(self, type: .audio, sampleHandlerQueue: queue) }
+        if options.microphone { try stream.addStreamOutput(self, type: .microphone, sampleHandlerQueue: queue) }
+        queue.sync { audioStream = stream }
+        do { try await stream.startCapture() }
+        catch {
+            queue.sync { if audioStream === stream { audioStream = nil } }
             throw error
         }
     }
@@ -573,7 +594,7 @@ final class ArchiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         // Explicit test mode uses fabricated pixels and sine waves only.
         // It never calls ScreenCaptureKit, EventKit or microphone permissions.
         fixtureMode = true; hasStarted = true; width = 640; height = 360
-        audioRunning = options.microphone || options.systemAudio
+        if options.microphone || options.systemAudio { audioLink = .live }
         try FileManager.default.createDirectory(at: directory.appendingPathComponent("control/inbox"), withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         try FileManager.default.createDirectory(at: directory.appendingPathComponent("control/results"), withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         installControls()
@@ -648,6 +669,12 @@ final class ArchiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
                     self.fixtureVideoFlowing = false
                     self.videoStreamStopped("Failed to find any displays or windows to capture")
                 }
+                if ["audio-stream-error", "audio-stream-lost"].contains(self.options.fixtureScenario) && elapsed >= 2 && !sentStreamError {
+                    // The shared microphone/system-audio stream stops with an error.
+                    sentStreamError = true
+                    self.fixtureAudioFlowing = false
+                    self.audioStreamStopped("The stream was stopped by the system")
+                }
                 if !self.fixtureVideoFlowing {
                     // A stopped synthetic stream delivers no video callbacks.
                 } else if self.options.fixtureScenario == "zero-pts-stop" && elapsed >= 2 {
@@ -668,7 +695,7 @@ final class ArchiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
                 } else if !(self.options.fixtureScenario == "capture-diagnostics" && elapsed >= 5 && elapsed < 9) {
                     self.consume(sample!, type: .screen)
                 }
-                for (source, channels, frequency) in [(SCStreamOutputType.microphone, 1, 440.0), (SCStreamOutputType.audio, 2, 220.0)] {
+                for (source, channels, frequency) in [(SCStreamOutputType.microphone, 1, 440.0), (SCStreamOutputType.audio, 2, 220.0)] where self.fixtureAudioFlowing {
                     if source == .microphone && !self.options.microphone { continue }
                     if source == .audio && !self.options.systemAudio { continue }
                     let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48000, channels: AVAudioChannelCount(channels), interleaved: true)!
@@ -693,13 +720,35 @@ final class ArchiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         }
         timer.resume()
     }
+    // Per selected audio source: whether buffers are arriving now, the age of
+    // the last written buffer, and a level that is zero unless live.
+    func audioSourceStatus() -> [String: [String: Any]] {
+        let now = CMClockGetTime(CMClockGetHostTimeClock())
+        var result: [String: [String: Any]] = [:]
+        for source in ["system", "microphone"] where source == "system" ? options.systemAudio : options.microphone {
+            let age = lastWrittenHost[source].map { CMTimeGetSeconds(CMTimeSubtract(now, $0)) }
+            let state: String
+            if source == "microphone" && !micEnabled { state = "off" }
+            else if paused { state = "paused" }
+            else if audioLink == .lost { state = "unavailable" }
+            else if case .reconnecting? = audioLink { state = "restarting" }
+            else if let age = age { state = age < 1.5 ? "live" : "stalled" }
+            else { state = "waiting" }
+            var entry: [String: Any] = ["state": state, "level": state == "live" ? level[source] ?? 0 : 0]
+            if let age = age { entry["lastWriteAgeSeconds"] = age }
+            result[source] = entry
+        }
+        return result
+    }
     func writeStatus() throws {
+        let audioSources = audioSourceStatus()
         let status: [String: Any] = ["pid": getpid(), "hostID": hostID,
             "state": stopping ? "finalizing" : (!hasStarted ? "starting" : (paused ? "paused" : "recording")),
             "updatedAt": ISO8601DateFormatter().string(from: Date()), "captureKind": options.captureKind,
             "windowID": options.windowID, "displayID": options.displayID,
             "micEnabled": micEnabled, "micAuthorized": options.microphone, "systemAudio": options.systemAudio,
-            "width": width, "height": height, "levels": level, "fixture": fixtureMode,
+            "width": width, "height": height, "fixture": fixtureMode,
+            "audioSources": audioSources, "levels": audioSources.mapValues { $0["level"] ?? 0 },
             "videoAvailable": hasUsableVideo, "videoState": videoState, "videoWarning": videoWarning,
             "diagnostics": diagnosticSnapshot(reason: "status"),
             "lastWrittenPTS": lastWrittenPTS.mapValues { ptsObject($0) },
@@ -713,7 +762,9 @@ final class ArchiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
             emit(["event": "warning", "detail": "Less than 2 GB free; no archives will be deleted automatically", "freeBytes": free])
         }
         if free < 100_000_000 && !stopping { abort("Less than 100 MB free; recording stopped to finalize existing media") }
-        let title = stopping ? "◌ Saving" : (!hasStarted ? "◌ Preparing to Record" : (paused ? "Ⅱ Recording Paused" : (!hasUsableVideo ? "⚠ Recording · Video Unavailable" : (micEnabled ? "● Recording · Mic On" : "● Recording · Mic Off"))))
+        let audioInterrupted = audioSources.values.contains { ["restarting", "unavailable", "stalled"].contains($0["state"] as? String) }
+        let title = stopping ? "◌ Saving" : (!hasStarted ? "◌ Preparing to Record" : (paused ? "Ⅱ Recording Paused" : (!hasUsableVideo ? "⚠ Recording · Video Unavailable"
+            : (audioInterrupted ? "⚠ Recording · Audio Interrupted" : (micEnabled ? "● Recording · Mic On" : "● Recording · Mic Off")))))
         let warning = videoWarning
         DispatchQueue.main.async {
             self.controls?.item.button?.title = title
@@ -752,19 +803,29 @@ final class ArchiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     func stream(_ stream: SCStream, didStopWithError error: Error) {
         queue.async {
             if stream === self.videoStream { self.videoStreamStopped(error.localizedDescription) }
-            else {
-                self.audioStream = nil; self.audioRunning = false
-                emit(["event": "gap", "source": "audio", "reason": error.localizedDescription,
-                      "pts": ptsObject(CMClockGetTime(CMClockGetHostTimeClock()))])
-                do { for a in self.audio.values { try a.finish() }; self.audio.removeAll() }
-                catch { self.abort(error.localizedDescription) }
-                if !self.videoAvailable { self.abort("All capture sources are unavailable") }
-            }
+            else if stream === self.audioStream { self.audioStreamStopped(error.localizedDescription) }
         }
     }
+    // Record a gap per recording source and restart the shared audio stream.
+    // The first buffer written per source after the restart ends its gap.
+    func audioStreamStopped(_ detail: String) {
+        guard !stopping else { return }
+        guard audioLink == .live else { audioStream = nil; return } // An in-flight attempt retries.
+        let now = CMClockGetTime(CMClockGetHostTimeClock())
+        let old = audioStream; audioStream = nil
+        Task { try? await old?.stopCapture() }
+        for source in ["system", "microphone"] where source == "system" ? options.systemAudio : options.microphone && micEnabled {
+            audioGapStart[source] = now
+            emit(["event": "gap", "source": source, "reason": "stream-stopped", "detail": detail, "pts": ptsObject(now)])
+        }
+        do { for a in audio.values { try a.finish() }; audio.removeAll() }
+        catch { abort(error.localizedDescription) }
+        audioLink = .reconnecting(attempt: 0)
+        scheduleRestart(.audio)
+    }
     func stream(_ stream: SCStream, didOutputSampleBuffer sample: CMSampleBuffer, of type: SCStreamOutputType) {
-        // A late frame from a replaced stream must not end a gap.
-        if type == .screen && stream !== videoStream { return }
+        // A late sample from a replaced stream must not end a gap.
+        if stream !== (type == .screen ? videoStream : audioStream) { return }
         consume(sample, type: type)
     }
     func consume(_ sample: CMSampleBuffer, type: SCStreamOutputType) {
@@ -920,6 +981,10 @@ final class ArchiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         }
         try withExtendedLifetime(retained) { try audio[source]?.append(pcm, pts: time, duration: CMSampleBufferGetDuration(sample)) }
         lastWrittenPTS[source] = time
+        lastWrittenHost[source] = CMClockGetTime(CMClockGetHostTimeClock())
+        if let start = audioGapStart.removeValue(forKey: source) {
+            emit(["event": "gap-end", "source": source, "reason": "stream-restarted", "startPTS": ptsObject(start), "pts": ptsObject(time)])
+        }
         try observeWrittenMediaTime(time)
         // Meter source PCM without dropping, modifying or analyzing samples.
         let buffers = UnsafeMutableAudioBufferListPointer(pcm.mutableAudioBufferList)
@@ -963,34 +1028,48 @@ final class ArchiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         let old = videoStream; videoStream = nil
         Task { try? await old?.stopCapture() }
         videoLink = .reconnecting(attempt: 0)
-        scheduleVideoReconnect()
+        scheduleRestart(.video)
     }
-    func scheduleVideoReconnect() {
-        guard case .reconnecting(let attempt) = videoLink else { return }
+    func link(_ kind: StreamKind) -> StreamLink? { kind == .video ? videoLink : audioLink }
+    func setLink(_ kind: StreamKind, _ value: StreamLink) { if kind == .video { videoLink = value } else { audioLink = value } }
+    func scheduleRestart(_ kind: StreamKind) {
+        guard case .reconnecting(let attempt)? = link(kind) else { return }
         guard attempt < Self.restartDelays.count else {
-            loseVideo("Could not reconnect to the \(options.targetName) after \(attempt) attempts; no target replacement")
+            if kind == .video {
+                loseVideo("Could not reconnect to the \(options.targetName) after \(attempt) attempts; no target replacement")
+            } else {
+                audioLink = .lost
+                emit(["event": "warning", "source": "audio", "detail": "Could not restart audio capture after \(attempt) attempts",
+                      "pts": ptsObject(CMClockGetTime(CMClockGetHostTimeClock()))])
+                if !videoAvailable { abort("All capture sources are unavailable") }
+            }
             return
         }
         queue.asyncAfter(deadline: .now() + Self.restartDelays[attempt] * (fixtureMode ? 0.05 : 1)) {
-            guard !self.stopping, self.videoLink == .reconnecting(attempt: attempt) else { return }
+            guard !self.stopping, self.link(kind) == .reconnecting(attempt: attempt) else { return }
             Task {
                 var detail: String?
-                var target: [String: Any] = [:]
+                var target: [String: Any]?
                 do {
-                    let observation = try await self.probeTarget()
-                    target = observation.json
-                    if observation.exists { try await self.openVideoStream() }
-                    else { detail = "The \(self.options.targetName) is not available" }
+                    if kind == .audio { try await self.openAudioStream() }
+                    else {
+                        let observation = try await self.probeTarget()
+                        target = observation.json
+                        if observation.exists { try await self.openVideoStream() }
+                        else { detail = "The \(self.options.targetName) is not available" }
+                    }
                 } catch { detail = error.localizedDescription }
                 self.queue.async {
-                    guard !self.stopping, self.videoLink == .reconnecting(attempt: attempt) else { return }
-                    if detail == nil && !self.fixtureMode && self.videoStream == nil { detail = "The reconnected stream stopped" }
-                    var event: [String: Any] = ["event": "stream-restart", "source": "video", "attempt": attempt + 1, "ok": detail == nil,
-                        "target": target, "pts": ptsObject(CMClockGetTime(CMClockGetHostTimeClock()))]
+                    guard !self.stopping, self.link(kind) == .reconnecting(attempt: attempt) else { return }
+                    let stream = kind == .video ? self.videoStream : self.audioStream
+                    if detail == nil && !self.fixtureMode && stream == nil { detail = "The restarted stream stopped" }
+                    var event: [String: Any] = ["event": "stream-restart", "source": kind.rawValue, "attempt": attempt + 1, "ok": detail == nil,
+                        "pts": ptsObject(CMClockGetTime(CMClockGetHostTimeClock()))]
+                    if let target = target { event["target"] = target }
                     if let detail = detail { event["detail"] = detail }
                     emit(event)
-                    self.videoLink = detail == nil ? .live : .reconnecting(attempt: attempt + 1)
-                    self.scheduleVideoReconnect()
+                    self.setLink(kind, detail == nil ? .live : .reconnecting(attempt: attempt + 1))
+                    self.scheduleRestart(kind)
                 }
             }
         }
@@ -1003,7 +1082,7 @@ final class ArchiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         if let video = video { finishVideo(video, at: now); self.video = nil }
         let old = videoStream; videoStream = nil
         Task { try? await old?.stopCapture() }
-        if !audioRunning { abort("No available audio source remains after losing the \(options.targetName)") }
+        if audioLink == nil || audioLink == .lost { abort("No available audio source remains after losing the \(options.targetName)") }
     }
     func abort(_ detail: String) {
         guard !stopping else { return }

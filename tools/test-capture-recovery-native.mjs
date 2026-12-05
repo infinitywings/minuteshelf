@@ -115,6 +115,60 @@ try {
     assertAudioContinuous(gone, 'video-target-gone');
     report.checks.videoTargetGoneKeepsAudio = { passed: true, attempts: goneAttempts.length };
   }
+  if (!only || only === 'audio') {
+    // Defect 2: the shared microphone/system-audio stream stops with an error.
+    // It must be restarted, with a gap and gap-end per source.
+    const run = await fixture('audio-stream-error', 6);
+    assert.deepEqual(run.errors, []);
+    assert.equal(run.exitCode, 0);
+    assert.equal(run.final.state, 'recorded');
+    const attempts = run.events.filter(event => event.event === 'stream-restart' && event.source === 'audio');
+    assert.deepEqual(attempts.map(event => event.ok), [false, true], 'a failed restart is retried after a backoff');
+    const restored = {};
+    for (const source of ['microphone', 'system']) {
+      const gap = run.events.find(event => event.event === 'gap' && event.source === source);
+      assert(gap, `${source}: the stream stop is recorded as a gap`);
+      const gapEnd = run.events.find(event => event.event === 'gap-end' && event.source === source);
+      assert(gapEnd, `${source}: audio returns after the restart and the gap ends`);
+      assert.equal(gapEnd.startPTS.seconds, gap.pts.seconds, `${source}: gap-end closes the gap on the same media clock`);
+      assert(gapEnd.pts.seconds > gap.pts.seconds && gapEnd.pts.seconds - gap.pts.seconds < 2);
+      const audio = ofKind(run, source);
+      for (const segment of audio) {
+        assert(segment.endPTS.seconds <= gap.pts.seconds + 0.001 || segment.startPTS.seconds >= gapEnd.pts.seconds,
+          `${source}: no audio is fabricated inside the gap`);
+      }
+      const after = audio.filter(segment => segment.startPTS.seconds >= gapEnd.pts.seconds);
+      assert(after.length > 0 && after.at(-1).endPTS.seconds > run.final.endPTS.seconds - 0.5, `${source}: audio continues to the end`);
+      restored[source] = gapEnd.pts.seconds - gap.pts.seconds;
+    }
+    assert(!run.events.some(event => ['gap', 'gap-end'].includes(event.event) && event.source === 'video'), 'video is unaffected');
+    report.checks.audioStreamRestarts = { passed: true, gapSeconds: restored, attempts: attempts.length };
+
+    // The audio stream cannot be restored: video continues, and status stops
+    // claiming that audio is live.
+    const lost = await fixture('audio-stream-lost', 11);
+    assert.deepEqual(lost.errors, []);
+    assert.equal(lost.exitCode, 0);
+    assert.equal(lost.final.state, 'recorded');
+    const video = ofKind(lost, 'video');
+    assert(video.length > 0 && video.at(-1).endPTS.seconds > lost.final.endPTS.seconds - 0.5, 'video continues to the end');
+    const before = lost.statuses.find(status => status.audioSources?.microphone?.state === 'live');
+    assert(before, 'status reports live audio before the stop');
+    assert(before.levels.microphone > 0 && before.audioSources.microphone.lastWriteAgeSeconds < 1);
+    const restarting = lost.statuses.find(status => status.audioSources?.microphone?.state === 'restarting');
+    assert(restarting, 'status reports the restart while it is in progress');
+    const last = lost.statuses.at(-1);
+    for (const source of ['microphone', 'system']) {
+      for (const status of [restarting, last]) {
+        assert.equal(status.levels[source], 0, `${source}: the level meter drops to zero when no audio arrives`);
+        assert.equal(status.audioSources[source].level, 0);
+      }
+      assert.equal(last.audioSources[source].state, 'unavailable', `${source}: reported unavailable after bounded restarts`);
+      assert(last.audioSources[source].lastWriteAgeSeconds > 5, `${source}: the age of the last written buffer keeps growing`);
+    }
+    report.checks.audioLivenessIsReported = { passed: true,
+      restartAttempts: lost.events.filter(event => event.event === 'stream-restart' && event.source === 'audio').length };
+  }
   const output = path.join(data, 'capture-recovery-validation.json');
   fs.writeFileSync(output, JSON.stringify(report, null, 2));
   console.log(JSON.stringify({ ...report, reportFile: output }, null, 2));

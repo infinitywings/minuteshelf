@@ -207,6 +207,16 @@ function renderCaptureTargets() {
   }
   $('window').value = ''; resetPreview();
 }
+// The recorder reports per-source liveness; a level alone cannot tell
+// silence from a stream that stopped delivering audio.
+const audioStateText = { waiting:'waiting for audio', restarting:'reconnecting', unavailable:'unavailable', paused:'paused', off:'Off' };
+function audioMeterText(capture, source, label, enabled) {
+  if (!enabled) return `${label} Off`;
+  const state = capture?.audioSources?.[source];
+  if (state?.state === 'stalled') return `${label} no audio for ${Math.floor(state.lastWriteAgeSeconds)} s`;
+  if (state && state.state !== 'live') return `${label} ${audioStateText[state.state] || state.state}`;
+  return `${label} ${(capture?.levels?.[source] || 0).toFixed(2)}`;
+}
 function captureVideoWarning(manifest) {
   if (manifest.capture?.videoWarning) return manifest.capture.videoWarning;
   const enabled = manifest.selection?.systemAudio || (manifest.selection?.microphone && manifest.capture?.micEnabled);
@@ -574,8 +584,8 @@ function renderMeeting(value, initial) {
   $('bookmark').disabled = !active;
   $('clock').textContent = `Duration ${seconds(m.durationSeconds)}`;
   $('size').textContent = `${(m.bytes / 1e9).toFixed(3)} GB${m.durationSeconds > 60 ? ` · ${(m.bytes / 1e9 * 3600 / m.durationSeconds).toFixed(2)} GB/hour` : ''}`;
-  $('level-mic').textContent = active ? `Microphone ${m.capture?.micEnabled ? (m.capture.levels?.microphone || 0).toFixed(2) : 'Off'}` : '';
-  $('level-system').textContent = active ? `System audio ${m.selection.systemAudio ? (m.capture?.levels?.system || 0).toFixed(2) : 'Off'}` : '';
+  $('level-mic').textContent = active ? audioMeterText(m.capture, 'microphone', 'Microphone', m.capture?.micEnabled) : '';
+  $('level-system').textContent = active ? audioMeterText(m.capture, 'system', 'System audio', m.selection.systemAudio) : '';
   const last = m.capture?.lastWrittenPTS?.video?.seconds;
   const elapsed = m.capture?.clockPTS?.seconds - last;
   $('write-health').textContent = m.status === 'paused' ? 'Recording paused' : unavailable ? 'No current video from the selected source' : (active && Number.isFinite(elapsed) ? `Last video write ${elapsed.toFixed(1)} seconds ago` : 'Original media saved');
@@ -588,7 +598,8 @@ function renderMeeting(value, initial) {
   for (const e of m.gaps || []) {
     const row = document.createElement('div'); row.className = 'event';
     const labels = { mic:'Microphone recording changed', pause:'Recording paused', resume:'Recording resumed', error:'Recording error', gap:'Media gap', 'gap-end':'Video restored', warning:'Warning', 'frame-state':'Video unavailable' };
-    row.textContent = `${Number.isFinite(e.pts?.seconds) && e.pts.seconds >= origin() ? seconds(e.pts.seconds - origin()) : 'Time unknown'} · ${labels[e.event] || e.event} ${e.enabled === undefined ? '' : (e.enabled ? 'On' : 'Off')} ${e.reason || e.detail || ''}`;
+    const label = e.event === 'gap-end' && ['microphone', 'system'].includes(e.source) ? 'Audio restored' : labels[e.event] || e.event;
+    row.textContent = `${Number.isFinite(e.pts?.seconds) && e.pts.seconds >= origin() ? seconds(e.pts.seconds - origin()) : 'Time unknown'} · ${label} ${e.enabled === undefined ? '' : (e.enabled ? 'On' : 'Off')} ${e.reason || e.detail || ''}`;
     root.append(row);
   }
   for (const file of m.interruptedTail || []) { const row = document.createElement('div'); row.className='event'; row.textContent=`Uncommitted tail: ${file}. Recovery preserves the originals.`; root.append(row); }
