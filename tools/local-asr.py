@@ -24,9 +24,7 @@ from array import array
 
 MODELS = {
     "local-qwen": {"repo": "mlx-community/Qwen3-ASR-1.7B-4bit", "revision": "78a389c776a5483b2d0d4ea5494e11012e0d6159", "directory": "Qwen3-ASR-1.7B-4bit"},
-    "local-mimo": {"repo": "mlx-community/MiMo-V2.5-ASR-MLX", "revision": "69813f0d57fb9bb5328735c4e907a4558b47d341", "directory": "MiMo-V2.5-ASR-MLX"},
 }
-TOKENIZER = {"repo": "mlx-community/MiMo-Audio-Tokenizer", "revision": "6d451ed9a73024b4d33b87afa69e0dfd40d8f306", "directory": "MiMo-Audio-Tokenizer"}
 
 
 def watch_parent():
@@ -134,32 +132,10 @@ def audio_items(request, root, provider):
             yield chunk_index, part, target, pcm[begin * 2:finish * 2]
 
 
-def fix_mimo_prompt():
-    # The pinned port used malformed literal thinking/response text and a forced
-    # Chinese tag. Build the official <think> suffix with the actual tokenizer.
-    # Reference: XiaomiMiMo/MiMo-V2.5-ASR get_asr_sft_prompt.
-    import mlx.core as mx
-    from mlx_audio.stt.models.mimo_v2_asr import asr
-    from mlx_audio.stt.models.mimo_v2_asr.prompt import InputSegment
-
-    def prompt(audio_codes, text_token_ids, config, tokenizer=None, language="auto"):
-        shared = dict(speech_empty_ids=config.parsed_speech_empty_ids(), text_empty_id=config.empty_idx,
-                      sosp_id=config.sosp_idx, eosp_id=config.eosp_idx, group_size=config.group_size,
-                      audio_channels=config.audio_channels)
-        def text(value):
-            return InputSegment(text_token_ids=mx.array(tokenizer.encode(value), dtype=mx.int32), **shared).build()
-        language_tag = {"zh": "<chinese>", "en": "<english>"}.get(language, "")
-        instruction = "将音频内容转换成文字格式" if language == "zh" else "Please transcribe this audio file"
-        return mx.concatenate([text("<|im_start|>user\n"), InputSegment(audio_codes=audio_codes, **shared).build(),
-                               text(instruction), text("<|im_end|>\n"), text("<|im_start|>assistant\n"),
-                               text("<think>\n\n</think>\n" + language_tag)], axis=1)
-    asr.build_asr_prompt = prompt
-
-
 def install(root, provider):
     from huggingface_hub import snapshot_download
     spec = MODELS[provider]
-    for entry in ([TOKENIZER, spec] if provider == "local-mimo" else [spec]):
+    for entry in [spec]:
         target = root / "models" / entry["directory"]
         target.mkdir(parents=True, exist_ok=True, mode=0o700)
         snapshot_download(entry["repo"], revision=entry["revision"], local_dir=str(target),
@@ -182,24 +158,17 @@ def infer(request_file):
     from mlx_audio.stt.utils import load
     mx.set_memory_limit(16 * 1024**3)
     mx.set_cache_limit(256 * 1024**2)
-    if provider == "local-mimo":
-        fix_mimo_prompt()
     model = load(str(model_path))
     segments, raw, uncertainties = [], [], ["Speaker diarization has not been run; audio source is not a person's identity.",
         "Local MLX timestamps are audio chunk boundaries (up to 30 seconds), not word or sentence alignment.",
         "Speech at a chunk boundary may be incomplete; verify against the original recording."]
-    if provider == "local-mimo":
-        uncertainties.append("MiMo uses the corrected official prompt suffix; meeting-quality validation remains limited.")
-    else:
-        uncertainties.append("Qwen re-detects language at sustained pauses; natural within-sentence language switching still needs review.")
+    uncertainties.append("Qwen re-detects language at sustained pauses; natural within-sentence language switching still needs review.")
     for index, (base_index, chunk, file, pcm) in enumerate(audio_items(request, root, provider)):
         start, end = float(chunk["startMs"]), float(chunk["endMs"])
         if not any(pcm):
             raw.append({"chunk": chunk["path"], "exactDigitalSilence": True})
             continue
         started = time.monotonic()
-        # Passing the FILE lets MiMo's loader resample correctly to its 24 kHz
-        # encoder; passing a 16 kHz ndarray would silently be misinterpreted.
         output = model.generate(str(file), language=None, max_tokens=2048, temperature=0, verbose=False)
         mx.synchronize()
         result = dataclasses.asdict(output) if dataclasses.is_dataclass(output) else {"text": str(output.text)}

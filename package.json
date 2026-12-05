@@ -17,7 +17,7 @@
   "scripts": {
     "check:publication": "node tools/check-publication.mjs",
     "start": "node server/index.js",
-    "test": "node --test test/archive.test.js test/context.test.js test/artifacts.test.js test/permissions.test.js test/capture-selection.test.js test/ui.test.js test/desktop.test.js test/standalone-validation.test.mjs test/analysis-providers.test.js test/analysis-media.test.js test/analysis.test.js test/analysis-ui.test.js test/capture-diagnostics.test.js test/meeting-lifecycle.test.js test/archive-timeline.test.js",
+    "test": "node --test test/archive.test.js test/context.test.js test/artifacts.test.js test/permissions.test.js test/capture-selection.test.js test/ui.test.js test/desktop.test.js test/standalone-validation.test.mjs test/analysis-providers.test.js test/analysis-media.test.js test/analysis.test.js test/analysis-ui.test.js test/capture-diagnostics.test.js test/meeting-lifecycle.test.js test/archive-timeline.test.js test/local-speech.test.js test/local-speech-install.test.js",
     "build:native": "node tools/build-native.mjs",
     "vendor:node": "node tools/fetch-node-runtime.mjs",
     "vendor:codex": "node tools/fetch-codex-runtime.mjs",
@@ -37,6 +37,8 @@
     "test:analysis-protocols": "node tools/test-analysis-protocols.mjs",
     "test:zero-pts": "node tools/test-zero-pts-native.mjs",
     "test:shell": "node tools/test-shell.mjs",
-    "test:capture-recovery": "node tools/test-capture-recovery-native.mjs"
+    "test:capture-recovery": "node tools/test-capture-recovery-native.mjs",
+    "test:analysis-preferences": "node tools/test-analysis-preferences.mjs",
+    "test:local-speech": "node tools/test-local-speech.mjs"
   }
 }

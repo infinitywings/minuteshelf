@@ -28,7 +28,7 @@
     $('analysis-import').hidden = tasks?.transcription.provider !== 'imported-transcript';
     const running = state.jobs.find(job => ['queued', 'processing'].includes(job.status));
     $('analysis-start').disabled = state.recording || Boolean(running) || state.installation?.status === 'installing';
-    status(state.settingsError || (state.installation?.status === 'installing' ? state.installation.message : state.recording ? 'Save the recording before analysis. Background analysis pauses when a new recording starts.' : running ? `${running.stage.replace(/-/g, ' ')} · ${Math.round(running.progress * 100)}%${running.detail ? ` · ${running.detail}` : ''}` : state.installation?.message || 'Analysis starts only when you confirm. Originals stay in this meeting’s folder.'));
+    status(state.settingsError || (state.installation?.status === 'installing' ? state.installation.message : state.recording ? 'Save the recording before analysis. Background analysis pauses when a new recording starts.' : running ? `${running.stage.replace(/-/g, ' ')} · ${Math.round(running.progress * 100)}%${running.detail ? ` · ${running.detail}` : ''}` : state.installation?.message || state.settingsNotice || 'Analysis starts only when you confirm. Originals stay in this meeting’s folder.'));
     updateList('analysis-jobs', state.jobs, root => {
       root.replaceChildren();
       for (const job of state.jobs) {

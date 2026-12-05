@@ -16,7 +16,7 @@ import Foundation
     static func main() throws {
         let defaults = try AnalysisPreferences().validated()
         try check(defaults.networkPolicy == .localOnly, "Default must remain local-only")
-        try check(defaults.tasks.transcription.provider == .localQwen, "Qwen must be the default local transcription provider")
+        try check(defaults.tasks.transcription.provider == .localQwenNeuralEngine && defaults.tasks.transcription.model == "raymondchins/qwen3-asr-1.7b-coreml-ane", "Qwen on the Neural Engine must be the default local transcription provider")
         try check(defaults.tasks.vision.provider == .disabled && defaults.tasks.summary.provider == .disabled, "Cloud tasks must default to disabled")
         try check(!defaults.uploads.images && !defaults.uploads.audio && !defaults.uploads.transcriptsAndNotes && !defaults.uploads.contextDocuments, "Uploads must default off")
         try check(defaults.manualAnalysisStart && defaults.pauseDuringRecording && !defaults.automaticFallback, "Scheduling constraints must remain conservative")
@@ -77,7 +77,7 @@ import Foundation
         try rejects("Claude token must not authenticate Codex") { _ = try wrongToken.validated() }
         sdkDraft.tasks.summary = agentSDK
         _ = try sdkDraft.validated(); checks += 1
-        var invalid = configured; invalid.tasks.summary.provider = .localWhisper
+        var invalid = configured; invalid.tasks.summary.provider = .localQwen
         try rejects("Task provider mismatch") { _ = try invalid.validated() }
         invalid = configured; invalid.tasks.vision.endpoint = "https://api.example.test?token=secret"
         try rejects("Credential-like query in endpoint") { _ = try invalid.validated() }
@@ -98,10 +98,9 @@ import Foundation
         try check(missing == defaults, "Missing preferences should load safe defaults")
         try check(!FileManager.default.fileExists(atPath: store.file.path), "Reading defaults must not create a settings file")
         // A changed default must not silently replace an existing user's choice.
-        for provider in [AnalysisProvider.localQwen, .localMiMo, .localWhisper, .speechAPI, .disabled] {
+        for provider in [AnalysisProvider.localQwen, .localQwenNeuralEngine, .speechAPI, .disabled] {
             var stt = defaults
             stt.tasks.transcription = .initial(provider)
-            if provider == .localWhisper { stt.tasks.transcription.model = "/models/custom-whisper.bin" }
             if provider == .speechAPI {
                 stt.tasks.transcription.endpoint = "https://speech.example.test/v1"
                 stt.tasks.transcription.model = "custom-stt"
@@ -109,7 +108,7 @@ import Foundation
             _ = try store.save(stt)
             try check(try store.load() == stt, "Explicit STT choices and models must survive loading after the default changes")
         }
-        for provider in [AnalysisProvider.localQwen, .localMiMo] {
+        for provider in [AnalysisProvider.localQwenNeuralEngine, .localQwen] {
             var stt = defaults; stt.tasks.transcription = .initial(provider)
             stt.tasks.transcription.authentication = .apiKey
             try rejects("Local STT cannot accept API credentials") { _ = try stt.validated() }
@@ -135,6 +134,19 @@ import Foundation
         let corrupt = Data("not JSON\n".utf8); try corrupt.write(to: store.file)
         try rejects("Corrupted settings must report an error") { _ = try store.load() }
         try check(try Data(contentsOf: store.file) == corrupt, "Reading corrupt settings must preserve the file")
+        for removed in AnalysisPreferencesStore.removedSpeechProviders {
+            var old = try JSONSerialization.jsonObject(with: JSONEncoder().encode(defaults)) as! [String: Any]
+            var tasks = old["tasks"] as! [String: Any]
+            tasks["transcription"] = ["provider": removed, "endpoint": "", "model": "large-v3-turbo", "authentication": "none"]
+            old["tasks"] = tasks
+            let oldData = try JSONSerialization.data(withJSONObject: old); try oldData.write(to: store.file)
+            let migrated = try store.loadWithNotice()
+            try check(migrated.preferences.tasks.transcription == defaults.tasks.transcription, "A removed speech provider must load as the default Neural Engine provider")
+            try check(migrated.notice == AnalysisPreferencesStore.removedSpeechNotice, "A removed speech provider must be reported once in the status text")
+            try check(try Data(contentsOf: store.file) == oldData, "Loading must not rewrite the saved file")
+            _ = try store.save(migrated.preferences)
+            try check(try store.loadWithNotice().notice == nil, "The notice must disappear once the preferences are saved")
+        }
         let children = try FileManager.default.contentsOfDirectory(atPath: store.directory.path)
         try check(children == ["analysis-preferences.json"], "No temporary files should remain after save")
         print("Analysis preferences: \(checks) checks passed; temporary files only, no permissions or network.")

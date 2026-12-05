@@ -18,6 +18,7 @@ export const runtimeModules = Object.freeze([
   'server/archive-config.js', 'server/archive-session.js',
   'server/archive-store.js', 'server/archive-timeline.js',
   'server/claude-analysis.js', 'server/codex-analysis.js', 'server/index.js',
+  'server/local-speech.js', 'server/local-speech-install.js',
   'server/media-export.js', 'server/meeting-artifacts.js',
   'server/meeting-lifecycle.js', 'server/project-store.js',
   'tools/desktop-server.js'
@@ -29,7 +30,7 @@ export const webFiles = Object.freeze([
 export const binaryFiles = Object.freeze([
   'Contents/MacOS/MeetingArchive', 'Contents/Helpers/node',
   'Contents/Helpers/codex', 'Contents/Helpers/analysis-credentials',
-  ...['archivecap', 'archive-export', 'analysis-media'].map(name => `Contents/Resources/runtime/.build/${name}`)
+  ...['archivecap', 'archive-export', 'analysis-media', 'local-speech'].map(name => `Contents/Resources/runtime/.build/${name}`)
 ]);
 
 export function shippedFiles({ signed = true } = {}) {
@@ -40,7 +41,7 @@ export function shippedFiles({ signed = true } = {}) {
     ...['Node-LICENSE.txt', 'Node-runtime.lock.json', 'Codex-LICENSE.txt', 'Codex-NOTICE.txt', 'Codex-runtime.lock.json']
       .map(name => `Contents/Resources/Licenses/${name}`),
     ...binaryFiles,
-    ...[...runtimeModules, ...webFiles, 'tools/local-asr.py'].map(name => `Contents/Resources/runtime/${name}`),
+    ...[...runtimeModules, ...webFiles, 'tools/local-asr.py', 'tools/local-speech-model.lock.json'].map(name => `Contents/Resources/runtime/${name}`),
     ...(signed ? ['Contents/_CodeSignature/CodeResources'] : [])
   ].sort();
 }

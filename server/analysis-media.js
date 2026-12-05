@@ -5,10 +5,11 @@ const os = require('node:os');
 const crypto = require('node:crypto');
 const { spawn } = require('node:child_process');
 const { atomicWrite, readJSON } = require('./archive-store');
+const localSpeech = require('./local-speech');
+const { installModel } = require('./local-speech-install');
 
 const MODEL_SPECS = Object.freeze({
   'local-qwen': { repo: 'mlx-community/Qwen3-ASR-1.7B-4bit', revision: '78a389c776a5483b2d0d4ea5494e11012e0d6159', directory: 'Qwen3-ASR-1.7B-4bit' },
-  'local-mimo': { repo: 'mlx-community/MiMo-V2.5-ASR-MLX', revision: '69813f0d57fb9bb5328735c4e907a4558b47d341', directory: 'MiMo-V2.5-ASR-MLX' },
 });
 const RUNTIME_REVISION = '6241c57d61663725bb8a0ca1e1695c89ab6c09c0';
 const SCRIPT = path.join(__dirname, '..', 'tools', 'local-asr.py');
@@ -85,14 +86,15 @@ async function extractDocuments({ meetingRoot, runDirectory, documents, signal, 
 function runtimeRoot(dataDirectory) { return path.join(dataDirectory, 'connections', 'local-asr'); }
 function modelLocation(config, root) {
   const spec = MODEL_SPECS[config.provider];
-  if (!spec) throw error('Select Local Qwen or Local MiMo to prepare an MLX runtime.');
+  if (!spec) throw error('Select Local Qwen (MLX) to prepare an MLX runtime.');
   const selected = String(config.model || spec.repo).trim();
   if (path.isAbsolute(selected)) return { path: selected, model: selected, revision: 'local-model', spec };
-  if (selected !== spec.repo) throw error('Automatic installation supports the suggested Qwen or MiMo model. A custom model must be an existing absolute local folder.');
+  if (selected !== spec.repo) throw error('Automatic installation supports the suggested Qwen model. A custom model must be an existing absolute local folder.');
   return { path: path.join(root, 'models', spec.directory), model: selected, revision: spec.revision, spec };
 }
 function localASRStatus({ config, dataDirectory }) {
-  if (!MODEL_SPECS[config.provider]) return { ready: false, supported: false, reason: 'Select Local Qwen or Local MiMo for automatic setup.' };
+  if (config.provider === localSpeech.PROVIDER) return localSpeech.localSpeechStatus({ dataDirectory });
+  if (!MODEL_SPECS[config.provider]) return { ready: false, supported: false, reason: 'Select Local Qwen for automatic setup.' };
   const root = runtimeRoot(dataDirectory), location = modelLocation(config, root), runtime = readJSON(path.join(root, 'runtime.json'));
   const installed = readJSON(path.join(location.path, 'meeting-archive-model.json'));
   const ready = fs.existsSync(path.join(root, 'venv', 'bin', 'python3')) && runtime?.revision === RUNTIME_REVISION
@@ -100,7 +102,13 @@ function localASRStatus({ config, dataDirectory }) {
   return { ready, supported: true, model: location.model, revision: location.revision, runtimeRevision: runtime?.revision || null,
     reason: ready ? 'Local ASR runtime and model are installed.' : 'Use Install Local STT to download its runtime and selected model before analysis.' };
 }
-async function setupLocalASR({ config, dataDirectory, signal, onProgress }) {
+async function setupLocalASR({ config, dataDirectory, signal, onProgress, speechHelper, fetchImpl, baseURL }) {
+  if (config.provider === localSpeech.PROVIDER) {
+    await installModel({ dataDirectory, signal, onProgress, fetchImpl, baseURL });
+    onProgress?.({ phase: 'Checking the Neural Engine. The first check compiles the model and can take a minute.' });
+    await localSpeech.runSelfTest({ dataDirectory, signal, run, environment: environment(localSpeech.speechRoot(dataDirectory)), binary: speechHelper });
+    return localASRStatus({ config, dataDirectory });
+  }
   const root = directory(runtimeRoot(dataDirectory)), location = modelLocation(config, root), python = path.join(root, 'venv', 'bin', 'python3');
   if (!fs.existsSync(python)) {
     const versions = '/Library/Frameworks/Python.framework/Versions';
@@ -124,14 +132,15 @@ async function setupLocalASR({ config, dataDirectory, signal, onProgress }) {
   }
   return localASRStatus({ config, dataDirectory });
 }
-async function transcribeLocal({ config, audio, runDirectory, signal, dataDirectory }) {
+async function transcribeLocal({ config, audio, runDirectory, signal, dataDirectory, speechHelper }) {
   const output = fs.realpathSync(runDirectory), root = runtimeRoot(dataDirectory);
   for (const chunk of audio) {
     inside(output, chunk.path);
     if (!Number.isFinite(chunk.startMs) || !Number.isFinite(chunk.endMs) || chunk.startMs < 0 || chunk.endMs <= chunk.startMs || chunk.endMs - chunk.startMs > 31000) throw error('Invalid local ASR chunk timeline.');
   }
   if (!audio.length) return { segments: [], uncertainties: ['No audio was recorded.'], model: config.model };
-  if (config.provider === 'local-whisper') return transcribeWhisper({ config, audio, runDirectory: output, signal, dataDirectory });
+  if (config.provider === localSpeech.PROVIDER) return localSpeech.transcribe({ config, audio, runDirectory: output, signal, dataDirectory, run,
+    environment: environment(localSpeech.speechRoot(dataDirectory)), binary: speechHelper });
   if (!localASRStatus({ config, dataDirectory }).ready) throw error('The local STT runtime or selected model is not installed. Use Install Local STT in Analysis settings, then retry.');
   const location = modelLocation(config, root), requestFile = path.join(output, 'asr-request.json');
   atomicWrite(requestFile, JSON.stringify({ provider: config.provider, model: location.model, modelPath: location.path, revision: location.revision, runDirectory: output, audio, attemptID: crypto.randomUUID() }));
@@ -141,29 +150,5 @@ async function transcribeLocal({ config, audio, runDirectory, signal, dataDirect
   const result = readJSON(path.join(output, 'local-transcript.json'));
   if (!result || !Array.isArray(result.segments)) throw error('Local STT returned no readable transcript.');
   return result;
-}
-async function transcribeWhisper({ config, audio, runDirectory, signal, dataDirectory }) {
-  const binary = ['/opt/homebrew/bin/whisper-cli', '/usr/local/bin/whisper-cli'].find(file => fs.existsSync(file));
-  if (!binary) throw error('Install whisper.cpp first, or use Local Qwen with Install Local STT.');
-  const selected = String(config.model || 'large-v3-turbo').trim();
-  if (!path.isAbsolute(selected) && !/^[a-zA-Z0-9._-]+$/.test(selected)) throw error('Select a Whisper model name or an absolute ggml model path.');
-  const model = path.isAbsolute(selected) ? selected : path.join(dataDirectory, 'connections', 'local-asr', 'models', `ggml-${selected}.bin`);
-  if (!fs.existsSync(model) || !fs.statSync(model).isFile()) throw error('The selected Whisper model is not installed. Enter its absolute local ggml .bin path in Model.');
-  const segments = [], uncertainties = ['Speaker diarization has not been run; audio source does not identify a person.', 'Whisper segment times are estimates; check original audio for precise wording.'];
-  for (let index = 0; index < audio.length; index++) {
-    const chunk = audio[index], prefix = path.join(runDirectory, `whisper-${String(index).padStart(6, '0')}`);
-    await run('/usr/bin/sandbox-exec', ['-p', '(version 1) (allow default) (deny network*)', binary, '-m', model, '-f', inside(runDirectory, chunk.path), '-l', 'auto', '-oj', '-of', prefix],
-      { signal, cwd: runDirectory, env: environment(runtimeRoot(dataDirectory)), timeout: 20 * 60 * 1000 });
-    const result = readJSON(prefix + '.json');
-    if (!Array.isArray(result?.transcription)) throw error('Whisper did not return structured timestamps.');
-    for (const [partIndex, part] of result.transcription.entries()) {
-      const begin = Number(part.offsets?.from), finish = Number(part.offsets?.to), text = String(part.text || '').trim();
-      if (!text) continue;
-      if (!Number.isFinite(begin) || !Number.isFinite(finish) || begin < 0 || finish <= begin || finish > chunk.endMs - chunk.startMs + 100) throw error('Whisper returned invalid segment timestamps.');
-      segments.push({ id: `asr_${index}_${partIndex}`, source: chunk.source, startMs: chunk.startMs + begin, endMs: Math.min(chunk.endMs, chunk.startMs + finish), text, language: result.result?.language,
-        model: selected, speaker: null, timing: 'asr-estimate', audioPath: chunk.path });
-    }
-  }
-  const result = { segments, uncertainties, model: selected }; atomicWrite(path.join(runDirectory, 'local-transcript.json'), JSON.stringify(result)); return result;
 }
 module.exports = { prepareMedia, extractDocuments, transcribeLocal, setupLocalASR, localASRStatus, runtimeStatus: localASRStatus, inside, MODEL_SPECS, RUNTIME_REVISION };

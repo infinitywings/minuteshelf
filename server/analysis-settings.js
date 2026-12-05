@@ -6,10 +6,14 @@ const { spawn } = require('node:child_process');
 const { endpointURL, isLoopbackHost } = require('./analysis-providers');
 const fail = message => Object.assign(new Error(message), { statusCode: 400 });
 const providers = {
-  transcription: ['disabled', 'local-qwen', 'local-mimo', 'local-whisper', 'stt-api', 'imported-transcript'],
+  transcription: ['disabled', 'local-qwen-ane', 'local-qwen', 'stt-api', 'imported-transcript'],
   vision: ['disabled', 'chatgpt-plan', 'openai-compatible', 'anthropic-api', 'claude-agent-sdk', 'local-service'],
   summary: ['disabled', 'chatgpt-plan', 'openai-compatible', 'anthropic-api', 'claude-agent-sdk', 'local-service']
 };
+// Options an older version may have saved. They load as the default local provider, with one notice.
+const REMOVED_TRANSCRIPTION = ['local-mimo', 'local-whisper'];
+const REMOVED_NOTICE = 'The speech option saved earlier (MiMo or whisper.cpp) was removed. Local Qwen3-ASR (Neural Engine) is used instead. Save Settings → Analysis to keep this.';
+const DEFAULT_TRANSCRIPTION = Object.freeze({ provider: 'local-qwen-ane', endpoint: '', model: 'raymondchins/qwen3-asr-1.7b-coreml-ane', authentication: 'none' });
 function remote(config) {
   if (['chatgpt-plan', 'claude-agent-sdk'].includes(config.provider)) return true;
   if (!['stt-api', 'openai-compatible', 'anthropic-api'].includes(config.provider)) return false;
@@ -22,7 +26,11 @@ function validateSettings(input) {
   const value = { schemaVersion: 1, tasks: {}, networkPolicy: input.networkPolicy, uploads: {}, manualAnalysisStart: true, pauseDuringRecording: true, automaticFallback: false };
   for (const name of ['images', 'audio', 'transcriptsAndNotes', 'contextDocuments']) value.uploads[name] = input.uploads?.[name] === true;
   for (const [task, choices] of Object.entries(providers)) {
-    const raw = input.tasks?.[task];
+    let raw = input.tasks?.[task];
+    if (task === 'transcription' && REMOVED_TRANSCRIPTION.includes(raw?.provider)) {
+      raw = DEFAULT_TRANSCRIPTION;
+      Object.defineProperty(value, 'notice', { value: REMOVED_NOTICE }); // Not enumerable: never saved or hashed.
+    }
     if (!raw || !choices.includes(raw.provider)) throw fail(`Choose a supported ${task} provider in Settings → Analysis.`);
     const config = { task, provider: raw.provider, endpoint: String(raw.endpoint || '').trim(), model: String(raw.model || '').trim(), authentication: raw.authentication || 'none' };
     if (config.model.length > 1024 || config.endpoint.length > 2048 || /[\x00-\x1f\x7f]/.test(config.model + config.endpoint)) throw fail('Invalid analysis model or endpoint.');
@@ -32,7 +40,7 @@ function validateSettings(input) {
     else if (config.provider === 'anthropic-api') auth = ['api-key'];
     else if (['stt-api', 'openai-compatible', 'local-service'].includes(config.provider)) auth = ['none', 'api-key'];
     if (!auth.includes(config.authentication)) throw fail(`The selected authentication is unsupported for ${task}. Save its settings again.`);
-    if (['disabled', 'local-qwen', 'local-mimo', 'local-whisper', 'imported-transcript', 'chatgpt-plan', 'claude-agent-sdk'].includes(config.provider)) {
+    if (['disabled', 'local-qwen-ane', 'local-qwen', 'imported-transcript', 'chatgpt-plan', 'claude-agent-sdk'].includes(config.provider)) {
       if (config.endpoint) throw fail(`${task}: this provider does not use an endpoint.`);
     } else { endpointURL(config.endpoint, config.provider === 'stt-api' ? 'openai-compatible' : config.provider); }
     if (!['disabled', 'imported-transcript'].includes(config.provider) && !config.model) throw fail(`Select a ${task} model.`);

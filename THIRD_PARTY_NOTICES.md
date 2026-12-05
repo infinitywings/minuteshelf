@@ -10,7 +10,7 @@ The public source tree contains the current recorder, archive, and analysis impl
 
 The Git repository does not include downloaded Node.js or Codex binaries. Explicit fetch scripts verify the versions and hashes in `tools/node-runtime.lock.json` and `tools/codex-runtime.lock.json`. Building a standalone app copies the accompanying Node LICENSE and Codex LICENSE/NOTICE into the app bundle. Retain those files when redistributing a build.
 
-Claude Code, Python/MLX packages, Ollama, whisper.cpp, and model weights are installed or configured separately. They have their own licenses, terms, and hardware requirements. This repository's MIT license does not relicense those components or grant access to an AI provider's services.
+Claude Code, Python/MLX packages, Ollama, and model weights are installed or configured separately. They have their own licenses, terms, and hardware requirements. This repository's MIT license does not relicense those components or grant access to an AI provider's services.
 
 ## Apple frameworks and artwork
 

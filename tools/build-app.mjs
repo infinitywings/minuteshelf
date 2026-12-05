@@ -38,7 +38,7 @@ function assertNotRunning() {
   const running = processes.filter(line => line.includes(`${app}/Contents/`)
     || line.includes(`${build}/Meeting Archive.app/Contents/`)
     || line.includes(`${build}/archivecap `) || line.trimEnd().endsWith(`${build}/archivecap`)
-    || line.includes(`${build}/archive-export `));
+    || line.includes(`${build}/archive-export `) || line.includes(`${build}/local-speech `));
   if (running.length) throw new Error('The built app or a recorder/export worker is running. Stop and save recordings, quit MinuteShelf (or the previous Meeting Archive app), and retry; no process was stopped.');
 }
 function runtimeModules(entry) {
@@ -142,10 +142,11 @@ try {
   copyFile(vendorCodex, bundledCodex); fs.chmodSync(bundledCodex, 0o755);
   for (const name of ['LICENSE', 'NOTICE']) copyFile(path.join(codexVendor, name), path.join(resources, 'Licenses', `Codex-${name}.txt`));
   copyFile(path.join(root, 'tools', 'codex-runtime.lock.json'), path.join(resources, 'Licenses', 'Codex-runtime.lock.json'));
-  for (const name of ['archivecap', 'archive-export', 'analysis-media']) {
+  for (const name of ['archivecap', 'archive-export', 'analysis-media', 'local-speech']) {
     const target = path.join(runtime, '.build', name); copyFile(path.join(build, name), target); fs.chmodSync(target, 0o755);
   }
   copyFile(path.join(root, 'tools', 'local-asr.py'), path.join(runtime, 'tools', 'local-asr.py'));
+  copyFile(path.join(root, 'tools', 'local-speech-model.lock.json'), path.join(runtime, 'tools', 'local-speech-model.lock.json'));
   const credentialsHelper = path.join(contents, 'Helpers', 'analysis-credentials');
   copyFile(path.join(build, 'analysis-credentials'), credentialsHelper); fs.chmodSync(credentialsHelper, 0o755);
   let plist = fs.readFileSync(path.join(root, 'native', 'MeetingArchiveApp-Info.plist'), 'utf8');
@@ -167,7 +168,7 @@ try {
     signing: { kind: developerID ? 'developer-id' : 'adhoc', identity, notarization: 'not-submitted' },
     runtimeModules: modules.map(file => path.relative(root, file)) };
   fs.writeFileSync(path.join(resources, 'build-info.json'), JSON.stringify(information, null, 2) + '\n');
-  fs.writeFileSync(path.join(resources, 'DISTRIBUTION.txt'), `MinuteShelf ${version}\nApple Silicon · macOS 15 or later\nBundled Node.js ${nodeVersion} and Codex ${codexLock.version}; no Node, Codex CLI, or Homebrew installation is required.\nCodex is included for the optional managed account connection; post-meeting image and text analysis use the selected provider. Local MLX speech requires explicit runtime and model setup.\nDefault recordings: ~/Library/Application Support/Meeting Archive (kept for compatibility)\n${developerID ? 'Developer ID signed; Apple notarization has NOT been submitted.' : 'Ad-hoc signed build; NOT Developer ID signed or Apple notarized.'}\n`);
+  fs.writeFileSync(path.join(resources, 'DISTRIBUTION.txt'), `MinuteShelf ${version}\nApple Silicon · macOS 15 or later\nBundled Node.js ${nodeVersion} and Codex ${codexLock.version}; no Node, Codex CLI, or Homebrew installation is required.\nCodex is included for the optional managed account connection; post-meeting image and text analysis use the selected provider. Local speech recognition requires an explicit model download (Install Local STT).\nDefault recordings: ~/Library/Application Support/Meeting Archive (kept for compatibility)\n${developerID ? 'Developer ID signed; Apple notarization has NOT been submitted.' : 'Ad-hoc signed build; NOT Developer ID signed or Apple notarized.'}\n`);
   const developer = run('/usr/bin/xcode-select', ['-p'], true);
   const swiftInclude = path.join(developer, 'usr', 'include', 'swift');
   const args = ['swiftc', '-parse-as-library', '-swift-version', '5', '-target', 'arm64-apple-macos15.0', '-O',
@@ -193,7 +194,7 @@ try {
   if (isolatedCodexVersion(bundledCodex) !== codexVersion) throw new Error('The signed bundled Codex runtime did not execute correctly.');
   const captureEntitlements = path.join(root, 'native', 'ArchiveCapture.entitlements');
   assertRegular(captureEntitlements);
-  for (const name of ['archivecap', 'archive-export', 'analysis-media']) {
+  for (const name of ['archivecap', 'archive-export', 'analysis-media', 'local-speech']) {
     const binary = path.join(runtime, '.build', name);
     sign(binary, name === 'archivecap' ? captureEntitlements : undefined); verify(binary);
   }

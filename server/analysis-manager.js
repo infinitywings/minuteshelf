@@ -34,7 +34,8 @@ function transcriptSegments(value, durationMs) {
     return { id: `t${String(index + 1).padStart(6, '0')}`, source: ['system', 'microphone'].includes(s.source) ? s.source : 'imported', startMs, endMs, text,
       speaker: null, language: cleanText(s.language, 100) || null, timingAccuracy: cleanText(s.timingAccuracy || s.timing, 100) || 'ASR-estimated',
       model: cleanText(s.model, 1024) || null, modelRevision: cleanText(s.modelRevision, 200) || null,
-      audioPath: cleanText(s.audioPath, 2048) || null, speakerCluster: cleanText(s.speakerCluster, 200) || null };
+      audioPath: cleanText(s.audioPath, 2048) || null, speakerCluster: cleanText(s.speakerCluster, 200) || null,
+      ...(s.reviewRequired === true ? { reviewRequired: true, reviewReason: cleanText(s.reviewReason, 1000) || 'Check the original audio.' } : {}) };
   });
 }
 function normalizeSummary(raw, evidence, warnings = []) {
@@ -94,7 +95,7 @@ class AnalysisManager {
   state(id) {
     let settings, settingsError;
     try { settings = this.settings(); } catch (error) { settingsError = error.message; }
-    return { jobs: this.jobs(id), settings, settingsRevision: settings ? settingsAPI.revision(settings) : null, settingsError,
+    return { jobs: this.jobs(id), settings, settingsRevision: settings ? settingsAPI.revision(settings) : null, settingsError, settingsNotice: settings?.notice || null,
       installation: this.install?.state || null, busy: Boolean(this.worker || this.install?.running), recording: Boolean(this.store.active().length) };
   }
   preview(id, options = {}) {
@@ -324,10 +325,16 @@ class AnalysisManager {
     return { job, summary: readJSON(path.join(directory, 'summary.json')), transcript: readJSON(path.join(directory, 'transcript.json'))?.segments || [],
       evidence: readJSON(path.join(directory, 'evidence.json'), []), visual: readJSON(path.join(directory, 'visual.json')) };
   }
+  speechStatus() {
+    try {
+      const config = this.settings().tasks.transcription;
+      return ['local-qwen-ane', 'local-qwen'].includes(config.provider) ? { provider: config.provider, ...this.dependencies.localASRStatus({ config, dataDirectory: this.dataDirectory }) } : null;
+    } catch { return null; }
+  }
   installRuntime() {
     if (this.stopping || this.worker || this.queue.length || this.store.active().length || this.exports?.active().length || this.install?.running) throw fail('Wait until recording, export, or analysis finishes before installing a speech model.', 409);
     const config = this.settings().tasks.transcription;
-    if (!['local-qwen', 'local-mimo'].includes(config.provider)) throw fail('Select Qwen or MiMo in Settings → Analysis before installing its runtime.');
+    if (!['local-qwen-ane', 'local-qwen'].includes(config.provider)) throw fail('Select a local Qwen speech provider in Settings → Analysis before installing it.');
     const controller = new AbortController(), state = { status: 'installing', provider: config.provider, model: config.model, startedAt: stamp(), message: 'Preparing the local speech runtime…' };
     const installation = { controller, state, running: true }; this.install = installation;
     installation.done = Promise.resolve().then(() => this.dependencies.setupLocalASR({ config, dataDirectory: this.dataDirectory, signal: controller.signal,
