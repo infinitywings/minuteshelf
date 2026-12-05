@@ -968,40 +968,6 @@ video {
   overflow: auto;
   margin-top: 15px;
 }
-.context-card .label-row {
-  flex-wrap: wrap;
-}
-.context-card h2 {
-  margin: 0;
-}
-.context-record {
-  padding: 18px 0;
-  border-top: 1px solid var(--border);
-}
-.context-record .check {
-  margin: 0;
-  font-size: 13px;
-  align-items: start;
-}
-.context-record small {
-  display: block;
-  font-size: 12px;
-  color: var(--text-muted);
-  margin: 5px 0 10px;
-}
-.context-record details {
-  font-size: 12px;
-  color: var(--text-secondary);
-}
-.context-record pre {
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-  max-height: 320px;
-  overflow: auto;
-  background: var(--surface-secondary);
-  padding: 14px;
-  font-size: 12px;
-}
 #message {
   color: var(--warning);
   background: var(--warning-surface);

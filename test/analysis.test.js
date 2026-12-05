@@ -26,7 +26,7 @@ function fixture(t, overrides = {}) {
     readCredential: async config => config.config.authentication === 'api-key' ? 'synthetic-private-credential' : undefined,
     prepareMedia: async () => { calls.prepare++; return { audio: [], frames: [], uncertainties: [] }; },
     generate: async () => { calls.generate++; return response(); }, ...overrides };
-  const manager = new AnalysisManager({ store, artifacts, rka: { packet: () => ({ enabled: false }) }, dataDirectory: root, exports: { active: () => [] }, dependencies });
+  const manager = new AnalysisManager({ store, artifacts, dataDirectory: root, exports: { active: () => [] }, dependencies });
   t.after(async () => { await manager.shutdown(); fs.rmSync(root, { recursive: true, force: true }); });
   return { root, store, artifacts, meeting, manager, calls, original, getSettings: () => currentSettings, setSettings: input => { currentSettings = validateSettings(input); } };
 }

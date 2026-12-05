@@ -3,7 +3,7 @@ const $ = id => document.getElementById(id);
 const stateNames = { starting:'Starting', recording:'Recording', paused:'Paused', finalizing:'Saving', recorded:'Saved', partial:'Partially saved · Gaps detected', failed:'Recording failed', unavailable:'Archive unavailable' };
 let current = null, selected = null, previewID = null, connected = false, switching = false, sourceClip = null, notesDirty = false;
 let captureSources = { windows:[], displays:[] }, sourceListRevision = 0, previewRequestRevision = 0;
-let localProjects = [], meetingCatalog = [], deletedMeetings = [], projectFilter = null, projectViewId = null, view = 'home', rkaState = null, rkaCatalog = [], firstRefresh = true;
+let localProjects = [], meetingCatalog = [], deletedMeetings = [], projectFilter = null, projectViewId = null, view = 'home', firstRefresh = true;
 let artifactState = null, exportSignature = '', exportPolling = false;
 let notesTimer = null, notesRevision = 0, notesSaving = null, notesMeetingId = null, meetingTab = 'notes';
 let meetingLoadRevision = 0, meetingLoading = false;
@@ -426,7 +426,7 @@ function selectMeetingTab(name, focus = false) {
   if (name !== 'playback') pauseRawPlayback();
   meetingTab = name;
   if (name === 'playback' && current) void ensureMeetingPlayback(true).catch(e => showMessage(e.message));
-  for (const key of ['notes','playback','artifacts','context']) {
+  for (const key of ['notes','playback','artifacts']) {
     $(`panel-${key}`).hidden = key !== name;
     $(`tab-${key}`).setAttribute('aria-selected', String(key === name));
     $(`tab-${key}`).tabIndex = key === name ? 0 : -1;
@@ -473,18 +473,13 @@ async function openMeeting(id) {
     if (revision !== meetingLoadRevision) return;
     // Commit the selected meeting and its editor together, only after a successful load.
     pauseRawPlayback(); selected = id; sourceClip = null; $('video').pause(); $('video').removeAttribute('src'); resetMeetingAudio();
-    pauseAudio(); showView('meeting'); selectMeetingTab('notes'); rkaState = null; $('rka-records').replaceChildren(); $('rka-state').textContent = 'Loading context settings…';
-    $('rka-save').disabled = true; $('rka-refresh').disabled = true;
+    pauseAudio(); showView('meeting'); selectMeetingTab('notes');
     artifactState = null; exportSignature = ''; $('archive-path').textContent = 'Loading meeting folder…';
     $('document-list').replaceChildren(); $('artifact-list').replaceChildren(); $('export-files').replaceChildren(); $('document-state').textContent = 'Up to 100 MB per file';
     $('document-files').value = '';
     renderMeeting(value, true); setMeetingLoading(false); focusHeading();
     window.meetingAnalysis?.open(id);
-    const results = await Promise.allSettled([
-      api(`/api/meetings/${id}/rka-context`).then(context => { if (revision === meetingLoadRevision) renderRka(context); }),
-      loadArtifacts(id, revision)
-    ]);
-    for (const result of results) if (result.status === 'rejected' && revision === meetingLoadRevision) showMessage(result.reason.message);
+    await loadArtifacts(id, revision).catch(error => { if (revision === meetingLoadRevision) showMessage(error.message); });
   } catch (error) {
     if (revision === meetingLoadRevision) throw error;
   } finally {
@@ -896,12 +891,12 @@ function fillProjects(element, emptyLabel) {
   updateOptions(element, [[emptyLabel, ''], ...localProjects.map(p => [p.name, p.id])]);
 }
 function renderProjectNavigation() {
-  updateList('projects', localProjects.map(p => [p.id, p.name, p.meetingCount, p.rkaProjectId]), root => {
+  updateList('projects', localProjects.map(p => [p.id, p.name, p.meetingCount]), root => {
     root.replaceChildren();
     for (const p of localProjects) {
       const button = document.createElement('button'); button.dataset.focusKey = p.id;
       const name = document.createElement('strong'); name.textContent = p.name;
-      const count = document.createElement('small'); count.textContent = `${countLabel(p.meetingCount, 'meeting')}${p.rkaProjectId ? ' · RKA linked' : ''}`;
+      const count = document.createElement('small'); count.textContent = `${countLabel(p.meetingCount, 'meeting')}`;
       button.append(name, count); button.onclick = run(() => openProject(p.id)); root.append(button);
     }
   }, 'project-new');
@@ -916,7 +911,7 @@ async function openProject(id = null) {
   try {
     if (notesDirty && notesMeetingId) await flushNotes();
     if (revision !== meetingLoadRevision) return;
-    const data = id ? await api(`/api/projects/${id}`) : { project: { name: '', description: '', rkaProjectId: null }, meetings: [] };
+    const data = id ? await api(`/api/projects/${id}`) : { project: { name: '', description: '' }, meetings: [] };
     if (revision !== meetingLoadRevision) return;
     // Commit identity and fields together. A failed B load must never leave
     // project A's fields attached to B's Save route.
@@ -925,7 +920,7 @@ async function openProject(id = null) {
     $('project-save-state').textContent = ''; $('project-timeline').replaceChildren();
     $('heading').textContent = id ? data.project.name : 'Create project'; $('project-name').value = data.project.name; $('project-description').value = data.project.description;
     $('project-details').open = !id;
-    fillRka($('project-rka'), data.project.rkaProjectId, 'No RKA project'); renderProjectTimeline(data); renderProjectNavigation(); focusHeading(); publishDesktopState();
+    renderProjectTimeline(data); renderProjectNavigation(); focusHeading(); publishDesktopState();
   } finally {
     if (committed || revision === meetingLoadRevision) setMeetingLoading(false);
   }
@@ -946,59 +941,13 @@ function renderProjectTimeline(data) {
     }
   }, 'heading');
 }
-function fillRka(element, chosen, emptyLabel) {
-  element.replaceChildren(new Option(emptyLabel, ''));
-  for (const p of rkaCatalog) element.append(new Option(p.name, p.id));
-  if (chosen && !rkaCatalog.some(p => p.id === chosen)) element.append(new Option(`${chosen} · Name not loaded`, chosen));
-  element.value = chosen || '';
-}
-async function loadRkaProjects() {
-  const data = await api('/api/rka/projects'); rkaCatalog = data.projects;
-  fillRka($('project-rka'), $('project-rka').value, 'No RKA project'); fillRka($('rka-project'), $('rka-project').value, 'Choose an RKA project');
-  showMessage(`Connected to RKA ${data.version} · ${countLabel(data.projects.length, 'project')}`);
-}
-function renderRka(data) {
-  rkaState = data; const c = data.connection, snapshot = data.snapshot;
-  $('rka-enabled').checked = c.enabled; fillRka($('rka-project'), c.projectId, 'Choose an RKA project');
-  $('rka-query').value = c.query || current?.manifest.title || ''; $('rka-angles').value = c.angleQueries.join('\n');
-  $('rka-save').disabled = false; $('rka-refresh').disabled = false; $('rka-export').href = `/api/meetings/${selected}/analysis-context`;
-  for (const key of ['rka-enabled','rka-project','rka-query','rka-angles','rka-use-project','rka-load']) $(key).disabled = false;
-  const chosen = c.selectedIds.length;
-  $('rka-state').textContent = c.lastError ? `Last retrieval failed: ${c.lastError.message}${snapshot ? '; Previous snapshot retained' : ''}` :
-    snapshot ? `${new Date(snapshot.fetchedAt).toLocaleString('en-US')} · ${countLabel(snapshot.records.filter(r => r.available).length, 'record')} · ${chosen} selected${snapshot.retrieval.truncated ? ' · Results truncated' : ''}${!c.enabled ? ' · Disabled' : ''}` : 'No context snapshot saved';
-  $('rka-records').replaceChildren();
-  for (const r of snapshot?.records || []) {
-    const row = document.createElement('div'); row.className = 'context-record';
-    const label = document.createElement('label'); label.className = 'check';
-    const checkbox = document.createElement('input'); checkbox.type = 'checkbox'; checkbox.value = r.id; checkbox.disabled = !r.available; checkbox.checked = c.selectedIds.includes(r.id);
-    label.append(checkbox, document.createTextNode(r.title || r.id));
-    const info = document.createElement('small'); info.textContent = r.available ? `${r.type} · ${r.id} · ${r.useAs === 'current_background' ? 'Current context when retrieved' : 'Historical or unconfirmed context'}${r.record.status ? ` · ${r.record.status}` : ''}` : `Unavailable · ${r.outcome}`;
-    const details = document.createElement('details'), summary = document.createElement('summary'), content = document.createElement('pre');
-    summary.textContent = 'View original record, version, and source'; content.textContent = JSON.stringify(r, null, 2); details.append(summary, content);
-    row.append(label, info, details); $('rka-records').append(row);
-  }
-}
-function rkaForm() {
-  const c = rkaState.connection, projectId = $('rka-project').value || null, query = $('rka-query').value.trim(), angleQueries = $('rka-angles').value.split('\n').map(q => q.trim()).filter(Boolean);
-  const unchanged = c.projectId === projectId && c.query === query && JSON.stringify(c.angleQueries) === JSON.stringify(angleQueries);
-  return { enabled: $('rka-enabled').checked, projectId, query, angleQueries, revision: c.revision,
-    selectedIds: unchanged ? [...$('rka-records').querySelectorAll('input:checked')].map(e => e.value) : [] };
-}
-async function saveRka() {
-  if (!selected || !rkaState) return;
-  const id = selected, input = rkaForm(); $('rka-save').disabled = true; $('rka-refresh').disabled = true;
-  try {
-    const result = await api(`/api/meetings/${id}/rka-context`, { method: 'PUT', body: JSON.stringify(input) });
-    if (selected === id) { renderRka(result); $('rka-state').textContent += ' · Settings saved'; } return result;
-  } finally { if (selected === id) { $('rka-save').disabled = false; $('rka-refresh').disabled = false; } }
-}
 $('project-new').onclick = run(() => openProject());
 $('all-meetings').onclick = run(() => openLibrary());
 $('meeting-search').oninput = renderLibrary;
 $('empty-new').onclick = () => $('new').click();
 $('project-quick').onclick = run(() => current?.projectId ? openProject(current.projectId) : selectMeetingTab('artifacts'));
 $('playback-export-link').onclick = () => selectMeetingTab('artifacts');
-const tabNames = ['notes','playback','artifacts','context'];
+const tabNames = ['notes','playback','artifacts'];
 for (const name of tabNames) {
   $(`tab-${name}`).onclick = () => selectMeetingTab(name);
   $(`tab-${name}`).onkeydown = event => {
@@ -1012,30 +961,16 @@ for (const name of tabNames) {
   };
 }
 $('project-form').onsubmit = event => { event.preventDefault(); run(async () => {
-  const input = { name: $('project-name').value, description: $('project-description').value, rkaProjectId: $('project-rka').value || null };
+  const input = { name: $('project-name').value, description: $('project-description').value };
   const id = projectViewId, p = id ? await api(`/api/projects/${id}`, { method: 'PUT', body: JSON.stringify(input) }) : await post('/api/projects', input);
   if (view === 'project' && projectViewId === id) { projectViewId = p.id; projectFilter = p.id; $('heading').textContent = p.name; $('project-save-state').textContent = 'Saved'; }
   await refresh();
 })(); };
-$('project-rka-load').onclick = run(loadRkaProjects); $('rka-load').onclick = run(loadRkaProjects);
 $('assign-project').onclick = run(async () => {
   const id = selected; await api(`/api/meetings/${id}/project`, { method: 'PUT', body: JSON.stringify({ projectId: $('meeting-project').value || null }) });
-  showMessage('Project assignment saved. Existing RKA snapshots keep their original source project; update the context link if needed.'); await refresh();
+  showMessage('Project assignment saved.'); await refresh();
 });
 $('open-project').onclick = run(() => openProject(current.projectId));
-$('rka-use-project').onclick = run(async () => {
-  const p = localProjects.find(p => p.id === current?.projectId);
-  if (!p?.rkaProjectId) throw new Error('This project has no RKA link. Choose one in project details.');
-  fillRka($('rka-project'), p.rkaProjectId, 'Choose an RKA project'); $('rka-enabled').checked = true;
-});
-$('rka-save').onclick = run(saveRka);
-$('rka-refresh').onclick = run(async () => {
-  const id = selected, saved = await saveRka(); if (!saved || id !== selected) return;
-  $('rka-refresh').disabled = true; $('rka-save').disabled = true; $('rka-state').textContent = 'Retrieving the selected project and saving a snapshot…';
-  for (const key of ['rka-enabled','rka-project','rka-query','rka-angles','rka-use-project','rka-load']) $(key).disabled = true;
-  try { const result = await post(`/api/meetings/${id}/rka-refresh`, { revision: saved.connection.revision }); if (selected === id) renderRka(result); }
-  catch (error) { if (selected === id) { const latest = await api(`/api/meetings/${id}/rka-context`); if (selected === id) renderRka(latest); } throw error; }
-});
 $('auth-form').onsubmit = event => { event.preventDefault(); run(() => authenticate($('token').value))(); };
 $('sources').onclick = run(loadSources);
 $('permissions-refresh').onclick = run(() => updatePermissions());

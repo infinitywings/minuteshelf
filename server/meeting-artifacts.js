@@ -32,7 +32,6 @@ class MeetingArtifacts {
       + '- raw/: Original video, separate audio sources, PTS indexes, and capture events.\n'
       + '- exports/<export-id>/meeting.mp4: Video with audio; recording.m4a: Audio export (depending on the recorded sources).\n'
       + '- context/documents/: Imported document copies and provenance/hash metadata; source files are not moved.\n'
-      + '- context/rka/: RKA background snapshots, separate from meeting evidence.\n'
       + '- user_notes.md: Your notes.\n'
       + '- outputs/<run-id>/: Transcripts, summaries, selected frames, evidence, and resumable analysis jobs.\n'
       + '- artifacts.json: Relative paths to accessible files.\n'

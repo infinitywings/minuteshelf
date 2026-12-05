@@ -77,7 +77,6 @@ function harness(handler = () => { throw new Error('Unexpected request'); }, { n
     fetch:async (url, options = {}) => {
       let data;
       if (url === '/api/trash') data = trash();
-      else if (url.endsWith('/rka-context')) data = { connection:{ enabled:false, projectId:null, query:'', angleQueries:[], selectedIds:[] }, snapshot:null };
       else if (url.endsWith('/artifacts')) data = { folder:'/test', documents:[], entries:[], exports:[], generatedContentAvailable:false };
       else if (url.endsWith('/playback')) data = await playback(url, options);
       else data = await handler(url, options);
@@ -456,7 +455,7 @@ test('sidebar exposes current page and explicit navigation focuses the new headi
     if (url === '/api/meetings') return [catalogMeeting('A')];
     if (url === '/api/projects') return [{ id:'P', name:'Project P', meetingCount:1 }];
     if (url === '/api/meetings/A') return meeting('A');
-    if (url === '/api/projects/P') return { project:{ name:'Project P', description:'', rkaProjectId:null }, meetings:[], durationSeconds:0 };
+    if (url === '/api/projects/P') return { project:{ name:'Project P', description:'' }, meetings:[], durationSeconds:0 };
     throw new Error(url);
   });
   await ui.run('refresh()'); assert.equal(ui.get('all-meetings').getAttribute('aria-current'), 'page');
@@ -557,15 +556,12 @@ test('a filtered empty library updates its empty-result explanation when the cat
   assert.match(ui.get('library-list').textContent, /No matching meetings/); assert.equal(ui.get('library-empty').hidden, true);
 });
 
-test('English interface preserves Chinese meeting notes, titles, project names and RKA records', async () => {
+test('English interface preserves Chinese meeting notes, titles, project names', async () => {
   const writes = [], ui = harness((url, options) => { writes.push({ url, body:JSON.parse(options.body) }); return {}; });
   const data = meeting('A', '预算讨论：α=0.81，参会人张三。', '项目周会 · 研究甲'); data.projectId = 'P';
   ui.run("localProjects=[{id:'P',name:'边缘安全研究'}];"); ui.load(data);
   assert.equal(ui.get('heading').textContent, '项目周会 · 研究甲'); assert.equal(ui.get('notes').value, '预算讨论：α=0.81，参会人张三。');
   assert.equal(ui.get('project-quick').textContent, '边缘安全研究'); assert.equal(ui.get('state').textContent, 'Saved');
-  ui.run(`renderRka(${JSON.stringify({ connection:{ enabled:true, projectId:'P', query:'上次实验有哪些问题？', angleQueries:['中文专有名词'], selectedIds:['r1'] }, snapshot:{ fetchedAt:'2026-10-04T12:00:00Z', retrieval:{ truncated:false }, records:[{ id:'r1', title:'研究进展记录', available:true, type:'notes', useAs:'current_background', record:{ status:'研究进行中', body:'新结果尚未验证。' } }] } })});`);
-  assert.equal(ui.get('rka-query').value, '上次实验有哪些问题？'); assert.equal(ui.get('rka-angles').value, '中文专有名词');
-  assert.match(ui.get('rka-records').textContent, /研究进展记录/); assert.match(ui.get('rka-records').textContent, /新结果尚未验证。/);
   ui.get('notes').value = '下一步：核对负号、小数点和中文姓名。'; ui.get('notes').oninput(); await ui.run('saveNotes()');
   assert.deepEqual(writes, [{ url:'/api/meetings/A/notes', body:{ notes:'下一步：核对负号、小数点和中文姓名。' } }]);
 });
@@ -576,14 +572,14 @@ test('native shell activates only with its WK handler and exposes detached metad
   assert.equal(browser.document.body.classList.contains('native-shell'), false);
   const ui = harness(() => { throw new Error('Snapshot must not request or change permissions'); }, { native:true });
   ui.load(meeting('A', 'PRIVATE FULL NOTES', '讨论 · 项目甲'));
-  ui.run(`meetingCatalog=${JSON.stringify([catalogMeeting('A')])}; localProjects=[{id:'P',name:'项目甲',meetingCount:1}]; artifactState={documents:[{content:'PRIVATE DOCUMENT'}],exports:[]}; rkaState={secret:'PRIVATE RKA RECORD'};`);
+  ui.run(`meetingCatalog=${JSON.stringify([catalogMeeting('A')])}; localProjects=[{id:'P',name:'项目甲',meetingCount:1}]; artifactState={documents:[{content:'PRIVATE DOCUMENT'}],exports:[]};`);
   assert.equal(ui.window.MeetingArchiveDesktop.enableNativeShell(), true);
   assert.equal(ui.document.body.classList.contains('native-shell'), true);
   assert.ok(ui.nativeMessages.length > 0);
   const snapshot = ui.window.MeetingArchiveDesktop.snapshot();
   assert.equal(snapshot.version, 1); assert.equal(snapshot.nativeShell, true);
   assert.equal(snapshot.projects[0].name, '项目甲'); assert.equal(snapshot.meetings[0].id, 'A');
-  assert.doesNotMatch(JSON.stringify(snapshot), /PRIVATE FULL NOTES|PRIVATE DOCUMENT|PRIVATE RKA RECORD/);
+  assert.doesNotMatch(JSON.stringify(snapshot), /PRIVATE FULL NOTES|PRIVATE DOCUMENT/);
   snapshot.meetings[0].title = 'Injected'; snapshot.projects.splice(0);
   const again = ui.window.MeetingArchiveDesktop.snapshot();
   assert.equal(again.meetings[0].title, 'Meeting A'); assert.equal(again.projects[0].name, '项目甲');
@@ -848,7 +844,7 @@ test('native microphone shortcut targets the active recording while an older mee
 test('failed native project navigation retains the prior form and saves only to its original project', async () => {
   const writes = [], ui = harness((url, options) => {
     if (url === '/api/projects/A' && options.method === 'PUT') { const body = JSON.parse(options.body); writes.push({ url, body }); return { id:'A', ...body }; }
-    if (url === '/api/projects/A') return { project:{ id:'A', name:'Project A', description:'Original A', rkaProjectId:null }, meetings:[], durationSeconds:0 };
+    if (url === '/api/projects/A') return { project:{ id:'A', name:'Project A', description:'Original A' }, meetings:[], durationSeconds:0 };
     if (url === '/api/projects/B') throw new Error('Project B unavailable');
     if (url === '/api/status') return statusFixture;
     if (url === '/api/projects') return [{ id:'A', name:'Project A', meetingCount:0 }];
@@ -863,7 +859,7 @@ test('failed native project navigation retains the prior form and saves only to 
   assert.equal(ui.get('heading').textContent, 'Project A'); assert.equal(ui.get('project-name').value, 'Edited project A');
   assert.equal(ui.get('project-description').value, 'Unsaved draft for A');
   ui.get('project-form').onsubmit({ preventDefault() {} }); await tick();
-  assert.deepEqual(writes, [{ url:'/api/projects/A', body:{ name:'Edited project A', description:'Unsaved draft for A', rkaProjectId:null } }]);
+  assert.deepEqual(writes, [{ url:'/api/projects/A', body:{ name:'Edited project A', description:'Unsaved draft for A' } }]);
 });
 
 test('late project response cannot replace a newer meeting navigation', async () => {
@@ -874,7 +870,7 @@ test('late project response cannot replace a newer meeting navigation', async ()
   });
   ui.load(meeting('A')); const opening = ui.run("openProject('P')"); await tick();
   await ui.run("openMeeting('B')");
-  loaded.resolve({ project:{ id:'P', name:'Late project P', description:'', rkaProjectId:null }, meetings:[], durationSeconds:0 }); await opening;
+  loaded.resolve({ project:{ id:'P', name:'Late project P', description:'' }, meetings:[], durationSeconds:0 }); await opening;
   assert.equal(ui.run('view'), 'meeting'); assert.equal(ui.run('selected'), 'B');
   assert.equal(ui.get('heading').textContent, 'B'); assert.equal(ui.get('notes').value, 'Notes B');
 });

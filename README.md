@@ -34,7 +34,7 @@ MinuteShelf keeps the original meeting on your Mac, then helps you revisit it wi
 Capture stays local. After the meeting, choose a **speech model (STT)**, a **vision model (VLM)**, and a **summary model (LLM)** independently. Keep the original files and rerun analysis when your models or context change.
 
 <p align="center">
-  <img src="docs/assets/minuteshelf-workflow.svg" alt="MinuteShelf workflow: local screen and audio recording enters one meeting folder. STT turns audio into transcripts; VLM turns selected frames into visual evidence. LLM combines both with notes and optional documents or RKA context. Results link back to playback and can be organized by project or exported. Model providers are chosen separately for each task." width="1100">
+  <img src="docs/assets/minuteshelf-workflow.svg" alt="MinuteShelf workflow: local screen and audio recording enters one meeting folder. STT turns audio into transcripts; VLM turns selected frames into visual evidence. LLM combines both with notes and optional documents. Results link back to playback and can be organized by project or exported. Model providers are chosen separately for each task." width="1100">
 </p>
 
 ## A quick look
@@ -58,7 +58,7 @@ Interface examples from an isolated synthetic demo of 0.1.10. Version 0.1.12 sim
 - **Keep the original.** Save the selected window or display, microphone, and system audio locally. Analysis can be retried without overwriting the recording.
 - **Record first. Analyze later.** The Swift recorder runs separately from the interface and analysis workers. Heavy AI work happens after the meeting.
 - **Follow a note back to its source.** Review transcript and screen references on the meeting timeline. Missing video remains a visible gap.
-- **Keep a project together.** Organize meetings, your notes, imported documents, and optional read-only RKA research context.
+- **Keep a project together.** Organize meetings, your notes, and imported documents.
 - **Choose where analysis runs.** Use local speech recognition and choose local or remote providers separately for screen understanding and summaries.
 - **Take your files with you.** Each meeting has its own folder. Export a combined MP4 or an audio-only M4A while retaining separate source recordings.
 
@@ -66,7 +66,7 @@ Interface examples from an isolated synthetic demo of 0.1.10. Version 0.1.12 sim
 
 1. **Choose and preview** a window or display, then select microphone and system audio separately.
 2. **Record** while taking notes and adding bookmarks. The menu bar keeps the recording status visible.
-3. **Save** the meeting and assign it to a project. Add documents or select RKA context when useful.
+3. **Save** the meeting and assign it to a project. Add documents when useful.
 4. **Review & analyze** when ready. Choose providers and review which content may leave your Mac.
 5. **Revisit** the recording, inspect the evidence behind a note, or export the meeting.
 
@@ -149,8 +149,7 @@ meetings/<meeting-id>/
 ├── user_notes.md
 ├── raw/                   # Original video, separate audio, and capture events
 ├── context/
-│   ├── documents/         # Imported originals and their provenance
-│   └── rka/               # Optional research-context snapshots
+│   └── documents/         # Imported originals and their provenance
 ├── outputs/<run-id>/      # Transcripts, selected frames, notes, and job state
 └── exports/<export-id>/    # Combined MP4 / M4A and export reports
 ```
@@ -165,7 +164,7 @@ MinuteShelf records from your Mac; it does not join Zoom as a participant or use
 
 The archive service binds to `127.0.0.1` with access-token and Host/Origin checks. Recording does not require cloud AI or a MinuteShelf cloud account. Model installation and remote analysis are explicit actions, with content categories and destinations reviewed before analysis starts.
 
-Choosing a remote provider sends the approved content to that provider. Choosing local providers keeps inference local after their dependencies and models are installed. The archive service does not expose an MCP endpoint. Optional RKA access is read-only, and selected RKA content is subject to the same analysis upload choices as other background documents.
+Choosing a remote provider sends the approved content to that provider. Choosing local providers keeps inference local after their dependencies and models are installed. The archive service does not expose an MCP endpoint. Imported background documents are subject to the same analysis upload choices as the meeting content.
 
 The default archive is outside the repository and common cloud-sync folders. Your own backup or synchronization settings still determine where copies may go. These are concrete privacy controls, not a promise that choosing a cloud provider keeps the approved data on your device.
 
@@ -186,7 +185,7 @@ The [workflow diagram](docs/assets/minuteshelf-workflow.svg) is an editable SVG.
 ## Roadmap
 
 - [x] Explicit window/display selection, separate audio sources, segmented recording, and timeline playback.
-- [x] Projects, notes, bookmarks, document import, read-only RKA context, and media export.
+- [x] Projects, notes, bookmarks, document import, and media export.
 - [x] Provider adapters, manual analysis runs, retryable stages, and evidence references.
 - [ ] Confirmed source switching during a recording; investigate Zoom share-source suggestions.
 - [ ] Mixed Chinese/English meeting evaluation, whole-meeting diarization, and better alignment.

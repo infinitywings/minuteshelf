@@ -56,7 +56,6 @@
     "server/meeting-artifacts.js",
     "server/meeting-lifecycle.js",
     "server/project-store.js",
-    "server/rka-context.js",
     "test/AnalysisCredentialCallerTests.swift",
     "test/AnalysisCredentialsKeychainTests.swift",
     "test/AnalysisCredentialsTests.swift",

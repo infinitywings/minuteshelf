@@ -64,7 +64,7 @@ final class NoRedirects: NSObject, URLSessionTaskDelegate {
             "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
             "MEETING_DATA": dataDirectory.path
         ]
-        for key in ["LANG", "LC_ALL", "LC_CTYPE", "TZ", "MEETING_RKA_URL"] {
+        for key in ["LANG", "LC_ALL", "LC_CTYPE", "TZ"] {
             if let value = inherited[key] { environment[key] = value }
         }
         process.environment = environment

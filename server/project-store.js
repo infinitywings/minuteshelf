@@ -3,10 +3,6 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { atomicWrite, readJSON } = require('./archive-store');
 
-function projectID(value) {
-  if (typeof value !== 'string' || !/^(?:prj_[A-Za-z0-9]{1,64}|proj_default)$/.test(value)) throw new Error('Invalid RKA project_id.');
-  return value;
-}
 function textField(value, limit, label) {
   if (typeof value !== 'string' || value.length > limit) throw new Error(`${label} has an invalid format or length.`);
   return value.trim();
@@ -18,6 +14,8 @@ class ProjectStore {
     const value = readJSON(this.file);
     if (!value || value.schemaVersion !== 1 || !Array.isArray(value.projects) || !value.meetingProjects
       || typeof value.meetingProjects !== 'object' || Array.isArray(value.meetingProjects)) throw new Error('The project list is damaged. Preserve the file and restore a backup.');
+    // Files written by older versions may carry an external-link field; it is dropped on read and never written back.
+    value.projects = value.projects.map(({ rkaProjectId, ...project }) => project);
     return value;
   }
   write(value) { atomicWrite(this.file, JSON.stringify(value, null, 2)); }
@@ -30,8 +28,7 @@ class ProjectStore {
     const name = textField(input.name ?? previous.name ?? '', 200, 'Project name');
     if (!name) throw new Error('Enter a project name.');
     const description = textField(input.description ?? previous.description ?? '', 4000, 'Project description');
-    const rkaProjectId = input.rkaProjectId === undefined ? (previous.rkaProjectId || null) : (input.rkaProjectId ? projectID(input.rkaProjectId) : null);
-    return { name, description, rkaProjectId };
+    return { name, description };
   }
   create(input) {
     const data = this.read(), now = new Date().toISOString();
@@ -80,4 +77,4 @@ class ProjectStore {
       rollupStatus: 'not_implemented' };
   }
 }
-module.exports = { ProjectStore, projectID, textField };
+module.exports = { ProjectStore, textField };

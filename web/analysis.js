@@ -103,7 +103,7 @@
     if (preview.transcriptImportRequired && !retryRunId && !options.transcript.trim()) throw new Error('Paste a transcript before analyzing.');
     review = { id, revision, options: { ...options, settingsRevision: preview.settingsRevision } };
     const uploads = preview.uploads.length ? preview.uploads.map(u => `${names[u.task]} → ${u.provider} / ${u.model}\n${u.endpoint || 'Managed provider connection'}\nShared: ${u.content.join(', ')}`).join('\n\n') : 'All selected analysis providers run locally. No meeting content will be sent to a cloud model.';
-    $('analysis-review-details').textContent = `${uploads}\n\nDuration: ${seconds(preview.durationSeconds)}\nAudio: ${preview.audioSources.join(', ') || 'None'}\nSelected images: at most ${preview.maxSelectedImages}\nContext: ${preview.includeContext ? 'Attached documents and selected RKA records' : 'Excluded'}\n\n${preview.limitations.join('\n')}`;
+    $('analysis-review-details').textContent = `${uploads}\n\nDuration: ${seconds(preview.durationSeconds)}\nAudio: ${preview.audioSources.join(', ') || 'None'}\nSelected images: at most ${preview.maxSelectedImages}\nContext: ${preview.includeContext ? 'Attached documents' : 'Excluded'}\n\n${preview.limitations.join('\n')}`;
     $('analysis-review-error').textContent = '';
     $('analysis-review-confirm').disabled = false;
     $('analysis-review-confirm').textContent = retryRunId ? 'Retry analysis' : 'Start analysis';

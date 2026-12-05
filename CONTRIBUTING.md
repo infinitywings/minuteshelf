@@ -22,7 +22,7 @@ For a new source file, review it first, add its relative path to `public-files.j
 
 Before committing:
 
-- Keep recordings, transcript files, calendar/email snapshots, RKA records, access links, and credentials out of source and screenshots.
+- Keep recordings, transcript files, calendar/email snapshots, access links, and credentials out of source and screenshots.
 - Store local reports and synthetic generated media under `.build/`; do not commit them as documentation.
 - Use placeholder domains and clearly fabricated names in tests. The four public screenshots in `docs/assets/` use the reproducible synthetic demo.
 - Inspect `git diff --cached` and run a secret scanner, such as `gitleaks git --redact`, before pushing. Do not include raw scanner findings containing secrets in an issue.

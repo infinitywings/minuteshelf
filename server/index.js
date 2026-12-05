@@ -10,7 +10,6 @@ const { ArchiveStore } = require('./archive-store');
 const { SessionManager } = require('./archive-session');
 const { load } = require('./archive-config');
 const { ProjectStore } = require('./project-store');
-const { RkaClient, RkaContextStore } = require('./rka-context');
 const { MeetingArtifacts } = require('./meeting-artifacts');
 const { MediaExports } = require('./media-export');
 const { AnalysisManager } = require('./analysis-manager');
@@ -60,12 +59,11 @@ function createRecorderServer(options = {}) {
   const store = options.store || new ArchiveStore(dataDir);
   const sessions = options.sessions || new SessionManager(store, config);
   const projects = options.projects || new ProjectStore(dataDir, store);
-  const rka = options.rka || new RkaContextStore(store, options.rkaClient || new RkaClient());
   const artifacts = options.artifacts || new MeetingArtifacts(store, projects);
   const exports = options.exports || new MediaExports(store, artifacts);
   const openFolder = options.openFolder || (folder => promisify(execFile)('/usr/bin/open', [folder]));
-  const analysis = options.analysis || new AnalysisManager({ store, artifacts, rka, dataDirectory: dataDir, exports, dependencies: options.analysisDependencies });
-  const lifecycle = new MeetingLifecycle({ store, projects, sessions, analysis, exports, rka });
+  const analysis = options.analysis || new AnalysisManager({ store, artifacts, dataDirectory: dataDir, exports, dependencies: options.analysisDependencies });
+  const lifecycle = new MeetingLifecycle({ store, projects, sessions, analysis, exports });
   sessions.beforeStart = async () => { exports.cancelForRecording(); await analysis.cancelForRecording(); };
   const token = options.token || crypto.randomBytes(32).toString('hex');
   const cookie = crypto.randomBytes(32).toString('hex');
@@ -127,7 +125,6 @@ function createRecorderServer(options = {}) {
         if (url.pathname === '/api/trash' && req.method === 'GET') return json(res, 200, lifecycle.list());
         const restoreMatch = /^\/api\/trash\/([a-z0-9-]{1,100})\/restore$/.exec(url.pathname);
         if (restoreMatch && req.method === 'POST') { await body(req); return json(res, 200, lifecycle.restore(restoreMatch[1])); }
-        if (url.pathname === '/api/rka/projects' && req.method === 'GET') return json(res, 200, await rka.client.projects());
         if (url.pathname === '/api/projects' && req.method === 'GET') return json(res, 200, projects.list());
         if (url.pathname === '/api/projects' && req.method === 'POST') return json(res, 201, projects.create(await body(req)));
         const projectMatch = /^\/api\/projects\/([a-f0-9-]{36})(?:\/(analysis-context))?$/.exec(url.pathname);
@@ -141,12 +138,10 @@ function createRecorderServer(options = {}) {
             return json(res, 200, { schemaVersion: 'project-analysis-context-1', ...overview,
               generatedAt: new Date().toISOString(),
               interpretationRules: ['Cite each meeting separately by time, preserving its meeting and evidence IDs.', 'Distinguish historical decisions, later revisions, and open questions.',
-                'A later mention does not automatically replace an earlier decision; completion requires explicit evidence.', 'User notes and RKA background must not be presented as verbatim meeting quotes.'],
+                'A later mention does not automatically replace an earlier decision; completion requires explicit evidence.', 'User notes and background documents must not be presented as verbatim meeting quotes.'],
               meetings: overview.meetings.map(m => {
-                if (m.archiveError) return { ...m, background: null, backgroundMatchesProjectRka: null };
-                const background = { ...rka.packet(m.id), documents: artifacts.documentPacket(m.id) };
-                return { ...m, background, backgroundMatchesProjectRka: overview.project.rkaProjectId && background.projectId
-                  ? overview.project.rkaProjectId === background.projectId : null };
+                if (m.archiveError) return { ...m, background: null };
+                return { ...m, background: { documents: artifacts.documentPacket(m.id) } };
               }) });
           }
         }
@@ -174,12 +169,9 @@ function createRecorderServer(options = {}) {
           if (action === 'analysis' && req.method === 'POST') { if (server.shuttingDown) return json(res, 503, { error: 'The app is quitting.' }); return json(res, 202, analysis.start(id, await body(req))); }
           if (action === 'analysis-pause' && req.method === 'POST') return json(res, 200, await analysis.cancel(id, (await body(req)).runId));
           if (action === 'project' && req.method === 'PUT') return json(res, 200, projects.assign(id, (await body(req)).projectId));
-          if (action === 'rka-context' && req.method === 'GET') return json(res, 200, rka.state(id));
-          if (action === 'rka-context' && req.method === 'PUT') return json(res, 200, rka.configure(id, await body(req)));
-          if (action === 'rka-refresh' && req.method === 'POST') return json(res, 200, await rka.refresh(id, (await body(req)).revision));
           if (action === 'analysis-context' && req.method === 'GET') {
             res.setHeader('Content-Disposition', `attachment; filename="meeting-context-${id}.json"`);
-            return json(res, 200, { ...rka.packet(id), documents: artifacts.documentPacket(id) });
+            return json(res, 200, { documents: artifacts.documentPacket(id) });
           }
           if (action === 'artifacts' && req.method === 'GET') return json(res, 200, { ...artifacts.inventory(id), exports: exports.jobs(id) });
           if (action === 'exports' && req.method === 'GET') return json(res, 200, exports.jobs(id));
@@ -222,7 +214,7 @@ function createRecorderServer(options = {}) {
     } catch (error) { if (!res.headersSent) json(res, error.statusCode || 400, { error: error.message }); else res.destroy(); }
     finally { releaseMeeting?.(); }
   });
-  return { server, store, sessions, projects, rka, artifacts, exports, analysis, lifecycle, token, config };
+  return { server, store, sessions, projects, artifacts, exports, analysis, lifecycle, token, config };
 }
 if (require.main === module) {
   const runtime = createRecorderServer();

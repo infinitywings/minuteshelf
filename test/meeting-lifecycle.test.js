@@ -23,9 +23,9 @@ function fixture(t) {
     fs.mkdirSync(path.dirname(path.join(store.dir(meeting.id), file)), { recursive: true });
     fs.writeFileSync(path.join(store.dir(meeting.id), file), content);
   }
-  const analysis = { worker: null, queue: [] }, exports = { inFlight: new Set(), active: () => [] }, rka = { busy: new Set() };
-  const lifecycle = new MeetingLifecycle({ store, projects, analysis, exports, rka });
-  return { root, store, projects, meeting, analysis, exports, rka, lifecycle };
+  const analysis = { worker: null, queue: [] }, exports = { inFlight: new Set(), active: () => [] };
+  const lifecycle = new MeetingLifecycle({ store, projects, analysis, exports });
+  return { root, store, projects, meeting, analysis, exports, lifecycle };
 }
 function hashes(root) {
   const output = {};
@@ -73,8 +73,8 @@ test('trash and restore preserve all artifacts byte-for-byte and original projec
   assert.equal(projects.list()[0].meetingCount, 1); assert.deepEqual(hashes(store.dir(meeting.id)), before);
 });
 
-test('active capture, queued analysis, exporting, context reads and in-progress requests block lifecycle changes', t => {
-  const { lifecycle, store, meeting, analysis, exports, rka } = fixture(t), id = meeting.id;
+test('active capture, queued analysis, exporting and in-progress requests block lifecycle changes', t => {
+  const { lifecycle, store, meeting, analysis, exports } = fixture(t), id = meeting.id;
   const blocked = () => { assert.throws(() => lifecycle.trash(id), { statusCode: 409 }); assert.throws(() => lifecycle.rename(id, 'Renamed'), { statusCode: 409 }); };
   const status = path.join(store.raw(id), 'capture-status.json');
   fs.writeFileSync(status, JSON.stringify({ pid: process.pid, state: 'recording', updatedAt: new Date().toISOString() })); blocked(); fs.unlinkSync(status);
@@ -82,7 +82,6 @@ test('active capture, queued analysis, exporting, context reads and in-progress 
   analysis.queue.push({ job: { meetingId: id } }); blocked(); analysis.queue.length = 0;
   exports.inFlight.add(id); blocked(); exports.inFlight.clear();
   exports.active = () => [{ meetingId: id }]; blocked(); exports.active = () => [];
-  rka.busy.add(id); blocked(); rka.busy.clear();
   const first = lifecycle.begin(id), second = lifecycle.begin(id); blocked(); first(); first(); blocked(); second();
   lifecycle.trash(id); assert.equal(lifecycle.list().length, 1);
 });

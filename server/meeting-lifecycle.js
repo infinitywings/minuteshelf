@@ -15,8 +15,8 @@ function title(value) {
 // A directory rename moves every artifact atomically; no original is rewritten.
 // Project membership remains in projects.json and becomes visible on restore.
 class MeetingLifecycle {
-  constructor({ store, projects, sessions, analysis, exports, rka }) {
-    Object.assign(this, { store, projects, sessions, analysis, exports, rka });
+  constructor({ store, projects, sessions, analysis, exports }) {
+    Object.assign(this, { store, projects, sessions, analysis, exports });
     this.root = path.join(path.dirname(store.root), 'trash');
     this.operations = new Map();
   }
@@ -51,7 +51,6 @@ class MeetingLifecycle {
     if (this.operations.has(id)) throw fail('Wait for this meeting’s current operation to finish, then try again.', 409);
     if (this.analysis?.worker?.job?.meetingId === id || this.analysis?.queue?.some(work => work.job.meetingId === id)) throw fail('Pause this meeting’s analysis before renaming or deleting it.', 409);
     if (this.exports?.inFlight?.has(id) || this.exports?.active?.().some(job => job.meetingId === id)) throw fail('Wait for this meeting’s media export to finish.', 409);
-    if (this.rka?.busy?.has(id)) throw fail('Wait for this meeting’s context retrieval to finish.', 409);
   }
   rename(id, value) {
     const name = title(value);

@@ -100,10 +100,9 @@ console.log(JSON.stringify(receipt, null, 2));
 if (process.argv.includes('--serve')) {
   const blocked = () => { throw new Error('Disabled in the synthetic documentation demo.'); };
   const sessions = { binary: path.join(root, '.build', 'archivecap'), sources: async () => ({ windows: [], displays: [] }), permissions: async () => ({ screen: 'not-requested', microphone: 'not-requested', accessibility: 'not-required' }), requestPermissions: blocked, openPermissionSettings: blocked, preview: blocked, start: blocked, stop: blocked, command: blocked, recover: blocked };
-  const runtime = createRecorderServer({ dataDir: data, store, projects, artifacts, sessions, openFolder: blocked, rkaClient: { projects: async () => ({ projects: [], version: 'synthetic-demo' }) } });
+  const runtime = createRecorderServer({ dataDir: data, store, projects, artifacts, sessions, openFolder: blocked });
   for (const operation of ['start', 'preview', 'installRuntime']) runtime.analysis[operation] = blocked;
   runtime.exports.start = blocked;
-  runtime.rka.refresh = blocked;
   runtime.server.listen(0, '127.0.0.1', () => {
     const url = `http://127.0.0.1:${runtime.server.address().port}/#token=${runtime.token}`;
     save(path.join(directory, 'server.json'), { pid: process.pid, url, syntheticOnly: true, ...receipt });

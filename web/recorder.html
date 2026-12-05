@@ -63,13 +63,10 @@
   </section>
   <section id="project-view" hidden>
     <div class="project-top"><span id="project-stats" class="hint"></span><a id="project-context-export" download="project-context.json" hidden>Export project context</a></div>
-    <details id="project-details" class="card"><summary>Project context &amp; RKA</summary>
+    <details id="project-details" class="card"><summary>Project context</summary>
       <form id="project-form">
         <label>Project name<input id="project-name" maxlength="200" required></label>
         <label>Project context<textarea id="project-description" rows="3" maxlength="4000" placeholder="Goals, scope, or ongoing questions"></textarea></label>
-        <div class="label-row"><label for="project-rka">Linked RKA project (optional)</label><button id="project-rka-load" type="button" class="quiet">Load projects</button></div>
-        <select id="project-rka"><option value="">No RKA project</option></select>
-        <p class="hint">Each meeting can use selected background records from the linked RKA project.</p>
         <div class="label-row"><span id="project-save-state" class="hint" role="status"></span><button class="primary">Save project</button></div>
       </form>
     </details>
@@ -78,7 +75,7 @@
   <section id="review" hidden>
     <div class="meeting-meta"><span id="meeting-date"></span><button id="project-quick" class="chip"></button><span id="meeting-duration"></span></div>
     <div class="capture-bar"><div><span id="record-indicator" class="dot"></span><strong id="state"></strong><small id="capture-warning" hidden></small></div><div class="actions"><button id="mic-toggle" hidden></button><button id="pause" hidden>Pause</button><button id="stop" class="danger" hidden>Stop &amp; save</button><button id="recover" hidden>Recover unfinished media</button></div></div>
-    <nav class="meeting-tabs" aria-label="Meeting content" role="tablist"><button id="tab-notes" role="tab" aria-selected="true" aria-controls="panel-notes" data-tab="notes">Notes</button><button id="tab-playback" role="tab" aria-selected="false" aria-controls="panel-playback" data-tab="playback" tabindex="-1">Playback</button><button id="tab-artifacts" role="tab" aria-selected="false" aria-controls="panel-artifacts" data-tab="artifacts" tabindex="-1">Files</button><button id="tab-context" role="tab" aria-selected="false" aria-controls="panel-context" data-tab="context" tabindex="-1">RKA context</button></nav>
+    <nav class="meeting-tabs" aria-label="Meeting content" role="tablist"><button id="tab-notes" role="tab" aria-selected="true" aria-controls="panel-notes" data-tab="notes">Notes</button><button id="tab-playback" role="tab" aria-selected="false" aria-controls="panel-playback" data-tab="playback" tabindex="-1">Playback</button><button id="tab-artifacts" role="tab" aria-selected="false" aria-controls="panel-artifacts" data-tab="artifacts" tabindex="-1">Files</button></nav>
     <section id="panel-notes" role="tabpanel" aria-labelledby="tab-notes" class="note-paper">
       <div class="note-toolbar"><h2>My notes</h2><div class="actions"><small id="notes-state" role="status"></small><button id="save-notes" class="quiet">Save</button></div></div>
       <label for="notes" class="visually-hidden">Meeting notes</label><textarea id="notes" placeholder="Capture an idea, question, or next step…"></textarea>
@@ -87,7 +84,7 @@
         <div class="label-row"><h2 id="analysis-heading">Notes with evidence</h2><button id="analysis-settings" class="quiet">Analysis settings…</button></div>
         <p id="analysis-state" class="hint" role="status">Choose providers in Settings → Analysis, then analyze a saved meeting.</p>
         <p id="analysis-models" class="hint"></p>
-        <div class="analysis-options"><label class="check"><input id="analysis-context" type="checkbox" checked> Include attached context and selected RKA records</label>
+        <div class="analysis-options"><label class="check"><input id="analysis-context" type="checkbox" checked> Include attached context documents</label>
           <details id="analysis-import" hidden><summary>Imported transcript</summary><label for="analysis-transcript">Paste text or JSON segments (text, startMs, endMs)</label><textarea id="analysis-transcript" maxlength="800000" placeholder="Plain text receives a whole-meeting time range. JSON can preserve segment times."></textarea></details></div>
         <div class="actions"><button id="analysis-start" class="primary">Review &amp; analyze</button></div>
         <div id="analysis-jobs"></div>
@@ -115,16 +112,6 @@
       </section>
       <section class="card export-card"><h2>Export recording</h2><p class="hint">Save the meeting as an MP4 and an M4A with all recorded audio combined. Originals are preserved.</p><div class="label-row export-action"><span id="export-state" class="hint" role="status"></span><button id="export-media">Create combined files</button></div><div id="export-files"></div></section>
       <details class="card artifact-details"><summary>Folder &amp; all files</summary><p id="archive-path" class="hint"></p><button id="artifacts-refresh" class="quiet">Refresh files</button><div id="artifact-list"></div></details>
-    </section>
-    <section id="panel-context" role="tabpanel" aria-labelledby="tab-context" hidden>
-      <section class="card context-card"><div class="label-row"><h2>Add context from RKA</h2><a id="rka-export" download="meeting-context.json">Export context</a></div><p class="hint">Only your selected project is read. Background records and meeting statements retain separate sources.</p>
-      <label class="check"><input id="rka-enabled" type="checkbox"> Use RKA context for this meeting’s analysis</label>
-      <div class="label-row"><label for="rka-project">RKA project</label><div class="actions"><button id="rka-use-project">Use project link</button><button id="rka-load" class="quiet">Load projects</button></div></div>
-      <select id="rka-project"><option value="">Choose an RKA project</option></select>
-      <label>Questions for this meeting<textarea id="rka-query" rows="2" maxlength="2000" placeholder="Task progress, previous decisions, or missing context…"></textarea></label>
-      <details class="soft-details"><summary>Refine the search</summary><label>One short keyword group per line, up to 8 lines<textarea id="rka-angles" rows="2" maxlength="960" placeholder="Current progress&#10;Experiment results&#10;Open questions"></textarea></label></details>
-      <div class="label-row"><span id="rka-state" class="hint" role="status"></span><div class="actions"><button id="rka-save">Save selection</button><button id="rka-refresh" class="primary">Find context</button></div></div>
-      <p class="hint">Review the records, select what to include, then save. Historical and unverified records keep their labels. Search again when you need updated context.</p><div id="rka-records"></div></section>
     </section>
   </section>
 </main>
