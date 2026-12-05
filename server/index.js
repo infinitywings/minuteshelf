@@ -49,7 +49,8 @@ function media(req, res, file, contentType) {
   }
   res.writeHead(code, { 'Content-Type': contentType || (file.endsWith('.mp4') ? 'video/mp4' : file.endsWith('.m4a') ? 'audio/mp4' : 'audio/wav'),
     'Content-Length': end - start + 1, 'Accept-Ranges': 'bytes', 'Cache-Control': 'no-store' });
-  if (req.method === 'HEAD') return res.end();
+  // A read stream cannot express the empty range of a zero-byte file.
+  if (req.method === 'HEAD' || !size) return res.end();
   const stream = fs.createReadStream(file, { start, end });
   stream.on('error', () => res.destroy()); res.on('close', () => stream.destroy()); stream.pipe(res);
 }

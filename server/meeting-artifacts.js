@@ -3,6 +3,10 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { atomicWrite, readJSON } = require('./archive-store');
 const fail = (message, statusCode = 400) => Object.assign(new Error(message), { statusCode });
+// Returns undefined when the path no longer exists; other errors propagate.
+function gone(read) {
+  try { return read(); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+}
 
 function relativeFile(root, relative) {
   if (typeof relative !== 'string' || relative.includes('\\') || relative.includes('\0') || path.isAbsolute(relative)
@@ -13,9 +17,10 @@ function relativeFile(root, relative) {
   if (!fs.realpathSync(file).startsWith(realRoot + path.sep) || !fs.statSync(file).isFile()) throw fail('The file is missing or outside this meeting archive.', 404);
   return file;
 }
-// Index files, control files and unfinished writes are never artifacts.
+// Index files, control files and unfinished writes (including the system's
+// atomic-write temporaries, "name.sb-<hash>-<random>") are never artifacts.
 function listed(relative) {
-  return relative !== 'artifacts.json' && !relative.startsWith('raw/control/') && !/(?:\.partial(?:\.|$)|\.tmp-|\.lock$)/.test(relative);
+  return relative !== 'artifacts.json' && !relative.startsWith('raw/control/') && !/(?:\.partial(?:\.|$)|\.tmp-|\.sb-|\.lock$)/.test(relative);
 }
 function safeName(name) {
   if (typeof name !== 'string' || !name || name.length > 500) throw fail('Provide a document filename.');
@@ -89,12 +94,14 @@ class MeetingArtifacts {
   inventory(id) {
     const root = this.ensure(id), entries = [];
     const walk = (directory, prefix = '') => {
-      for (const item of fs.readdirSync(directory, { withFileTypes: true })) {
+      // Native commits rename files while this walks: a listed name can vanish.
+      for (const item of gone(() => fs.readdirSync(directory, { withFileTypes: true })) || []) {
         if (item.isSymbolicLink()) continue;
         const relative = prefix + item.name;
         if (item.isDirectory()) { if (relative !== 'raw/control') walk(path.join(directory, item.name), relative + '/'); continue; }
         if (!item.isFile() || !listed(relative)) continue;
-        const stat = fs.statSync(path.join(directory, item.name));
+        const stat = gone(() => fs.statSync(path.join(directory, item.name)));
+        if (!stat) continue;
         const kind = relative.startsWith('raw/') ? 'original' : relative.startsWith('context/') ? 'background'
           : relative.startsWith('outputs/') ? 'generated' : relative.startsWith('exports/') ? 'export' : 'metadata';
         entries.push({ path: relative, bytes: stat.size, kind });

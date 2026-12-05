@@ -170,6 +170,32 @@ test('export plan preserves session duration, source options and PTS; rejects mi
   atomicWrite(path.join(raw, 'capture-status.json'), JSON.stringify({ pid: process.pid, state: 'recording', updatedAt: new Date().toISOString() }));
   assert.throws(() => exportPlan(archives, m.id), /Stop/);
 });
+test('inventory skips atomic-write temporaries and files that vanish between listing and stat', t => {
+  const { archives, artifacts, m } = fixture(t), root = archives.dir(m.id);
+  fs.writeFileSync(path.join(root, 'raw', 'capture-status.json.sb-1a2b3c4d-Xy12Zz'), '{}');
+  const vanishing = path.join(root, 'raw', 'capture-diagnostics.json'); fs.writeFileSync(vanishing, '{}');
+  fs.writeFileSync(path.join(root, 'outputs', 'kept.txt'), 'kept');
+  const original = fs.statSync;
+  t.mock.method(fs, 'statSync', function (file, ...args) {
+    if (file === vanishing && fs.existsSync(vanishing)) fs.rmSync(vanishing); // a native rename in between
+    return original.call(fs, file, ...args);
+  });
+  const paths = artifacts.inventory(m.id).entries.map(e => e.path);
+  assert(paths.includes('outputs/kept.txt'));
+  assert(!paths.some(p => p.includes('.sb-')));
+  assert(!paths.includes('raw/capture-diagnostics.json'));
+  assert.throws(() => artifacts.file(m.id, 'raw/capture-status.json.sb-1a2b3c4d-Xy12Zz'), { statusCode: 404 });
+});
+test('downloading a zero-byte artifact returns an empty 200 response', async t => {
+  const { root, archives, m } = fixture(t);
+  fs.writeFileSync(path.join(archives.dir(m.id), 'outputs', 'empty.txt'), '');
+  const runtime = createRecorderServer({ dataDir: root, store: archives, config: defaults, token: 'empty-test' });
+  await new Promise(resolve => runtime.server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => { runtime.server.close(resolve); runtime.server.closeAllConnections(); }));
+  const response = await fetch(`http://127.0.0.1:${runtime.server.address().port}/api/meetings/${m.id}/artifact?path=outputs%2Fempty.txt`, { headers: { Authorization: 'Bearer empty-test' } });
+  assert.equal(response.status, 200); assert.equal(response.headers.get('content-length'), '0');
+  assert.equal((await response.arrayBuffer()).byteLength, 0);
+});
 test('HTTP artifact import/download and folder opening require auth; documents join analysis context', async t => {
   const { root, archives, m } = fixture(t); let opened;
   const runtime = createRecorderServer({ dataDir: root, store: archives, config: defaults, token: 'artifact-test', openFolder: async folder => { opened = folder; } });
