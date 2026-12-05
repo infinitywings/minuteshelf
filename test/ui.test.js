@@ -1066,6 +1066,26 @@ test('small picture drift is steered with the playback rate, large drift with on
   ui.run('pauseRawPlayback()'); assert.equal(video.playbackRate, 1);
 });
 
+test('while the audio waits for data the picture pauses, and both resume together', async () => {
+  const ui = harness(() => fullSessionAudio), video = await playingOneClip(ui), audio = ui.get('meeting-audio');
+  const seeks = countSeeks(video);
+  audio.stalled = true; audio.onwaiting();
+  assert.equal(video.paused, true, 'the picture stops with the audio clock');
+  assert.match(ui.get('playback-state').textContent, /Buffering meeting audio/);
+  for (let i = 0; i < 10; i++) { ui.advance(150); await ui.run('updateSessionPlayback()'); }
+  assert.equal(video.paused, true, 'polling does not restart the picture while audio waits');
+  assert.equal(seeks.length, 0, 'the picture is not pulled back while audio waits');
+  assert.equal(ui.run('rawPlaying'), true); assert.equal(ui.get('play-session').textContent, 'Pause');
+  audio.stalled = false; audio.onplaying();
+  assert.equal(video.paused, false, 'the picture resumes with the audio');
+  assert.doesNotMatch(ui.get('playback-state').textContent, /Buffering/);
+  ui.advance(1000); await ui.run('updateSessionPlayback()');
+  assert.ok(Math.abs(video.currentTime - audio.currentTime) < .05); assert.equal(seeks.length, 0);
+  // Pausing while audio waits leaves nothing to resume on a late playing event.
+  audio.onwaiting(); ui.run('pauseRawPlayback()'); audio.onplaying();
+  assert.equal(video.paused, true); assert.equal(audio.paused, true);
+});
+
 test('playback polling derives the segment list once per manifest, not on every tick', async () => {
   const ui = harness(() => fullSessionAudio), value = sessionPlaybackMeeting(ui);
   await ui.get('play-session').click();

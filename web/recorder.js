@@ -10,7 +10,7 @@ let meetingLoadRevision = 0, meetingLoading = false;
 let meetingPlayback = null, playbackRequest = null, audioReady = null, meetingPlayError = null;
 let sourceJumpRevision = 0;
 let playbackGroup = 'raw';
-let rawPosition = 0, rawPlaying = false, rawStartedAt = 0, rawStartedPosition = 0, videoLoadRevision = 0, playbackRevision = 0, videoLoadError = null;
+let rawPosition = 0, rawPlaying = false, rawStartedAt = 0, rawStartedPosition = 0, videoLoadRevision = 0, playbackRevision = 0, videoLoadError = null, audioWaiting = false;
 let timelineGesture = null, lastTimelineCommit = null;
 const audioIndexes = new Map();
 let permissionState = null, permissionTask = null, archiveRoot = '', settingsReturnFocus = null, closeTask = null, composingText = false;
@@ -575,7 +575,7 @@ async function commitTimelineGesture(source = 'change') {
 }
 function pauseRawPlayback() {
   playbackRevision++;
-  rawPosition = sessionPosition(); rawPlaying = false;
+  rawPosition = sessionPosition(); rawPlaying = false; audioWaiting = false;
   $('video').pause(); setPictureRate($('video'), 1); pauseAudio(); renderSessionPosition();
 }
 const clockText = n => { n = Math.max(0, Math.round(n || 0)); return `${Math.floor(n / 60)}:${(n % 60).toString().padStart(2, '0')}`; };
@@ -790,6 +790,7 @@ function followClock(video, target) {
     if (!video.seeking && Math.abs(video.currentTime - target) > .02) video.currentTime = target;
     return;
   }
+  if (audioWaiting) { if (!video.paused) video.pause(); setPictureRate(video, 1); return; }
   if (video.seeking || video.readyState < 3) return;
   const drift = video.currentTime - target;
   if (Math.abs(drift) > SEEK_DRIFT) { setPictureRate(video, 1); video.currentTime = target; return; }
@@ -1145,8 +1146,10 @@ $('playback-prepare').onclick = run(retryMeetingPlayback);
 $('playback-cancel').onclick = run(cancelMeetingPlayback);
 $('playback-volume').oninput = () => { $('meeting-audio').volume = Math.max(0, Math.min(1, Number($('playback-volume').value))); };
 $('meeting-audio').onended = () => { if (meetingPlayback?.status === 'ready') { pauseRawPlayback(); rawPosition = sessionDuration(); renderSessionPosition(); updateSessionVideo(); } };
-$('meeting-audio').onwaiting = () => { if (rawPlaying) $('playback-state').textContent = 'Buffering meeting audio…'; };
-$('meeting-audio').onplaying = () => { if (!rawPlaying) pauseAudio(); else renderPlaybackState(); };
+// The audio is the clock: while it waits for data the picture waits too, and
+// both continue from the same position when the audio plays again.
+$('meeting-audio').onwaiting = () => { if (!rawPlaying || !meetingAudioActive()) return; audioWaiting = true; $('playback-state').textContent = 'Buffering meeting audio…'; updateSessionVideo(); };
+$('meeting-audio').onplaying = () => { audioWaiting = false; if (!rawPlaying) pauseAudio(); else { renderPlaybackState(); updateSessionVideo(); } };
 $('meeting-audio').ontimeupdate = () => { if (rawPlaying) { renderSessionPosition(); updateSessionVideo(); } };
 $('video').onplay = () => { if (playbackGroup !== 'raw' || !rawPlaying) $('video').pause(); };
 $('video').onended = run(updateSessionPlayback);
