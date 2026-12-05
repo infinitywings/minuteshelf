@@ -6,6 +6,7 @@ const crypto = require('node:crypto');
 const { spawn } = require('node:child_process');
 const { atomicWrite, readJSON } = require('./archive-store');
 const localSpeech = require('./local-speech');
+const { installModel } = require('./local-speech-install');
 
 const MODEL_SPECS = Object.freeze({
   'local-qwen': { repo: 'mlx-community/Qwen3-ASR-1.7B-4bit', revision: '78a389c776a5483b2d0d4ea5494e11012e0d6159', directory: 'Qwen3-ASR-1.7B-4bit' },
@@ -102,7 +103,13 @@ function localASRStatus({ config, dataDirectory }) {
   return { ready, supported: true, model: location.model, revision: location.revision, runtimeRevision: runtime?.revision || null,
     reason: ready ? 'Local ASR runtime and model are installed.' : 'Use Install Local STT to download its runtime and selected model before analysis.' };
 }
-async function setupLocalASR({ config, dataDirectory, signal, onProgress }) {
+async function setupLocalASR({ config, dataDirectory, signal, onProgress, speechHelper, fetchImpl, baseURL }) {
+  if (config.provider === localSpeech.PROVIDER) {
+    await installModel({ dataDirectory, signal, onProgress, fetchImpl, baseURL });
+    onProgress?.({ phase: 'Checking the Neural Engine. The first check compiles the model and can take a minute.' });
+    await localSpeech.runSelfTest({ dataDirectory, signal, run, environment: environment(localSpeech.speechRoot(dataDirectory)), binary: speechHelper });
+    return localASRStatus({ config, dataDirectory });
+  }
   const root = directory(runtimeRoot(dataDirectory)), location = modelLocation(config, root), python = path.join(root, 'venv', 'bin', 'python3');
   if (!fs.existsSync(python)) {
     const versions = '/Library/Frameworks/Python.framework/Versions';

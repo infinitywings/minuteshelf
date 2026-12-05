@@ -18,7 +18,7 @@ export const runtimeModules = Object.freeze([
   'server/archive-config.js', 'server/archive-session.js',
   'server/archive-store.js', 'server/archive-timeline.js',
   'server/claude-analysis.js', 'server/codex-analysis.js', 'server/index.js',
-  'server/local-speech.js',
+  'server/local-speech.js', 'server/local-speech-install.js',
   'server/media-export.js', 'server/meeting-artifacts.js',
   'server/meeting-lifecycle.js', 'server/project-store.js',
   'tools/desktop-server.js'

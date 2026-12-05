@@ -322,7 +322,7 @@ class AnalysisManager {
   installRuntime() {
     if (this.stopping || this.worker || this.queue.length || this.store.active().length || this.exports?.active().length || this.install?.running) throw fail('Wait until recording, export, or analysis finishes before installing a speech model.', 409);
     const config = this.settings().tasks.transcription;
-    if (!['local-qwen', 'local-mimo'].includes(config.provider)) throw fail('Select Qwen or MiMo in Settings → Analysis before installing its runtime.');
+    if (!['local-qwen-ane', 'local-qwen', 'local-mimo'].includes(config.provider)) throw fail('Select a local Qwen or MiMo speech provider in Settings → Analysis before installing it.');
     const controller = new AbortController(), state = { status: 'installing', provider: config.provider, model: config.model, startedAt: stamp(), message: 'Preparing the local speech runtime…' };
     const installation = { controller, state, running: true }; this.install = installation;
     installation.done = Promise.resolve().then(() => this.dependencies.setupLocalASR({ config, dataDirectory: this.dataDirectory, signal: controller.signal,
