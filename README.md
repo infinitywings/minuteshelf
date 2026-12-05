@@ -12,7 +12,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/infinitywings/minuteshelf/releases/tag/v0.1.13">Download for Mac</a> ·
+  <a href="https://github.com/infinitywings/minuteshelf/releases/tag/v0.2.0">Download for Mac</a> ·
   <a href="#get-started">Get started</a> ·
   <a href="#a-quick-look">Screenshots</a> ·
   <a href="#choose-your-models">Models</a> ·
@@ -27,7 +27,7 @@ MinuteShelf keeps the original meeting on your Mac, then helps you revisit it wi
 
 **Privacy by default, model choice by task.** Capture and storage are local. Use local models for local inference, or explicitly allow a remote provider for STT, VLM, or LLM work. Remote analysis sends only the content categories you approve; signing in or saving a model choice does not upload a meeting.
 
-**Status:** 0.1.13 development preview. This update repairs Codex sign-in visibility during analysis, hardens background Keychain access, and moves local speech setup into Settings. Its legacy bundle identifier and storage path are retained so existing Meeting Archive installations can keep their data and credential scope. Recording and playback have passed bounded real-world tests. Analysis accuracy and broader cloud-account validation remain in progress.
+**Status:** 0.2.0 development preview. This release makes the recorder recover from lost video and audio streams, records missing picture as a gap and notifies you when the picture stops, bounds Stop and export so neither can hang, plays meetings back without a pause at segment boundaries, and adds a local speech engine that runs Qwen3-ASR on the Apple Neural Engine. The RKA integration and the MiMo and whisper.cpp speech options are removed. These changes passed automated tests with synthetic media and runs on copies of real recordings. They have not yet been validated in a live meeting recording with this build, and the Neural Engine speech engine has been checked on one Mac (M4, macOS 27) only. Its legacy bundle identifier and storage path are retained so existing installations keep their data and credential scope.
 
 ## Record once. Choose how to understand it.
 
@@ -76,7 +76,7 @@ Closing the app window leaves recording running. Quitting asks to stop and save.
 
 ### Download and install
 
-Download the [Apple Silicon DMG](https://github.com/infinitywings/minuteshelf/releases/download/v0.1.13/MinuteShelf-0.1.13-macOS-arm64.dmg), open it, and drag **MinuteShelf** into **Applications**. A ZIP and SHA-256 checksums are available on the [release page](https://github.com/infinitywings/minuteshelf/releases/tag/v0.1.13). Requires an M-series Mac and macOS 15+; Node.js and Codex are included.
+Download the [Apple Silicon DMG](https://github.com/infinitywings/minuteshelf/releases/download/v0.2.0/MinuteShelf-0.2.0-macOS-arm64.dmg), open it, and drag **MinuteShelf** into **Applications**. A ZIP and SHA-256 checksums are available on the [release page](https://github.com/infinitywings/minuteshelf/releases/tag/v0.2.0). Requires an M-series Mac and macOS 15+; Node.js and Codex are included.
 
 This development preview is **ad-hoc signed, without Apple notarization**. macOS may block the first launch; if you trust the downloaded copy, use **System Settings → Privacy & Security → Open Anyway**. You do not need to disable Gatekeeper.
 
