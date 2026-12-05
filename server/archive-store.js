@@ -144,11 +144,9 @@ class ArchiveStore {
     return manifest;
   }
   list() {
+    // Any per-meeting read failure stays with that meeting; the rest still load.
     return this.ids().map(id => {
-      try { return this.refresh(id); } catch (error) {
-        if (!isManifestError(error)) throw error;
-        return this.unavailable(id, error);
-      }
+      try { return this.refresh(id); } catch (error) { return this.unavailable(id, error); }
     }).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
   }
   active() {
@@ -167,7 +165,12 @@ class ArchiveStore {
     });
   }
   meeting(id) { return { manifest: this.refresh(id), notes: this.readNotes(id) }; }
-  readNotes(id) { return fs.readFileSync(path.join(this.dir(id), 'user_notes.md'), 'utf8'); }
+  readNotes(id) {
+    try { return fs.readFileSync(path.join(this.dir(id), 'user_notes.md'), 'utf8'); } catch (error) {
+      if (error.code === 'ENOENT') return '';
+      throw error;
+    }
+  }
   notes(id, value) { this.manifest(id); atomicWrite(path.join(this.dir(id), 'user_notes.md'), value); }
   // Read-only, once per Range request: a raw segment is served only when its
   // own sidecar commits it; a recovered one only when the manifest lists it.

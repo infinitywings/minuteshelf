@@ -88,7 +88,25 @@ test('archive inventory does not hide unrelated filesystem errors', t => {
     return originalStat.call(fs,file,...args);
   });
   assert.throws(()=>store.refresh(m.id),{code:'EACCES'});
-  assert.throws(()=>store.list(),{code:'EACCES'});
+  const [entry]=store.list();
+  assert.equal(entry.status,'unavailable');assert.equal(entry.archiveError.code,'EACCES');assert.match(entry.archiveError.message,/test permission denial/);
+});
+test('one damaged meeting folder does not break the meeting list; missing notes read as empty', async t => {
+  const {root,store,manifest:healthy}=fixture(t);
+  const noRaw=store.create({window:{id:1,title:'x'}},defaults.recording,'No raw folder'), noNotes=store.create({window:{id:1,title:'x'}},defaults.recording,'No notes file');
+  for (const m of [healthy,noRaw,noNotes]) { m.status='failed'; store.save(m); }
+  fs.rmSync(store.raw(noRaw.id),{recursive:true}); fs.rmSync(path.join(store.dir(noNotes.id),'user_notes.md'));
+  const runtime=createRecorderServer({dataDir:root,config:defaults,store,token:'damaged'});
+  await new Promise(resolve=>runtime.server.listen(0,'127.0.0.1',resolve));
+  t.after(()=>new Promise(resolve=>runtime.server.close(resolve)));
+  const port=runtime.server.address().port, headers={Authorization:'Bearer damaged'};
+  const response=await request(port,'/api/meetings',{headers}); assert.equal(response.status,200);
+  const byId=Object.fromEntries(JSON.parse(response.body).map(m=>[m.id,m]));
+  assert.equal(Object.keys(byId).length,3);
+  assert.equal(byId[noRaw.id].status,'unavailable'); assert.equal(byId[noRaw.id].title,'Unavailable meeting'); assert.equal(byId[noRaw.id].archiveError.code,'ENOENT');
+  assert.equal(byId[noNotes.id].title,'No notes file'); assert.equal(byId[noNotes.id].notesPreview,'');
+  assert.equal(byId[healthy.id].title,'测试会议');
+  const detail=await request(port,`/api/meetings/${noNotes.id}`,{headers}); assert.equal(detail.status,200); assert.equal(JSON.parse(detail.body).notes,'');
 });
 test('damaged historical manifest remains visible without blocking new recording preflight', async t => {
   const {store,manifest:m}=fixture(t), file=path.join(store.dir(m.id),'manifest.json');
