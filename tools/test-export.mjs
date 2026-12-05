@@ -19,6 +19,8 @@ const exportBinary = process.env.MEETING_EXPORT_TEST_BINARY || path.join(root, '
 const archives = new ArchiveStore(data), projects = new ProjectStore(data, archives), artifacts = new MeetingArtifacts(archives, projects);
 const exports = new MediaExports(archives, artifacts, { binary: exportBinary }), manager = new SessionManager(archives, defaults);
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+// Resolves to 'timeout' without keeping the process alive after the race.
+const deadline = ms => new Promise(resolve => setTimeout(() => resolve('timeout'), ms).unref());
 const hash = file => crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 // Regression for the playback hang: AVFoundation deadlocked when many short
 // audio edits sat at nanosecond times off the sample grid. Build that input
@@ -65,7 +67,7 @@ async function fragmentedAudioRegression() {
   for (const name of fs.readdirSync(raw)) fs.chmodSync(path.join(raw, name), 0o400);
   const before = fs.readdirSync(raw).map(name => [name, hash(path.join(raw, name))]);
   const started = Date.now(), worker = spawn(exportBinary, ['--archive', meeting, '--job', jobId], { stdio: 'ignore' });
-  const exit = await Promise.race([new Promise(resolve => worker.on('exit', code => resolve(code))), sleep(60000).then(() => 'timeout')]);
+  const exit = await Promise.race([new Promise(resolve => worker.on('exit', code => resolve(code))), deadline(60000)]);
   if (exit === 'timeout') worker.kill('SIGKILL');
   assert.equal(exit, 0, `Fragmented audio export must finish (got ${exit} after ${((Date.now() - started) / 1000).toFixed(1)} s)`);
   const status = JSON.parse(fs.readFileSync(path.join(job, 'export-status.json')));
@@ -92,7 +94,7 @@ async function stalledWorkerRegression() {
     audio: [{ path: 'raw/microphone-000001.wav', source: 'microphone', sampleRate: 48000, spans: [{ startSeconds: 0, frameOffset: 0, frames: 48000 }] }] }));
   fs.writeFileSync(path.join(job, 'export-status.json'), JSON.stringify({ id: jobId, createdAt: new Date().toISOString(), status: 'queued', files: [] }));
   const started = Date.now(), worker = spawn(exportBinary, ['--archive', meeting, '--job', jobId], { stdio: 'ignore', env: { ...process.env, MEETING_EXPORT_STALL_SECONDS: '2' } });
-  const exit = await Promise.race([new Promise(resolve => worker.on('exit', code => resolve(code))), sleep(20000).then(() => 'timeout')]);
+  const exit = await Promise.race([new Promise(resolve => worker.on('exit', code => resolve(code))), deadline(20000)]);
   if (exit === 'timeout') worker.kill('SIGKILL');
   assert.notEqual(exit, 'timeout', 'A stalled worker must stop itself');
   const status = JSON.parse(fs.readFileSync(path.join(job, 'export-status.json')));
