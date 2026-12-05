@@ -121,6 +121,29 @@ test('new recording cancels the running request and pauses queued jobs before an
   await f.manager.cancelForRecording(); assert.equal(f.manager.queue.length, 0); assert.equal(count, 1);
   assert.equal(f.manager.jobs(f.meeting.id).find(j => j.id === first.id).status, 'paused'); assert.equal(f.manager.jobs(secondMeeting.id).find(j => j.id === second.id).status, 'paused');
 });
+test('a run directory that disappears mid-job fails that job without crashing the server, and the next job still runs', async t => {
+  const unhandled = []; const record = error => unhandled.push(error);
+  process.on('unhandledRejection', record); t.after(() => process.off('unhandledRejection', record));
+  let removals = 0;
+  const f = fixture(t, { prepareMedia: async ({ runDirectory }) => {
+    if (!removals++) fs.rmSync(path.dirname(path.dirname(runDirectory)), { recursive: true, force: true });
+    return { audio: [], frames: [], uncertainties: [] };
+  } });
+  const lost = start(f); await idle(f.manager); await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(unhandled, []);
+  assert.equal(lost.status, 'failed'); assert.match(lost.error, /ENOENT|no such file/);
+  assert.equal(f.manager.worker, null);
+  const next = start(f); await idle(f.manager);
+  assert.equal(f.manager.result(f.meeting.id, next.id).job.status, 'ready');
+  assert.deepEqual(unhandled, []);
+});
+test('pausing queued work for a new recording survives a job whose status cannot be written', async t => {
+  const f = fixture(t), queued = start(f);
+  f.manager.install = { running: true, controller: new AbortController(), done: Promise.resolve() }; // keeps the job queued
+  fs.rmSync(path.join(f.store.dir(f.meeting.id), 'outputs', queued.id), { recursive: true, force: true });
+  await f.manager.cancelForRecording();
+  assert.equal(f.manager.queue.length, 0); assert.equal(queued.status, 'paused'); assert.match(queued.statusWriteError, /ENOENT|no such file/);
+});
 test('unowned persisted processing jobs recover as interrupted without discarding artifacts', async t => {
   const f = fixture(t); const job = start(f); await idle(f.manager);
   const file = path.join(f.store.dir(f.meeting.id), 'outputs', job.id, 'job.json'), value = JSON.parse(fs.readFileSync(file)); value.status = 'processing'; fs.writeFileSync(file, JSON.stringify(value));

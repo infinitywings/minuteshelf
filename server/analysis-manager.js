@@ -85,7 +85,8 @@ class AnalysisManager {
       const file = path.join(directory, name, 'job.json'), job = readJSON(file);
       if (!job || job.id !== name || job.meetingId !== id) return null;
       if (ACTIVE.includes(job.status) && this.worker?.job.id !== name && !this.queue.some(w => w.job.id === name)) {
-        job.status = 'interrupted'; job.error = 'Analysis was interrupted. Retry to reuse completed stages.'; save(file, job);
+        job.status = 'interrupted'; job.error = 'Analysis was interrupted. Retry to reuse completed stages.';
+        try { save(file, job); } catch (error) { job.statusWriteError = error.message; }
       }
       return job;
     }).filter(Boolean).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
@@ -154,10 +155,13 @@ class AnalysisManager {
     const media = [...plan.audio, ...plan.video].map(s => { const stat = fs.statSync(relativeFile(this.store.dir(id), s.path)); return { path: s.path, bytes: stat.size, modifiedMs: stat.mtimeMs }; });
     return { settings, plan, media, notes, context, imported, title: this.store.manifest(id).title };
   }
+  // Runs detached (a microtask, a job's completion), so it must never reject.
   async pump() {
     if (this.worker || this.install?.running || this.stopping) return;
     const work = this.queue.shift(); if (!work) return;
-    if (this.store.active().length) { this.update(work, { status: 'paused', error: 'Paused for recording. Retry after the meeting.' }); return this.pump(); }
+    let recording;
+    try { recording = this.store.active().length > 0; } catch { recording = true; } // Unknown counts as recording.
+    if (recording) { this.update(work, { status: 'paused', error: 'Paused for recording. Retry after the meeting.' }); return this.pump(); }
     this.worker = work;
     work.done = this.execute(work).catch(error => {
       const aborted = work.controller.signal.aborted;
@@ -165,7 +169,15 @@ class AnalysisManager {
     }).finally(() => { if (this.worker === work) this.worker = null; this.pump(); });
     await work.done;
   }
-  update(work, patch) { Object.assign(work.job, patch, { updatedAt: stamp() }); save(path.join(work.directory, 'job.json'), work.job); }
+  // A status write can fail (run folder removed, disk full). Keep the status in
+  // memory, record the failure, and never throw into a detached caller.
+  update(work, patch) {
+    Object.assign(work.job, patch, { updatedAt: stamp() }); delete work.job.statusWriteError;
+    try { save(path.join(work.directory, 'job.json'), work.job); } catch (error) {
+      work.job.statusWriteError = error.message;
+      console.error(`Analysis ${work.job.id}: status not saved: ${error.message}`);
+    }
+  }
   async cancel(id, runId, reason = 'Paused by you. Retry to resume completed stages.') {
     const waiting = this.queue.find(w => w.job.id === runId && w.job.meetingId === id);
     if (waiting) { this.queue = this.queue.filter(w => w !== waiting); this.update(waiting, { status: 'paused', error: reason }); return waiting.job; }
