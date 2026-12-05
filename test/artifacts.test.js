@@ -304,3 +304,38 @@ test('a new recording pre-empts running and waiting jobs alike', async t => {
   await new Promise(resolve => setTimeout(resolve, 100));
   assert.equal(f.children.length, 1, 'Nothing waiting starts after pre-emption');
 });
+function writeJob(archives, m, state, files) {
+  const id = crypto.randomUUID(), dir = path.join(archives.dir(m.id), 'exports', id); fs.mkdirSync(dir, { recursive: true });
+  for (const name of files) fs.writeFileSync(path.join(dir, name), 'synthetic');
+  atomicWrite(path.join(dir, 'export-status.json'), JSON.stringify({ id, meetingId: m.id, createdAt: new Date().toISOString(), files: [], ...state }));
+  return { id, dir, names: () => fs.readdirSync(dir).sort() };
+}
+test('failed, cancelled and interrupted jobs leave no partial or temporary output; finished exports stay', t => {
+  const { archives, artifacts, m } = fixture(t), media = ['recording.partial.m4a', 'meeting.partial.mp4', 'black-placeholder.partial.mp4', 'recording.m4a', 'export-plan.json', 'worker.log'];
+  const failed = writeJob(archives, m, { status: 'failed', reason: 'stalled' }, media);
+  const cancelled = writeJob(archives, m, { status: 'cancelled' }, media);
+  const dead = writeJob(archives, m, { status: 'processing', pid: 999999 }, media);
+  const finished = writeJob(archives, m, { status: 'ready', files: [{ path: 'exports/x/meeting.mp4' }] }, ['meeting.mp4', 'recording.m4a', 'export-plan.json', 'export-report.json', 'worker.log']);
+  const exports = new MediaExports(archives, artifacts);
+  assert.equal(exports.jobs(m.id).find(j => j.id === dead.id).status, 'interrupted');
+  for (const job of [failed, cancelled, dead]) assert.deepEqual(job.names(), ['export-status.json', 'worker.log']);
+  assert.deepEqual(finished.names(), ['export-plan.json', 'export-report.json', 'export-status.json', 'meeting.mp4', 'recording.m4a', 'worker.log']);
+  assert.equal(exports.jobs(m.id).length, 4, 'Pruning is idempotent and keeps each job record');
+});
+test('a superseded playback cache is removed once a newer one is ready; user exports are kept', t => {
+  const f = playbackFixture(t), dir = id => path.join(f.archives.dir(f.m.id), 'exports', id);
+  const ready = (job) => {
+    fs.writeFileSync(path.join(dir(job.jobId), 'recording.m4a'), 'synthetic mix');
+    const file = path.join(dir(job.jobId), 'export-status.json'), state = JSON.parse(fs.readFileSync(file));
+    state.status = 'ready'; state.files = [{ path: `exports/${job.jobId}/recording.m4a` }]; fs.writeFileSync(file, JSON.stringify(state));
+  };
+  const old = f.exports.playback(f.m.id, { create: true }); f.child.emit('close', 0); ready(old);
+  const user = writeJob(f.archives, f.m, { status: 'ready', files: [] }, ['recording.m4a']);
+  fs.appendFileSync(path.join(f.archives.raw(f.m.id), 'system-000001.pts.jsonl'), '\n');
+  const fresh = f.exports.playback(f.m.id, { create: true }); assert.notEqual(fresh.jobId, old.jobId);
+  assert(fs.existsSync(dir(old.jobId)), 'The old cache stays until its replacement is ready');
+  f.child.emit('close', 0); ready(fresh);
+  assert.equal(f.exports.playback(f.m.id).status, 'ready');
+  assert.equal(fs.existsSync(dir(old.jobId)), false);
+  assert.deepEqual(user.names(), ['export-status.json', 'recording.m4a']);
+});

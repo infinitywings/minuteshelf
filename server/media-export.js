@@ -9,7 +9,14 @@ const JITTER_SECONDS = 0.002;
 // The worker stops itself after 2 minutes without progress; this is the
 // server's backstop for a worker that cannot (a hung process, an old build).
 const STALL_MS = 5 * 60 * 1000, KILL_GRACE_MS = 5000;
-const RUNNING = ['queued', 'processing'];
+const RUNNING = ['queued', 'processing'], ABANDONED = ['failed', 'cancelled', 'interrupted'];
+// A job that did not finish keeps only its record and log. Its partial and
+// temporary media, and any file it published before failing, are removed.
+function prune(directory) {
+  for (const name of fs.readdirSync(directory)) {
+    if (!['export-status.json', 'worker.log'].includes(name)) fs.rmSync(path.join(directory, name), { recursive: true, force: true });
+  }
+}
 
 // Map sample spans to PTS. Coalesce only if accumulated drift stays below 2ms;
 // pauses/discontinuities create new spans, never disappear by concatenation.
@@ -100,27 +107,32 @@ class MediaExports {
     const root = path.join(this.archives.dir(id), 'exports');
     if (!fs.existsSync(root)) return [];
     return fs.readdirSync(root).filter(id => /^[a-f0-9-]{36}$/.test(id)).map(jobId => {
-      const file = path.join(root, jobId, 'export-status.json'), state = readJSON(file);
-      if (!state) return null;
-      if (state.status === 'queued' && !state.pid && this.waiting.some(item => item.jobId === state.id)) return state;
-      if (RUNNING.includes(state.status) && !workerLive(state)) {
-        // The independent worker can commit its terminal status and exit
-        // between our initial read and the PID check. Preserve that commit.
-        const latest = readJSON(file);
-        if (!latest || !RUNNING.includes(latest.status) || latest.pid !== state.pid) return latest;
-        latest.status = 'interrupted'; latest.error = 'Export was interrupted. Try exporting again; the originals are preserved.';
-        atomicWrite(file, JSON.stringify(latest, null, 2));
-        return latest;
-      }
-      // A live process proves nothing: judge by when progress last advanced.
-      // updatedAt is rewritten even while the worker is stuck.
-      const advancedAt = Date.parse(state.progressAt || state.startedAt || state.createdAt);
-      if (RUNNING.includes(state.status) && Date.now() - advancedAt > this.stallMs) {
-        return this.terminate(id, state, { status: 'failed', reason: 'stalled',
-          error: `Stopped after ${Math.round(this.stallMs / 60000)} minutes without progress. Try again; the originals are preserved.` });
-      }
+      const state = this.jobState(id, path.join(root, jobId, 'export-status.json'));
+      if (ABANDONED.includes(state?.status)) prune(path.join(root, jobId));
       return state;
     }).filter(Boolean).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  }
+  jobState(id, file) {
+    const state = readJSON(file);
+    if (!state) return null;
+    if (state.status === 'queued' && !state.pid && this.waiting.some(item => item.jobId === state.id)) return state;
+    if (RUNNING.includes(state.status) && !workerLive(state)) {
+      // The independent worker can commit its terminal status and exit
+      // between our initial read and the PID check. Preserve that commit.
+      const latest = readJSON(file);
+      if (!latest || !RUNNING.includes(latest.status) || latest.pid !== state.pid) return latest;
+      latest.status = 'interrupted'; latest.error = 'Export was interrupted. Try exporting again; the originals are preserved.';
+      atomicWrite(file, JSON.stringify(latest, null, 2));
+      return latest;
+    }
+    // A live process proves nothing: judge by when progress last advanced.
+    // updatedAt is rewritten even while the worker is stuck.
+    const advancedAt = Date.parse(state.progressAt || state.startedAt || state.createdAt);
+    if (RUNNING.includes(state.status) && Date.now() - advancedAt > this.stallMs) {
+      return this.terminate(id, state, { status: 'failed', reason: 'stalled',
+        error: `Stopped after ${Math.round(this.stallMs / 60000)} minutes without progress. Try again; the originals are preserved.` });
+    }
+    return state;
   }
   active() { return this.archives.ids().flatMap(id => this.jobStates(id).filter(workerLive).map(job => ({ meetingId: id, job }))); }
   playback(id, { create = false, retry = false } = {}) {
@@ -133,7 +145,13 @@ class MediaExports {
     if (job?.status === 'ready' && audio) {
       try {
         const file = relativeFile(this.archives.dir(id), audio.path);
-        if (fs.statSync(file).size > 0) return { status: 'ready', revision, jobId: job.id, path: audio.path, durationSeconds: manifest.durationSeconds };
+        if (fs.statSync(file).size > 0) {
+          // The cache for an older revision is superseded once this one is ready.
+          for (const old of this.jobStates(id)) {
+            if (old.purpose === 'playback' && old.id !== job.id && !RUNNING.includes(old.status)) fs.rmSync(path.join(this.archives.dir(id), 'exports', old.id), { recursive: true, force: true });
+          }
+          return { status: 'ready', revision, jobId: job.id, path: audio.path, durationSeconds: manifest.durationSeconds };
+        }
       } catch { /* Rebuild a missing cache; raw recordings are unchanged. */ }
     }
     // Retry replaces a job that is still running, e.g. one the user judges stuck.
@@ -204,7 +222,7 @@ class MediaExports {
   // The verdict is written again once the worker is gone, so a status write
   // racing the signal cannot resurrect the job.
   terminate(meetingId, job, verdict) {
-    const file = path.join(this.archives.dir(meetingId), 'exports', job.id, 'export-status.json');
+    const file = this.statusFile(meetingId, job.id);
     const final = { ...(readJSON(file) || job), ...verdict, updatedAt: new Date().toISOString() };
     atomicWrite(file, JSON.stringify(final, null, 2));
     this.waiting = this.waiting.filter(item => item.jobId !== job.id);
@@ -215,7 +233,7 @@ class MediaExports {
       setTimeout(() => {
         if (named && workerLive(job)) signal('SIGKILL');
         // The meeting may have been moved to the trash meanwhile.
-        try { atomicWrite(file, JSON.stringify(final, null, 2)); } catch {}
+        try { atomicWrite(file, JSON.stringify(final, null, 2)); prune(path.dirname(file)); } catch {}
       }, this.killGraceMs).unref();
     }
     return final;
