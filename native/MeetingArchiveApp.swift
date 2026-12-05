@@ -3,6 +3,7 @@
 import AppKit
 import WebKit
 import Foundation
+import UserNotifications
 
 func appFailure(_ message: String) -> NSError {
     NSError(domain: "MeetingArchiveApp", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
@@ -143,6 +144,20 @@ final class NoRedirects: NSObject, URLSessionTaskDelegate {
     }
 }
 
+final class UserRecordingNotifier: NSObject, RecordingNotifier, UNUserNotificationCenterDelegate {
+    override init() { super.init(); UNUserNotificationCenter.current().delegate = self }
+    func requestAuthorization() { UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in } }
+    func post(identifier: String, title: String, body: String) {
+        let content = UNMutableNotificationContent()
+        content.title = title; content.body = body; content.sound = .default
+        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: identifier, content: content, trigger: nil))
+    }
+    // Show the notice while MinuteShelf is frontmost as well.
+    func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification,
+                                withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
+        completionHandler([.banner, .list, .sound])
+    }
+}
 @MainActor final class MeetingArchiveApplication: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate, WKScriptMessageHandler, NSMenuItemValidation {
     private let server = LocalServer()
     private var window: NSWindow!
@@ -153,6 +168,14 @@ final class NoRedirects: NSObject, URLSessionTaskDelegate {
     private var ready = false, closingWindow = false, quitting = false, allowTermination = false, smokeFinished = false
     private var searchNavigationInFlight = false
     private let smoke = CommandLine.arguments.contains("--smoke-test")
+    // Polls recording health whether or not the window is visible.
+    private func watchRecordings() async {
+        let attention = RecordingAttention(notifier: UserRecordingNotifier())
+        while !Task.isCancelled && !quitting {
+            if server.isRunning, let active = try? await activeRecordings() { attention.observe(active: active, at: Date()) }
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+        }
+    }
     func applicationWillTerminate(_ notification: Notification) {
         nativeShell?.stopCodexConnection()
     }
@@ -197,6 +220,7 @@ final class NoRedirects: NSObject, URLSessionTaskDelegate {
                 components.fragment = "token=" + value.token
                 self.web.load(URLRequest(url: components.url!))
                 self.window.subtitle = ""
+                if !self.smoke { Task { await self.watchRecordings() } }
             } catch {
                 self.window.subtitle = "Could not start the local service"
                 if self.smoke { self.finishSmoke(error: error) }
@@ -450,21 +474,18 @@ final class NoRedirects: NSObject, URLSessionTaskDelegate {
                 let active = try await activeRecordings()
                 if !active.isEmpty {
                     showWindow(nil)
-                    let prompt = NSAlert(); prompt.messageText = "Stop recording and quit?"
-                    prompt.informativeText = "A meeting is recording or being saved. Quitting stops the recording and waits for the original audio and video to be saved safely. Choose Cancel to keep recording."
-                    prompt.alertStyle = .warning; prompt.addButton(withTitle: "Stop and Quit"); prompt.addButton(withTitle: "Cancel")
-                    prompt.buttons.last?.keyEquivalent = "\u{1b}"
-                    guard prompt.runModal() == .alertFirstButtonReturn else { return false }
-                    window.subtitle = "Stopping and saving the recording…"
-                    for recording in active {
-                        guard let id = recording["id"] as? String, id.range(of: "^[a-z0-9-]{1,100}$", options: .regularExpression) != nil else { throw appFailure("The recording ID is invalid.") }
-                        _ = try await request("api/meetings/\(id)/stop", method: "POST")
+                    if RecordingQuitFlow.needsConfirmation(active) {
+                        let prompt = NSAlert(); prompt.messageText = "Stop recording and quit?"
+                        prompt.informativeText = "A meeting is recording. Quitting stops the recording and waits for the original audio and video to be saved safely. Choose Cancel to keep recording."
+                        prompt.alertStyle = .warning; prompt.addButton(withTitle: "Stop and Quit"); prompt.addButton(withTitle: "Cancel")
+                        prompt.buttons.last?.keyEquivalent = "\u{1b}"
+                        guard prompt.runModal() == .alertFirstButtonReturn else { return false }
                     }
-                    let deadline = Date().addingTimeInterval(30)
-                    while !(try await activeRecordings()).isEmpty {
-                        guard Date() < deadline else { throw appFailure("The recording is still being saved. Try quitting again shortly.") }
-                        try await Task.sleep(nanoseconds: 500_000_000)
-                    }
+                    try await RecordingQuitFlow(
+                        activeRecordings: { try await self.activeRecordings() },
+                        stop: { id in _ = try await self.request("api/meetings/\(id)/stop", method: "POST") },
+                        showProgress: { self.window.subtitle = $0 },
+                        sleep: { try await Task.sleep(nanoseconds: 500_000_000) }).run(active)
                 }
             }
             try await server.shutdown(); return true

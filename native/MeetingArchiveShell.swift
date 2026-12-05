@@ -40,6 +40,93 @@ struct ArchiveRecordingState: Equatable {
     let microphoneSelected: Bool
     let warning: String
 }
+// Posts and requests permission for user notifications; injected so tests
+// never show a real notification or permission prompt.
+protocol RecordingNotifier: AnyObject {
+    func requestAuthorization()
+    func post(identifier: String, title: String, body: String)
+}
+// Tells the user when an active recording has had no usable picture for about
+// ten seconds, and when the picture returns. The app polls api/status for this
+// rather than the recorder posting it: the recorder is a bare helper executable,
+// which cannot use UserNotifications, while the app process keeps running and
+// polling with its window hidden.
+@MainActor final class RecordingAttention {
+    static let lossThreshold = 10.0
+    // A flapping source gets at most one loss notice per interval.
+    static let minimumInterval = 120.0
+    private struct Picture { var reported = false; var lastLossNotice: Date? }
+    private let notifier: RecordingNotifier
+    private var pictures: [String: Picture] = [:]
+    private var known: Set<String>?
+    private var authorizationRequested = false
+    init(notifier: RecordingNotifier) { self.notifier = notifier }
+    // `active` is the api/status `active` list: manifests with a `capture` status.
+    func observe(active: [[String: Any]], at now: Date) {
+        let ids = Set(active.compactMap { $0["id"] as? String })
+        // Permission is requested only when a recording starts while the app is
+        // open, a moment the user has just chosen; never at launch.
+        if let known, !ids.subtracting(known).isEmpty, !authorizationRequested {
+            authorizationRequested = true
+            notifier.requestAuthorization()
+        }
+        known = ids
+        pictures = pictures.filter { ids.contains($0.key) }
+        for recording in active {
+            guard let id = recording["id"] as? String, recording["status"] as? String == "recording" else { continue }
+            let capture = recording["capture"] as? [String: Any] ?? [:]
+            let title = recording["title"] as? String ?? "Meeting"
+            var picture = pictures[id] ?? Picture()
+            let missing = (capture["pictureMissingSeconds"] as? NSNumber)?.doubleValue
+            if let missing, missing >= Self.lossThreshold, !picture.reported,
+               picture.lastLossNotice.map({ now.timeIntervalSince($0) >= Self.minimumInterval }) ?? true {
+                picture.reported = true; picture.lastLossNotice = now
+                let audio = (capture["audioSources"] as? [String: Any])?.isEmpty == false
+                notifier.post(identifier: "picture-" + id, title: "Meeting picture is not being recorded",
+                    body: "MinuteShelf is not receiving a picture for “\(title)”. "
+                        + (audio ? "Audio continues to record." : "No audio source is recording.")
+                        + " Check that the selected window or display is visible on screen.")
+            } else if missing == nil, picture.reported {
+                picture.reported = false
+                notifier.post(identifier: "picture-" + id, title: "Meeting picture is recording again",
+                    body: "MinuteShelf is receiving a picture for “\(title)” again.")
+            }
+            pictures[id] = picture
+        }
+    }
+}
+// Quit sends Stop only to recordings that can still be stopped. A recording
+// already being saved answers Stop with an error, so it is only waited for.
+@MainActor struct RecordingQuitFlow {
+    static let stoppable: Set<String> = ["starting", "recording", "paused"]
+    var activeRecordings: () async throws -> [[String: Any]]
+    var stop: (String) async throws -> Void
+    var showProgress: (String) -> Void
+    var sleep: () async throws -> Void
+    var now: () -> Date = Date.init
+    var timeout: TimeInterval = 30
+    static func needsConfirmation(_ active: [[String: Any]]) -> Bool {
+        active.contains { stoppable.contains($0["status"] as? String ?? "") }
+    }
+    func run(_ active: [[String: Any]]) async throws {
+        let toStop = active.filter { Self.stoppable.contains($0["status"] as? String ?? "") }
+        if !toStop.isEmpty { showProgress("Stopping and saving the recording…") }
+        for recording in toStop {
+            guard let id = recording["id"] as? String, id.range(of: "^[a-z0-9-]{1,100}$", options: .regularExpression) != nil else {
+                throw NSError(domain: "MeetingArchiveApp", code: 1, userInfo: [NSLocalizedDescriptionKey: "The recording ID is invalid."])
+            }
+            try await stop(id)
+        }
+        showProgress("Saving the recording…")
+        let deadline = now().addingTimeInterval(timeout)
+        while !(try await activeRecordings()).isEmpty {
+            guard now() < deadline else {
+                throw NSError(domain: "MeetingArchiveApp", code: 1, userInfo: [NSLocalizedDescriptionKey: "The recording is still being saved. Try quitting again shortly."])
+            }
+            try await sleep()
+        }
+    }
+}
 struct ArchiveShellSnapshot {
     let view: String
     let selectedMeetingId: String?

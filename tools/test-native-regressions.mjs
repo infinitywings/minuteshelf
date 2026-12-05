@@ -119,6 +119,8 @@ try {
     'audio continues during a suspended video stream');
   assert.equal(healthStatuses[2].lastWrittenPTS.video.seconds, healthStatuses[1].lastWrittenPTS.video.seconds,
     'idle after suspension must not silently repeat pre-gap pixels');
+  assert(!jsonLines(path.join(archives.raw(health.meeting.id), 'capture_events.jsonl')).some(event => event.reason === 'callback-silence'),
+    'a static screen that still sends idle callbacks is not callback silence');
   const healthMedia = inspect(health.movie, [0.5, 2, 4, 6, 7.5]);
   for (const index of [0, 1, 4]) assert(healthMedia.samples[index].meanRGB > 15, 'healthy static idle and recovered frames remain visible');
   for (const index of [2, 3]) assert(healthMedia.samples[index].meanRGB < 2, 'suspended and stale idle remain explicit video gaps');

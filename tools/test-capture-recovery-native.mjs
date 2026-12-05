@@ -9,8 +9,10 @@ import crypto from 'node:crypto';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { createRequire } from 'node:module';
 
 const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
+const { ArchiveStore } = createRequire(import.meta.url)('../server/archive-store');
 const binary = process.env.MEETING_CAPTURE_TEST_BINARY || path.join(root, '.build', 'archivecap');
 const data = fs.mkdtempSync(path.join(os.tmpdir(), 'meeting-capture-recovery-'));
 const children = [];
@@ -190,6 +192,91 @@ try {
     assertAudioContinuous(run, 'commit-backlog');
     report.checks.commitBacklogIsAGap = { passed: true, gapSeconds: gapEnd.pts.seconds - gap.pts.seconds,
       droppedFrames: run.final.diagnostics.counters.dropped.commitBacklog };
+  }
+  if (!only || only === 'silence') {
+    // Audit 16: the selected window moved off screen and macOS stopped
+    // delivering video callbacks without any error. Video callbacks stop at
+    // 2 s, return at 5 s, stop again at 7 s and stay silent until Stop.
+    const run = await fixture('callback-silence', 7.4);
+    const frame = 1 / 15;
+    assert.deepEqual(run.errors, [], 'callback silence is not a recording error');
+    assert.equal(run.exitCode, 0);
+    const gap = run.events.find(event => event.event === 'gap' && event.source === 'video' && event.reason === 'callback-silence');
+    assert(gap, 'silent video callbacks are recorded as a gap');
+    assert(Math.abs(gap.pts.seconds - run.origin - 2) < 0.01, 'the gap starts one frame after the last written frame');
+    const gapEnd = run.events.find(event => event.event === 'gap-end' && event.source === 'video' && event.pts.seconds > gap.pts.seconds);
+    assert(gapEnd, 'the next usable frame ends the gap');
+    assert.equal(gapEnd.startPTS.seconds, gap.pts.seconds);
+    assert(Math.abs(gapEnd.pts.seconds - run.origin - 5) < 0.1, 'the gap ends when callbacks return');
+    const video = ofKind(run, 'video');
+    const before = video.filter(segment => segment.startPTS.seconds < gap.pts.seconds);
+    assert(Math.abs(before.at(-1).endPTS.seconds - gap.pts.seconds) < 0.001, 'the open segment ends at its last frame plus one frame');
+    assert(!video.some(segment => segment.startPTS.seconds < gapEnd.pts.seconds && segment.endPTS.seconds > gap.pts.seconds + 0.001),
+      'no picture is stretched over the silent interval');
+    const last = video.at(-1);
+    assert(last.endPTS.seconds - run.origin <= 7 + frame + 0.01, 'Stop never stretches a stale frame to the stop time');
+    assert(run.final.endPTS.seconds - last.endPTS.seconds > 0.3, 'the recording continued after the last frame');
+    const silent = run.statuses.find(status => status.videoState === 'no-callbacks');
+    assert(silent, 'status reports that the selected source stopped sending video');
+    assert.equal(silent.videoAvailable, false);
+    assert.match(silent.videoWarning, /stopped sending video/);
+    // The app notifies when this reaches about 10 s.
+    // Silence is detected one second after the last frame, and the loss is
+    // counted from the gap start, not from detection.
+    assert(run.statuses.filter(status => status.videoState === 'no-callbacks').every(status => status.pictureMissingSeconds >= 0.9),
+      'status reports how long usable picture has been missing');
+    const recovered = run.statuses.find(status => status.videoState === 'complete' && Date.parse(status.updatedAt) > Date.parse(silent.updatedAt));
+    assert(recovered && recovered.pictureMissingSeconds === undefined, 'picture loss clears when frames return');
+    assertAudioContinuous(run, 'callback-silence');
+    report.checks.callbackSilenceIsAGap = { passed: true, gapSeconds: gapEnd.pts.seconds - gap.pts.seconds,
+      lastVideoEnd: last.endPTS.seconds - run.origin, stopAt: run.final.endPTS.seconds - run.origin };
+  }
+  if (!only || only === 'watchdog') {
+    // Audit 6: a blocked media queue (a writer that never finishes) must not
+    // hang Stop. The heartbeat, control commands and signals keep running, and
+    // the recorder exits within its bound, leaving .partial files to recover.
+    for (const how of ['control', 'signal']) {
+      const raw = path.join(data, `media-queue-hang-${how}`); fs.mkdirSync(raw);
+      const child = spawn(binary, ['fixture', '--dir', raw, '--window', '1', '--mic', '--system-audio', '--max-edge', '640',
+        '--segment-seconds', '5', '--fixture-scenario', 'media-queue-hang'], { stdio: 'ignore' });
+      children.push(child);
+      const statusFile = path.join(raw, 'capture-status.json');
+      // The media queue blocks 2 s after the fixture starts.
+      await wait(() => read(statusFile)?.state === 'recording', 10000, 'recording');
+      await sleep(3500);
+      const blocked = read(statusFile);
+      await sleep(1500);
+      const later = read(statusFile);
+      assert(Date.parse(later.updatedAt) > Date.parse(blocked.updatedAt), `${how}: the heartbeat runs while the media queue is blocked`);
+      assert(later.mediaQueueAgeSeconds > 2, `${how}: status reports how long the media queue has been unresponsive`);
+      assert(later.pictureMissingSeconds > 2, `${how}: a blocked media queue counts as missing picture`);
+      const stopAt = Date.now();
+      if (how === 'control') {
+        const name = `${crypto.randomUUID()}.json`, command = path.join(raw, 'control', 'inbox', name);
+        fs.writeFileSync(command + '.tmp', JSON.stringify({ command: 'stop' })); fs.renameSync(command + '.tmp', command);
+        const reply = await wait(() => read(path.join(raw, 'control', 'results', name)), 3000, 'stop acknowledgment');
+        assert.equal(reply.ok, true, 'stop is acknowledged while the media queue is blocked');
+      } else child.kill('SIGTERM');
+      await wait(() => child.exitCode !== null, 15000, `${how}: exit within the stop bound`);
+      const stopSeconds = (Date.now() - stopAt) / 1000;
+      assert(stopSeconds < 8, `${how}: Stop finishes within a bounded time`);
+      assert.equal(child.exitCode, 1);
+      const final = read(statusFile), events = lines(path.join(raw, 'capture_events.jsonl'));
+      assert.equal(final.state, 'needs-recovery', `${how}: final status marks the recording as needing recovery`);
+      const stopped = events.findLast(event => event.event === 'stopped');
+      assert(stopped?.clean === false && stopped.needsRecovery === true, `${how}: the event log is flushed with a stop record`);
+      assert(fs.readdirSync(raw).some(name => /^video-\d{6}\.partial\.mp4$/.test(name)), `${how}: the open segment stays as a .partial file`);
+      // The existing server recovery path takes over: not live, partial, with an interrupted tail.
+      const store = new ArchiveStore(path.join(data, `store-${how}`)), id = `hang-${how}`;
+      fs.mkdirSync(store.dir(id));
+      fs.cpSync(raw, store.raw(id), { recursive: true });
+      store.save({ id, title: 'hang', status: 'finalizing', createdAt: new Date().toISOString(), segments: [], gaps: [], interruptedTail: [] });
+      const manifest = store.refresh(id);
+      assert.equal(manifest.status, 'partial', `${how}: the server no longer reports finalizing`);
+      assert(manifest.interruptedTail.some(name => name.endsWith('.partial.mp4')), `${how}: the .partial files are offered for recovery`);
+      assert.deepEqual(store.active(), [], `${how}: the recorder is not treated as active`);
+      report.checks[`stopWatchdog_${how}`] = { passed: true, stopSeconds, interruptedTail: manifest.interruptedTail };
+    }
   }
   const output = path.join(data, 'capture-recovery-validation.json');
   fs.writeFileSync(output, JSON.stringify(report, null, 2));

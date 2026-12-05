@@ -67,7 +67,102 @@ import WebKit
         try check(!refreshed.contains(where: { $0.key == "project-note:project:note-9" }), "Reassignment must remove the old child row")
         try check(refreshed.contains(where: { $0.key == "project-note:other:note-9" }), "Reassignment must add the new child row")
         try check(refreshed.first(where: { $0.key == "project-note:project:note-0" })?.title == "Renamed note", "Polling must update child titles without changing stable IDs")
+        try pictureLossNotifications()
+        try await quitWhileSaving()
         print("MeetingArchiveShellTests: \(checks) checks passed (no UI, permissions, or user data opened).")
+    }
+
+    // Quitting stops only recordings that can still be stopped and waits,
+    // visibly, for recordings that are already being saved.
+    @MainActor static func quitWhileSaving() async throws {
+        var active: [[String: Any]] = [["id": "live", "status": "recording"], ["id": "held", "status": "paused"],
+            ["id": "saving", "status": "finalizing"]]
+        var stopped: [String] = [], progress: [String] = [], polls = 0
+        var clock = Date(timeIntervalSince1970: 0)
+        let flow = RecordingQuitFlow(
+            activeRecordings: {
+                polls += 1
+                // Each recording finishes saving one poll after it was stopped.
+                if polls == 2 { active.removeAll { $0["id"] as? String == "saving" } }
+                if polls == 3 { active.removeAll() }
+                return active
+            },
+            stop: { id in
+                // The recorder refuses a second stop for a recording it is saving.
+                guard active.first(where: { $0["id"] as? String == id })?["status"] as? String != "finalizing" else {
+                    throw NSError(domain: "Recorder", code: 1, userInfo: [NSLocalizedDescriptionKey: "Recording is finalizing"])
+                }
+                stopped.append(id)
+                for index in active.indices where active[index]["id"] as? String == id { active[index]["status"] = "finalizing" }
+            },
+            showProgress: { progress.append($0) },
+            sleep: { clock.addTimeInterval(0.5) },
+            now: { clock })
+        try check(RecordingQuitFlow.needsConfirmation(active), "Recording and paused meetings need confirmation before quitting")
+        try check(!RecordingQuitFlow.needsConfirmation([["id": "saving", "status": "finalizing"]]), "A recording being saved needs no stop confirmation")
+        try await flow.run(active)
+        try check(stopped == ["live", "held"], "Quit stops only recordings that are starting, recording or paused")
+        try check(progress.last == "Saving the recording…", "Quit shows that it is waiting for the save")
+        try check(active.isEmpty && polls == 3, "Quit waits until every recording is saved")
+
+        active = [["id": "slow", "status": "finalizing"]]; stopped = []; progress = []
+        let stuck = RecordingQuitFlow(activeRecordings: { active }, stop: { stopped.append($0) }, showProgress: { progress.append($0) },
+                                      sleep: { clock.addTimeInterval(5) }, now: { clock })
+        do { try await stuck.run(active); try check(false, "A save that never finishes must not quit") }
+        catch { try check(error.localizedDescription.contains("still being saved"), "A slow save keeps the app open with an explanation") }
+        try check(stopped.isEmpty && progress == ["Saving the recording…"], "A finalizing-only quit sends no stop and shows the saving state")
+    }
+
+    final class FakeNotifier: RecordingNotifier {
+        var authorizationRequests = 0
+        var posted: [(identifier: String, title: String, body: String)] = []
+        func requestAuthorization() { authorizationRequests += 1 }
+        func post(identifier: String, title: String, body: String) { posted.append((identifier, title, body)) }
+    }
+    // Picture loss is reported from api/status as the app polls it, so it works
+    // with the window hidden. No real notification or permission is requested.
+    @MainActor static func pictureLossNotifications() throws {
+        func active(_ status: String = "recording", id: String = "meeting-1", missing: Double? = nil, audio: Bool = true) -> [String: Any] {
+            var capture: [String: Any] = ["state": status, "audioSources": audio ? ["microphone": ["state": "live"]] : [:]]
+            if let missing { capture["pictureMissingSeconds"] = missing }
+            return ["id": id, "title": "Weekly sync", "status": status, "capture": capture]
+        }
+        let start = Date(timeIntervalSince1970: 1_000_000)
+        let notifier = FakeNotifier()
+        let attention = RecordingAttention(notifier: notifier)
+        // A recording already running at launch never asks for permission.
+        attention.observe(active: [active()], at: start)
+        try check(notifier.authorizationRequests == 0, "Launch must not request notification permission")
+        attention.observe(active: [], at: start.addingTimeInterval(1))
+        attention.observe(active: [active("starting", id: "meeting-2")], at: start.addingTimeInterval(2))
+        try check(notifier.authorizationRequests == 1, "Starting a recording requests notification permission")
+        attention.observe(active: [active(id: "meeting-2", missing: 4)], at: start.addingTimeInterval(4))
+        try check(notifier.posted.isEmpty, "A short picture loss does not notify")
+        attention.observe(active: [active(id: "meeting-2", missing: 10.5)], at: start.addingTimeInterval(11))
+        try check(notifier.posted.count == 1, "About 10 seconds without picture notifies once")
+        try check(notifier.posted.last?.title == "Meeting picture is not being recorded", "The notification names the problem")
+        try check(notifier.posted.last?.body.contains("Audio continues to record") == true, "The notification says audio continues")
+        try check(notifier.posted.last?.body.contains("Weekly sync") == true, "The notification names the meeting")
+        attention.observe(active: [active(id: "meeting-2", missing: 30)], at: start.addingTimeInterval(31))
+        try check(notifier.posted.count == 1, "A continuing loss is not repeated")
+        attention.observe(active: [active("paused", id: "meeting-2")], at: start.addingTimeInterval(32))
+        try check(notifier.posted.count == 1, "Pausing is not reported as the picture returning")
+        attention.observe(active: [active(id: "meeting-2")], at: start.addingTimeInterval(33))
+        try check(notifier.posted.count == 2 && notifier.posted.last?.title == "Meeting picture is recording again", "Returning picture notifies")
+        try check(notifier.posted.map(\.identifier) == ["picture-meeting-2", "picture-meeting-2"], "Both notices share one identifier per recording")
+        // A flapping source: a second loss within two minutes stays quiet
+        // until the interval has passed and the picture is still missing.
+        attention.observe(active: [active(id: "meeting-2", missing: 12)], at: start.addingTimeInterval(45))
+        attention.observe(active: [active(id: "meeting-2")], at: start.addingTimeInterval(46))
+        attention.observe(active: [active(id: "meeting-2", missing: 12)], at: start.addingTimeInterval(60))
+        try check(notifier.posted.count == 2, "A flapping source cannot spam notifications")
+        attention.observe(active: [active(id: "meeting-2", missing: 140)], at: start.addingTimeInterval(140))
+        try check(notifier.posted.count == 3 && notifier.posted.last?.title == "Meeting picture is not being recorded", "A loss that persists past the interval is reported")
+        attention.observe(active: [], at: start.addingTimeInterval(150))
+        try check(notifier.posted.count == 3, "Stopping the recording sends no further notices")
+        let videoOnly = FakeNotifier(), quiet = RecordingAttention(notifier: videoOnly)
+        quiet.observe(active: [active(missing: 11, audio: false)], at: start)
+        try check(videoOnly.posted.first?.body.contains("No audio source is recording") == true, "Video-only recordings never claim audio continues")
     }
 
     @MainActor static func settingsLifecycle() async throws {
