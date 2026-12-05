@@ -16,7 +16,7 @@ import Foundation
     static func main() throws {
         let defaults = try AnalysisPreferences().validated()
         try check(defaults.networkPolicy == .localOnly, "Default must remain local-only")
-        try check(defaults.tasks.transcription.provider == .localQwen, "Qwen must be the default local transcription provider")
+        try check(defaults.tasks.transcription.provider == .localQwenNeuralEngine && defaults.tasks.transcription.model == "raymondchins/qwen3-asr-1.7b-coreml-ane", "Qwen on the Neural Engine must be the default local transcription provider")
         try check(defaults.tasks.vision.provider == .disabled && defaults.tasks.summary.provider == .disabled, "Cloud tasks must default to disabled")
         try check(!defaults.uploads.images && !defaults.uploads.audio && !defaults.uploads.transcriptsAndNotes && !defaults.uploads.contextDocuments, "Uploads must default off")
         try check(defaults.manualAnalysisStart && defaults.pauseDuringRecording && !defaults.automaticFallback, "Scheduling constraints must remain conservative")
@@ -98,7 +98,7 @@ import Foundation
         try check(missing == defaults, "Missing preferences should load safe defaults")
         try check(!FileManager.default.fileExists(atPath: store.file.path), "Reading defaults must not create a settings file")
         // A changed default must not silently replace an existing user's choice.
-        for provider in [AnalysisProvider.localQwen, .localMiMo, .localWhisper, .speechAPI, .disabled] {
+        for provider in [AnalysisProvider.localQwen, .localQwenNeuralEngine, .localMiMo, .localWhisper, .speechAPI, .disabled] {
             var stt = defaults
             stt.tasks.transcription = .initial(provider)
             if provider == .localWhisper { stt.tasks.transcription.model = "/models/custom-whisper.bin" }
@@ -109,7 +109,7 @@ import Foundation
             _ = try store.save(stt)
             try check(try store.load() == stt, "Explicit STT choices and models must survive loading after the default changes")
         }
-        for provider in [AnalysisProvider.localQwen, .localMiMo] {
+        for provider in [AnalysisProvider.localQwenNeuralEngine, .localQwen, .localMiMo] {
             var stt = defaults; stt.tasks.transcription = .initial(provider)
             stt.tasks.transcription.authentication = .apiKey
             try rejects("Local STT cannot accept API credentials") { _ = try stt.validated() }

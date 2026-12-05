@@ -11,7 +11,7 @@ enum AnalysisTask: String, CaseIterable, Codable {
     }
     var providers: [AnalysisProvider] {
         switch self {
-        case .transcription: return [.disabled, .localQwen, .localMiMo, .localWhisper, .speechAPI, .importedTranscript]
+        case .transcription: return [.disabled, .localQwenNeuralEngine, .localQwen, .localMiMo, .localWhisper, .speechAPI, .importedTranscript]
         case .vision, .summary: return [.disabled, .chatGPTPlan, .openAICompatible, .anthropicAPI, .claudeAgentSDK, .localService]
         }
     }
@@ -19,13 +19,14 @@ enum AnalysisTask: String, CaseIterable, Codable {
 
 enum AnalysisProvider: String, Codable {
     case disabled, localWhisper = "local-whisper", speechAPI = "stt-api", importedTranscript = "imported-transcript"
-    case localQwen = "local-qwen", localMiMo = "local-mimo"
+    case localQwen = "local-qwen", localMiMo = "local-mimo", localQwenNeuralEngine = "local-qwen-ane"
     case chatGPTPlan = "chatgpt-plan", openAICompatible = "openai-compatible", anthropicAPI = "anthropic-api", localService = "local-service"
     case claudeAgentSDK = "claude-agent-sdk"
     var title: String {
         switch self {
         case .disabled: return "Disabled"
-        case .localQwen: return "Local Qwen3-ASR"
+        case .localQwenNeuralEngine: return "Local Qwen3-ASR (Neural Engine)"
+        case .localQwen: return "Local Qwen3-ASR (MLX)"
         case .localMiMo: return "Local MiMo V2.5-ASR"
         case .localWhisper: return "Local Whisper"
         case .speechAPI: return "Speech-to-text API"
@@ -38,13 +39,14 @@ enum AnalysisProvider: String, Codable {
         }
     }
     var acceptsEndpoint: Bool { [.speechAPI, .openAICompatible, .anthropicAPI, .localService].contains(self) }
-    var acceptsModel: Bool { acceptsEndpoint || [.localQwen, .localMiMo, .localWhisper, .claudeAgentSDK, .chatGPTPlan].contains(self) }
+    var acceptsModel: Bool { acceptsEndpoint || [.localQwenNeuralEngine, .localQwen, .localMiMo, .localWhisper, .claudeAgentSDK, .chatGPTPlan].contains(self) }
     var catalogSource: String? {
         switch self { case .chatGPTPlan: return "codex"; case .claudeAgentSDK, .anthropicAPI: return "claude"; default: return nil }
     }
     var supportsCredential: Bool { acceptsEndpoint || self == .claudeAgentSDK }
     var defaultModel: String {
         switch self {
+        case .localQwenNeuralEngine: return "raymondchins/qwen3-asr-1.7b-coreml-ane"
         case .localQwen: return "mlx-community/Qwen3-ASR-1.7B-4bit"
         case .localMiMo: return "mlx-community/MiMo-V2.5-ASR-MLX"
         case .localWhisper: return "large-v3-turbo"
@@ -56,7 +58,7 @@ enum AnalysisProvider: String, Codable {
     // available to the account. Custom IDs and local paths remain valid.
     func modelPresets(for task: AnalysisTask) -> [String] {
         switch self {
-        case .localQwen, .localMiMo: return [defaultModel]
+        case .localQwenNeuralEngine, .localQwen, .localMiMo: return [defaultModel]
         case .localWhisper: return ["large-v3-turbo", "large-v3", "medium", "small"]
         case .claudeAgentSDK: return ["sonnet", "opus", "haiku"]
         case .anthropicAPI: return ["claude-sonnet-5-5", "claude-opus-5-5", "claude-haiku-4-5-20251001"]
@@ -93,7 +95,7 @@ struct AnalysisTaskPreferences: Codable, Equatable {
 struct AnalysisTaskRouting: Codable, Equatable {
     // Applies to new preferences only. Decoding preserves an existing explicit
     // Whisper/API/disabled selection and its model, endpoint, and auth choices.
-    var transcription = AnalysisTaskPreferences.initial(.localQwen)
+    var transcription = AnalysisTaskPreferences.initial(.localQwenNeuralEngine)
     var vision = AnalysisTaskPreferences.initial(.disabled)
     var summary = AnalysisTaskPreferences.initial(.disabled)
     subscript(task: AnalysisTask) -> AnalysisTaskPreferences {
@@ -448,7 +450,8 @@ struct AnalysisPreferencesStore {
         case .chatGPTPlan: status.stringValue = "Uses the Codex account connection above. Choose Analyze in a saved meeting to begin. Connecting does not upload meeting content."
         case .claudeAgentSDK: status.stringValue = "Uses the official local Claude Code runtime with its own OAuth token or an Anthropic API key. Install Claude Code first. Meeting content is sent only when you start analysis and allow the selected sources."
         case .importedTranscript: status.stringValue = "Paste transcript text or JSON segments in the saved meeting's Analysis panel before starting. Plain text uses the whole meeting as its evidence time range."
-        case .localQwen: status.stringValue = "Default local option for Chinese and English transcription. Requires the local MLX runtime and model. Saving preferences does not download models or start analysis."
+        case .localQwenNeuralEngine: status.stringValue = "Default local option for Chinese and English transcription. Runs on this Mac's Neural Engine and needs a one-time 2.7 GB model download with Install Local STT. Saving preferences does not download models or start analysis."
+        case .localQwen: status.stringValue = "Optional local Chinese and English transcription on the GPU. Requires the local MLX runtime and model. Saving preferences does not download models or start analysis."
         case .localMiMo: status.stringValue = "Optional local transcription model. Requires the local MLX runtime and model. Saving preferences does not download models or start analysis."
         case .localWhisper: status.stringValue = "Uses the local whisper.cpp runtime and model. Install both before starting analysis."
         default:
@@ -721,7 +724,7 @@ struct AnalysisPreferencesStore {
         return current.provider == saved.provider && current.model == saved.model && current.endpoint == saved.endpoint && current.authentication == saved.authentication
     }
     private func updateSpeechSetupControls() {
-        let local = editors[.transcription].map { [.localQwen, .localMiMo].contains($0.value.provider) } ?? false
+        let local = editors[.transcription].map { [.localQwenNeuralEngine, .localQwen, .localMiMo].contains($0.value.provider) } ?? false
         speechSetupRow.isHidden = !local
         installLocalSTT.isEnabled = interactionEnabled && !loadFailed && !speechSetupBusy && !speechSetupBlocked && speechPreferencesSaved
         if local && !speechPreferencesSaved { speechSetupStatus.stringValue = "Save Preferences before installing the selected speech model." }
@@ -730,7 +733,9 @@ struct AnalysisPreferencesStore {
         speechSetupBlocked = value["busy"] as? Bool == true || value["recording"] as? Bool == true
         let state = value["installation"] as? [String: Any] ?? (value["status"] == nil ? nil : value)
         speechSetupBusy = state?["status"] as? String == "installing"
+        let speech = value["speech"] as? [String: Any]
         speechSetupStatus.stringValue = (state?["message"] as? String).map { String($0.prefix(1000)) }
+            ?? (speech?["reason"] as? String).map { String($0.prefix(1000)) }
             ?? (speechSetupBlocked ? "Wait for recording or analysis to finish before installing a model." : "Install or update the saved speech model. No meeting audio is uploaded.")
         updateSpeechSetupControls()
         if speechSetupBusy || speechSetupBlocked {
@@ -753,7 +758,9 @@ struct AnalysisPreferencesStore {
         guard installLocalSTT.isEnabled, let window = view.window, let request = localSTTRequest,
               let config = editors[.transcription]?.value else { return }
         let alert = NSAlert(); alert.messageText = "Install local speech recognition?"
-        alert.informativeText = "Download the private Python/MLX runtime and \(config.model). Model files may take several GB. Python 3.11 or later is required. No meeting audio is uploaded, and installation pauses for a new recording."
+        alert.informativeText = config.provider == .localQwenNeuralEngine
+            ? "Download \(config.model) (2.7 GB) from Hugging Face, check every file against its pinned checksum, then run a short Neural Engine self-test. An interrupted download resumes. No meeting audio is uploaded, and installation pauses for a new recording."
+            : "Download the private Python/MLX runtime and \(config.model). Model files may take several GB. Python 3.11 or later is required. No meeting audio is uploaded, and installation pauses for a new recording."
         alert.addButton(withTitle: "Download & Install"); alert.addButton(withTitle: "Cancel")
         alert.beginSheetModal(for: window) { [weak self] response in
             guard let self, response == .alertFirstButtonReturn, self.interactionEnabled, self.speechPreferencesSaved,

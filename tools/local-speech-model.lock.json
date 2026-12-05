@@ -1,0 +1,128 @@
+{
+  "schemaVersion": 1,
+  "repository": "raymondchins/qwen3-asr-1.7b-coreml-ane",
+  "revision": "259f0681bd2c2b18a3e3088c58e5c5ea641207b5",
+  "license": "Apache-2.0",
+  "files": [
+    {
+      "file": ".gitattributes",
+      "bytes": 1622,
+      "sha256": "2bd9f0489f63c773014b9f99d0c3db5506bbc327d08a3cb3972fa023b4077ccb"
+    },
+    {
+      "file": "LICENSE",
+      "bytes": 11357,
+      "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+    },
+    {
+      "file": "NOTICE",
+      "bytes": 661,
+      "sha256": "89bf0ae224c4d56dedd2c233a1eaf4c1bbc0eb80a5288044e4fc68ebce963813"
+    },
+    {
+      "file": "README.md",
+      "bytes": 9062,
+      "sha256": "2d052560aae13fd8c7b1023d77ee99078e4f416a19fc6a2b26a92de4084cc957"
+    },
+    {
+      "file": "decoder-ane-a.mlmodelc/analytics/coremldata.bin",
+      "bytes": 243,
+      "sha256": "0dc8804e55efe3b9660032bda0b09de622e6fbb4f6d53bd55725ec8995c09110"
+    },
+    {
+      "file": "decoder-ane-a.mlmodelc/coremldata.bin",
+      "bytes": 1843,
+      "sha256": "b0567a4a1302d7747c1cfc21128b25ab821c44b59a385d1efbbbe5319fab2af7"
+    },
+    {
+      "file": "decoder-ane-a.mlmodelc/metadata.json",
+      "bytes": 34718,
+      "sha256": "019c86420e3e1b2e6ec5d8994b87ee05e2cc6fe3ada8f68d5ec08944fbd580c2"
+    },
+    {
+      "file": "decoder-ane-a.mlmodelc/model.mil",
+      "bytes": 685935,
+      "sha256": "b174b133a5142b4e16b3a9627e6b133ed3cc3f30bae542d7305c13c987202c3b"
+    },
+    {
+      "file": "decoder-ane-a.mlmodelc/weights/weight.bin",
+      "bytes": 705349184,
+      "sha256": "afcba90dbe74f3868e35e8bda85a557cc5f591b18345a100c0c4ed67924f272b"
+    },
+    {
+      "file": "decoder-ane-b.mlmodelc/analytics/coremldata.bin",
+      "bytes": 243,
+      "sha256": "6cb09ced0cb150dc8cd26653adde4b447bb7a654a4133e5daa820b666de52fd7"
+    },
+    {
+      "file": "decoder-ane-b.mlmodelc/coremldata.bin",
+      "bytes": 2849,
+      "sha256": "5e04ecbc0f9c062a91b87b80c61636f041a274d5c1dd1a5397ea906c54ad5522"
+    },
+    {
+      "file": "decoder-ane-b.mlmodelc/metadata.json",
+      "bytes": 47929,
+      "sha256": "4f4c719d198fd17be266cda6b43972d0240b7e9c6dfc6299d6ecc4b6e757799e"
+    },
+    {
+      "file": "decoder-ane-b.mlmodelc/model.mil",
+      "bytes": 1053938,
+      "sha256": "a8910cf4f6054b05f0242c37304366c28a0eeefc9a183b3245497dc402939072"
+    },
+    {
+      "file": "decoder-ane-b.mlmodelc/weights/weight.bin",
+      "bytes": 1016822656,
+      "sha256": "2212997f1600058b5b165704a39a1b17ca24b8981abb2002a66b8e21f5fb759f"
+    },
+    {
+      "file": "embeddings.i8",
+      "bytes": 311164928,
+      "sha256": "aae6843861877411c99999f37dd6767a14cd1384d14e4ec9a94ca473c4cdc8b4"
+    },
+    {
+      "file": "embeddings.scale",
+      "bytes": 607744,
+      "sha256": "043e444f62ed1494b0be68b00d06b237a535ac2f6c42ff2d18aea238dddefe3f"
+    },
+    {
+      "file": "encoder.mlmodelc/analytics/coremldata.bin",
+      "bytes": 243,
+      "sha256": "c0e00cd8cbcf8d6acb93a3c7e734d1a382691b40c8e5e7466b3e8b67cbc1f273"
+    },
+    {
+      "file": "encoder.mlmodelc/coremldata.bin",
+      "bytes": 185,
+      "sha256": "2a76eb66b0d89fb8355f9478be3aff3509e99c82f94c3bd2caad931eb205a503"
+    },
+    {
+      "file": "encoder.mlmodelc/metadata.json",
+      "bytes": 3880,
+      "sha256": "9767872d72459658682c8f5b384f8a54632b28621e3efaf5ac59236f00c97988"
+    },
+    {
+      "file": "encoder.mlmodelc/model.mil",
+      "bytes": 304895,
+      "sha256": "efbfb9620a51b76d137409b370a0905ebc9c3bc05e1ae6039cdb44f0859d4ea3"
+    },
+    {
+      "file": "encoder.mlmodelc/weights/weight.bin",
+      "bytes": 635195648,
+      "sha256": "cc9758cca4666c0f4778828f294369ad5db43dd187285013f9cfa98ae63531af"
+    },
+    {
+      "file": "mel.bin",
+      "bytes": 102912,
+      "sha256": "c342ed6d06c90b42990bf9e4a3a07ca54f3f1422f7bc3c66b3177a774395df5a"
+    },
+    {
+      "file": "speakey.json",
+      "bytes": 3150,
+      "sha256": "46bcd97b6e34efd4f3213ce9ceb76141fb786daf1db0e35e54639ffe099c4aac"
+    },
+    {
+      "file": "vocab.json",
+      "bytes": 2776833,
+      "sha256": "ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910"
+    }
+  ]
+}

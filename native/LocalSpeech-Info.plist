@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <!-- Fixed across builds: Core ML keys its compiled Neural Engine cache to this identifier. -->
+  <key>CFBundleIdentifier</key><string>local.meetingarchive.local-speech</string>
+  <key>CFBundleName</key><string>MinuteShelf Local Speech</string>
+  <key>CFBundleExecutable</key><string>local-speech</string>
+  <key>CFBundleVersion</key><string>0.1.0</string>
+  <key>LSUIElement</key><true/>
+</dict></plist>
