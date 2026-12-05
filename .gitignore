@@ -136,3 +136,8 @@
 !/web/recorder.js
 !/docs/INSTALL.md
 !/tools/bundle-policy.mjs
+!/native/LocalSpeech.swift
+!/native/LocalSpeechCore.swift
+!/native/LocalSpeech-Info.plist
+!/test/LocalSpeechCoreTests.swift
+!/tools/test-local-speech.mjs
