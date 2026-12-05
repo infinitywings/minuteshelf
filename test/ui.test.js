@@ -1063,13 +1063,15 @@ test('a picture that is still seeking or buffering is never sought again', async
 test('small picture drift is steered with the playback rate, large drift with one seek', async () => {
   const ui = harness(() => fullSessionAudio), video = await playingOneClip(ui), seeks = countSeeks(video);
   const audio = ui.get('meeting-audio');
-  video.currentTime = audio.currentTime - .3; seeks.length = 0;
+  video.currentTime = audio.currentTime - .2; seeks.length = 0;
   await ui.run('updateSessionPlayback()');
-  assert.equal(seeks.length, 0, 'a 0.3 s lag is not a seek');
+  assert.equal(seeks.length, 0, 'a 0.2 s lag is not a seek');
   assert.ok(video.playbackRate > 1, 'a lagging picture speeds up');
   for (let i = 0; i < 40; i++) { ui.advance(150); await ui.run('updateSessionPlayback()'); }
   assert.ok(Math.abs(video.currentTime - audio.currentTime) < .05, 'the picture converges on the audio clock');
   assert.equal(video.playbackRate, 1); assert.equal(seeks.length, 0);
+  video.currentTime = audio.currentTime - .06; await ui.run('updateSessionPlayback()');
+  assert.equal(video.playbackRate, 1, 'an offset under 0.1 s leaves the rate alone');
   video.currentTime = audio.currentTime + .2; seeks.length = 0; await ui.run('updateSessionPlayback()');
   assert.ok(video.playbackRate < 1, 'a leading picture slows down');
   video.currentTime = audio.currentTime + 3; seeks.length = 0; await ui.run('updateSessionPlayback()');

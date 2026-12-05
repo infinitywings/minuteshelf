@@ -763,7 +763,9 @@ async function ensureMeetingPlayback(create = false) {
 // fetching, parsing and decoding the next file while nothing is shown.
 const pictures = ['video', 'video-next'].map(id => ({ element:$(id), clip:null, positioned:false, generation:0 }));
 let front = 0, boundaryTimer = null;
-const PRELOAD_SECONDS = 4, SEEK_DRIFT = .5, RATE_DRIFT = .03;
+// Measured in WebKit: a rate held for seconds and then reset made the picture
+// jump back to its last keyframe, so the rate only trims offsets up to 0.25 s.
+const PRELOAD_SECONDS = 4, SEEK_DRIFT = .25, STEER_DRIFT = .1, SETTLED_DRIFT = .03;
 const frontPicture = () => pictures[front], backPicture = () => pictures[1 - front];
 function pictureTarget(picture, global = origin() + sessionPosition()) {
   const { element, clip } = picture, end = Number.isFinite(element.duration) ? element.duration : clip.endPTS.seconds - clip.startPTS.seconds;
@@ -834,7 +836,11 @@ function followClock(picture, target) {
   if (!picture.positioned || video.seeking || video.readyState < 3) return;
   const drift = video.currentTime - target;
   if (Math.abs(drift) > SEEK_DRIFT) { setPictureRate(video, 1); positionPicture(picture, target); return; }
-  setPictureRate(video, Math.abs(drift) < RATE_DRIFT ? 1 : Math.round(100 * Math.min(1.25, Math.max(.75, 1 - drift / 2))) / 100);
+  // Hysteresis: start steering past 0.1 s, stop within 0.03 s. WebKit can
+  // jump back to a keyframe when the rate changes, so tiny tweaks are avoided.
+  const steering = (video.playbackRate || 1) !== 1;
+  if (Math.abs(drift) < (steering ? SETTLED_DRIFT : STEER_DRIFT)) setPictureRate(video, 1);
+  else setPictureRate(video, Math.round(20 * Math.min(1.25, Math.max(.75, 1 - drift / 2))) / 20);
   if (video.paused && !video.ended) playPicture(picture);
 }
 // Polling runs every 150 ms; a timer lands the swap on the boundary itself.
