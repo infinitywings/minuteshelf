@@ -191,6 +191,37 @@ try {
     report.checks.commitBacklogIsAGap = { passed: true, gapSeconds: gapEnd.pts.seconds - gap.pts.seconds,
       droppedFrames: run.final.diagnostics.counters.dropped.commitBacklog };
   }
+  if (!only || only === 'silence') {
+    // Audit 16: the selected window moved off screen and macOS stopped
+    // delivering video callbacks without any error. Video callbacks stop at
+    // 2 s, return at 5 s, stop again at 7 s and stay silent until Stop.
+    const run = await fixture('callback-silence', 7.4);
+    const frame = 1 / 15;
+    assert.deepEqual(run.errors, [], 'callback silence is not a recording error');
+    assert.equal(run.exitCode, 0);
+    const gap = run.events.find(event => event.event === 'gap' && event.source === 'video' && event.reason === 'callback-silence');
+    assert(gap, 'silent video callbacks are recorded as a gap');
+    assert(Math.abs(gap.pts.seconds - run.origin - 2) < 0.01, 'the gap starts one frame after the last written frame');
+    const gapEnd = run.events.find(event => event.event === 'gap-end' && event.source === 'video' && event.pts.seconds > gap.pts.seconds);
+    assert(gapEnd, 'the next usable frame ends the gap');
+    assert.equal(gapEnd.startPTS.seconds, gap.pts.seconds);
+    assert(Math.abs(gapEnd.pts.seconds - run.origin - 5) < 0.1, 'the gap ends when callbacks return');
+    const video = ofKind(run, 'video');
+    const before = video.filter(segment => segment.startPTS.seconds < gap.pts.seconds);
+    assert(Math.abs(before.at(-1).endPTS.seconds - gap.pts.seconds) < 0.001, 'the open segment ends at its last frame plus one frame');
+    assert(!video.some(segment => segment.startPTS.seconds < gapEnd.pts.seconds && segment.endPTS.seconds > gap.pts.seconds + 0.001),
+      'no picture is stretched over the silent interval');
+    const last = video.at(-1);
+    assert(last.endPTS.seconds - run.origin <= 7 + frame + 0.01, 'Stop never stretches a stale frame to the stop time');
+    assert(run.final.endPTS.seconds - last.endPTS.seconds > 0.3, 'the recording continued after the last frame');
+    const silent = run.statuses.find(status => status.videoState === 'no-callbacks');
+    assert(silent, 'status reports that the selected source stopped sending video');
+    assert.equal(silent.videoAvailable, false);
+    assert.match(silent.videoWarning, /stopped sending video/);
+    assertAudioContinuous(run, 'callback-silence');
+    report.checks.callbackSilenceIsAGap = { passed: true, gapSeconds: gapEnd.pts.seconds - gap.pts.seconds,
+      lastVideoEnd: last.endPTS.seconds - run.origin, stopAt: run.final.endPTS.seconds - run.origin };
+  }
   const output = path.join(data, 'capture-recovery-validation.json');
   fs.writeFileSync(output, JSON.stringify(report, null, 2));
   console.log(JSON.stringify({ ...report, reportFile: output }, null, 2));

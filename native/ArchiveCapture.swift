@@ -146,7 +146,7 @@ struct Options {
         if command == "open-settings" && !["screen", "microphone"].contains(permission) { throw failure("Use --permission screen or --permission microphone") }
         if ["record", "preview"].contains(command) && windowID == 0 && displayID == 0 { throw failure("An explicit window or display is required") }
         if fixtureScenario != "normal" && (command != "fixture" || !["clock-reorder", "frame-gaps", "frame-health", "capture-diagnostics", "zero-pts-stop",
-            "video-stream-error", "video-target-gone", "audio-stream-error", "audio-stream-lost", "commit-backlog"].contains(fixtureScenario)) { throw failure("Invalid synthetic fixture scenario") }
+            "video-stream-error", "video-target-gone", "audio-stream-error", "audio-stream-lost", "commit-backlog", "callback-silence"].contains(fixtureScenario)) { throw failure("Invalid synthetic fixture scenario") }
     }
 }
 
@@ -328,6 +328,13 @@ final class ArchiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     var pendingVideos = 0
     // Earlier segments are still committing; video frames are dropped as a gap.
     var videoBacklogged = false
+    // ScreenCaptureKit sends idle callbacks at about the frame rate even for
+    // static content. With a segment open and no callback for this long, the
+    // source has gone silent (for example a window moved off screen).
+    static let callbackSilenceSeconds = 1.0
+    var videoSilent = false
+    var silenceTimer: DispatchSourceTimer?
+    var frameDuration: CMTime { CMTime(value: 1, timescale: CMTimeScale(options.fps)) }
     // Stream liveness must remain separate from current frame availability:
     // suspended/blank callbacks may recover on the same stream.
     var videoLink = StreamLink.live
@@ -339,6 +346,7 @@ final class ArchiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         if !videoAvailable { return "unavailable" }
         if case .reconnecting = videoLink { return "reconnecting" }
         if videoBacklogged { return "commit-backlog" }
+        if videoSilent { return "no-callbacks" }
         if hasUsableVideo { return frameStatusName(frameState) }
         return frameState == SCFrameStatus.idle.rawValue ? "waiting-for-frame" : frameStatusName(frameState)
     }
@@ -350,6 +358,7 @@ final class ArchiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         case "blank": detail = "The \(options.targetName) is not providing a picture. Check the recording source."
         case "reconnecting": detail = "The capture stream for the \(options.targetName) stopped. Reconnecting to the same \(options.captureKind); the capture scope has not changed."
         case "commit-backlog": detail = "Video is paused while earlier video segments finish saving."
+        case "no-callbacks": detail = "The \(options.targetName) has stopped sending video, which happens when it is hidden, minimized or moved off screen. Keep it visible; the capture scope has not changed."
         case "unavailable", "stopped": detail = "The \(options.targetName) is unavailable."
         default: detail = "Waiting for a new video frame from the \(options.targetName)."
         }
@@ -458,6 +467,33 @@ final class ArchiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
             }
         }
         monitor?.resume()
+        startSilenceTimer()
+    }
+    func startSilenceTimer() {
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        silenceTimer = timer
+        timer.schedule(deadline: .now() + 0.25, repeating: 0.25)
+        timer.setEventHandler { [weak self] in self?.checkCallbackSilence() }
+        timer.resume()
+    }
+    // Finish the open segment one frame after its last frame instead of
+    // freezing that frame over an interval with no callbacks.
+    func checkCallbackSilence() {
+        guard !stopping, !paused, let segment = video, let last = lastReceivedHostPTS["video"],
+              CMTimeGetSeconds(CMTimeSubtract(CMClockGetTime(CMClockGetHostTimeClock()), last)) >= Self.callbackSilenceSeconds else { return }
+        let end = CMTimeAdd(segment.end, frameDuration)
+        videoSilent = true
+        if videoGapStart == nil { videoGapStart = end }
+        emit(["event": "gap", "source": "video", "reason": "callback-silence", "detail": videoWarning,
+              "lastCallbackHostPTS": ptsObject(last), "pts": ptsObject(end)])
+        finishVideo(segment, at: end); video = nil
+        lastPixels = nil
+    }
+    // A segment closed at a host time ends no later than one frame after its
+    // last frame: a stale frame is never stretched to that time.
+    func closeVideo(at time: CMTime) {
+        guard let segment = video else { return }
+        finishVideo(segment, at: CMTimeMinimum(time, CMTimeAdd(segment.end, frameDuration))); video = nil
     }
     func probeTarget() async throws -> CaptureTargetObservation {
         if fixtureMode {
@@ -606,6 +642,7 @@ final class ArchiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         try FileManager.default.createDirectory(at: directory.appendingPathComponent("control/results"), withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         installControls()
         emit(["event": "started", "fixture": true, "width": width, "height": height])
+        startSilenceTimer()
         let timer = DispatchSource.makeTimerSource(queue: queue)
         fixtureTimer = timer
         timer.schedule(deadline: .now(), repeating: 1.0 / Double(options.fps))
@@ -705,6 +742,9 @@ final class ArchiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
                         sentZeroPTSStop = true
                     }
                 // Simulate video callback loss without suppressing audio.
+                } else if self.options.fixtureScenario == "callback-silence" && ((elapsed >= 2 && elapsed < 5) || elapsed >= 7) {
+                    // No callbacks of any kind and no error: the selected
+                    // window moved off screen. Audio continues.
                 } else if !(self.options.fixtureScenario == "capture-diagnostics" && elapsed >= 5 && elapsed < 9) {
                     self.consume(sample!, type: .screen)
                 }
@@ -792,7 +832,7 @@ final class ArchiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         case "stop": stop()
         case "pause":
             paused = true
-            if let video = video { finishVideo(video, at: now); self.video = nil }
+            closeVideo(at: now)
             lastPixels = nil // Frames may change while all paused samples are discarded.
             for file in audio.values { try file.finish() }
             audio.removeAll()
@@ -845,6 +885,7 @@ final class ArchiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         guard !stopping else { return }
         let source = type == .screen ? "video" : (type == .audio ? "system" : "microphone")
         received[source, default: 0] += 1
+        if type == .screen { videoSilent = false }
         let receivedAt = CMClockGetTime(CMClockGetHostTimeClock())
         lastReceivedHostPTS[source] = receivedAt
         let time = CMSampleBufferGetPresentationTimeStamp(sample)
@@ -1050,7 +1091,7 @@ final class ArchiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         let now = CMClockGetTime(CMClockGetHostTimeClock())
         emit(["event": "gap", "source": "video", "reason": "stream-stopped", "detail": detail, "pts": ptsObject(now)])
         if videoGapStart == nil { videoGapStart = now }
-        if let video = video { finishVideo(video, at: now); self.video = nil }
+        closeVideo(at: now)
         lastPixels = nil
         let old = videoStream; videoStream = nil
         Task { try? await old?.stopCapture() }
@@ -1106,7 +1147,7 @@ final class ArchiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         videoLink = .lost; lastPixels = nil
         let now = CMClockGetTime(CMClockGetHostTimeClock())
         emit(["event": "gap", "source": "video", "reason": detail, "pts": ptsObject(now)])
-        if let video = video { finishVideo(video, at: now); self.video = nil }
+        closeVideo(at: now)
         let old = videoStream; videoStream = nil
         Task { try? await old?.stopCapture() }
         if audioLink == nil || audioLink == .lost { abort("No available audio source remains after losing the \(options.targetName)") }
@@ -1120,14 +1161,14 @@ final class ArchiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     func stop() {
         guard !stopping else { return }
         stopping = true
-        monitor?.cancel(); fixtureTimer?.cancel()
+        monitor?.cancel(); fixtureTimer?.cancel(); silenceTimer?.cancel()
         try? writeStatus()
         Task {
             do { try await videoStream?.stopCapture(); try await audioStream?.stopCapture() }
             catch { emit(["event": "warning", "detail": error.localizedDescription]) }
             queue.async {
                 let end = CMClockGetTime(CMClockGetHostTimeClock())
-                if let video = self.video { self.finishVideo(video, at: end); self.video = nil }
+                self.closeVideo(at: end)
                 do { for file in self.audio.values { try file.finish() } }
                 catch { self.hasError = true; emit(["event": "error", "detail": error.localizedDescription]) }
                 self.audio.removeAll()
