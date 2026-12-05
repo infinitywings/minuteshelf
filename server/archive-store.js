@@ -19,6 +19,8 @@ function statIfPresent(file) {
     throw error;
   }
 }
+const SIDECAR = /^(video|microphone|system)-\d{6}\.json$/;
+const stamp = stat => stat ? `${stat.ino}:${stat.size}:${stat.mtimeMs}` : '-';
 function isManifestError(error) { return ['MANIFEST_MISSING', 'MANIFEST_INVALID'].includes(error.code); }
 function jsonLines(file) {
   if (!fs.existsSync(file)) return [];
@@ -42,6 +44,7 @@ class ArchiveStore {
   constructor(dataDir) {
     this.root = path.join(dataDir, 'meetings');
     fs.mkdirSync(this.root, { recursive: true, mode: 0o700 });
+    this.cache = new Map();
   }
   dir(id) {
     if (!/^[a-z0-9-]{1,100}$/.test(id)) throw new Error('Invalid meeting ID');
@@ -87,23 +90,38 @@ class ArchiveStore {
       status: 'unavailable', archiveError: { code: error.code, message: error.message }, capture,
       segments: [], gaps: [], interruptedTail: [] };
   }
+  // Polling must not rescan an unchanged archive. The key is the stat of every
+  // manifest input; raw/ itself covers the sidecar set, because native commits
+  // each sidecar and segment by renaming it into raw/. A rebuild rereads only
+  // sidecars whose stat changed, so a live recording stays cheap and fresh.
   refresh(id) {
-    const manifest = this.manifest(id);
-    const previous = JSON.stringify(manifest);
     const raw = this.raw(id);
-    const events = jsonLines(path.join(raw, 'capture_events.jsonl'));
+    // Stat before reading, so a write during the rebuild changes the next key.
+    const inputs = [path.join(this.dir(id), 'manifest.json'), raw, ...['capture_events.jsonl', 'capture-status.json', 'timeline.json'].map(f => path.join(raw, f))];
     const status = this.status(id);
     const live = isLive(status);
-    const files = fs.readdirSync(raw);
-    const metadata = files.filter(f => /^(video|microphone|system)-\d{6}\.json$/.test(f)).map(f => readJSON(path.join(raw, f))).filter(Boolean);
+    const key = `${inputs.map(file => stamp(statIfPresent(file))).join('|')}|${live}`, cached = this.cache.get(id);
+    if (cached?.key === key) return JSON.parse(cached.json);
+    const manifest = this.manifest(id);
+    const previous = JSON.stringify(manifest);
+    const events = jsonLines(path.join(raw, 'capture_events.jsonl'));
+    // A file can disappear between listing and stat (native renames).
+    const stats = new Map(fs.readdirSync(raw).flatMap(f => { const stat = statIfPresent(path.join(raw, f)); return stat ? [[f, stat]] : []; }));
+    const files = [...stats.keys()], sidecars = new Map();
+    const metadata = files.filter(f => SIDECAR.test(f)).map(f => {
+      const version = stamp(stats.get(f)), known = cached?.sidecars.get(f);
+      const value = known?.version === version ? known.value : readJSON(path.join(raw, f));
+      sidecars.set(f, { version, value });
+      return value;
+    }).filter(Boolean);
     manifest.timeline = readJSON(path.join(raw, 'timeline.json'));
     manifest.segments = metadata.flatMap(m => {
       if (m.status !== 'complete') return [];
-      const stat = statIfPresent(path.join(raw, m.file));
+      const stat = stats.get(m.file) || statIfPresent(path.join(raw, m.file));
       return stat?.isFile() && stat.size > 0 ? [{ ...m, bytes: stat.size }] : [];
     });
     manifest.timeline = effectiveTimeline(manifest.timeline, manifest.segments, events);
-    manifest.interruptedTail = live ? [] : files.filter(f => /\.partial\.(mp4|wav)$/.test(f) && statIfPresent(path.join(raw, f)));
+    manifest.interruptedTail = live ? [] : files.filter(f => /\.partial\.(mp4|wav)$/.test(f));
     manifest.gaps = events.filter(e => ['gap', 'gap-end', 'error', 'warning', 'pause', 'resume', 'mic'].includes(e.event)
       || (e.event === 'frame-state' && !e.usable));
     manifest.bookmarks = events.filter(e => e.event === 'bookmark');
@@ -118,9 +136,11 @@ class ArchiveStore {
     const origin = manifest.timeline?.originPTS?.seconds;
     const end = stopped?.endPTS?.seconds ?? status?.clockPTS?.seconds;
     manifest.durationSeconds = Number.isFinite(origin) && Number.isFinite(end) ? Math.max(0, end - origin) : 0;
-    manifest.bytes = files.reduce((n, f) => { const stat = statIfPresent(path.join(raw, f)); return n + (stat?.isFile() ? stat.size : 0); }, 0);
-    // Polling and media requests refresh unchanged archives constantly. Write only real changes.
-    if (JSON.stringify(manifest) !== previous) this.save(manifest);
+    manifest.bytes = [...stats.values()].reduce((n, stat) => n + (stat.isFile() ? stat.size : 0), 0);
+    const json = JSON.stringify(manifest);
+    if (json !== previous) this.save(manifest);
+    // A starting manifest turns failed after 30 seconds with no file change.
+    this.cache.set(id, { key: manifest.status === 'starting' ? null : key, json, sidecars });
     return manifest;
   }
   list() {
@@ -146,13 +166,22 @@ class ArchiveStore {
       return [];
     });
   }
-  meeting(id) { return { manifest: this.refresh(id), notes: fs.readFileSync(path.join(this.dir(id), 'user_notes.md'), 'utf8') }; }
+  meeting(id) { return { manifest: this.refresh(id), notes: this.readNotes(id) }; }
+  readNotes(id) { return fs.readFileSync(path.join(this.dir(id), 'user_notes.md'), 'utf8'); }
   notes(id, value) { this.manifest(id); atomicWrite(path.join(this.dir(id), 'user_notes.md'), value); }
+  // Read-only, once per Range request: a raw segment is served only when its
+  // own sidecar commits it; a recovered one only when the manifest lists it.
   media(id, name) {
-    const manifest = this.refresh(id);
-    const segment = [...manifest.segments, ...(manifest.recovered || [])].find(s => s.file === name);
-    if (!segment || !/^(video|microphone|system)-\d{6}(?:-recovered)?\.(mp4|wav)$/.test(name)) throw Object.assign(new Error('Committed media not found'), { statusCode: 404 });
-    return path.join(segment.recovered ? path.join(this.dir(id), 'derived', 'recovery') : this.raw(id), name);
+    const missing = () => Object.assign(new Error('Committed media not found'), { statusCode: 404 });
+    const match = /^((?:video|microphone|system)-\d{6})(-recovered)?\.(?:mp4|wav)$/.exec(name);
+    if (!match) throw missing();
+    if (match[2]) {
+      if (!(this.manifest(id).recovered || []).some(s => s.file === name)) throw missing();
+      return path.join(this.dir(id), 'derived', 'recovery', name);
+    }
+    const file = path.join(this.raw(id), name), metadata = readJSON(path.join(this.raw(id), `${match[1]}.json`)), stat = statIfPresent(file);
+    if (metadata?.status !== 'complete' || metadata.file !== name || !stat?.isFile() || !stat.size) throw missing();
+    return file;
   }
 }
 

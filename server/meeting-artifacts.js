@@ -13,6 +13,10 @@ function relativeFile(root, relative) {
   if (!fs.realpathSync(file).startsWith(realRoot + path.sep) || !fs.statSync(file).isFile()) throw fail('The file is missing or outside this meeting archive.', 404);
   return file;
 }
+// Index files, control files and unfinished writes are never artifacts.
+function listed(relative) {
+  return relative !== 'artifacts.json' && !relative.startsWith('raw/control/') && !/(?:\.partial(?:\.|$)|\.tmp-|\.lock$)/.test(relative);
+}
 function safeName(name) {
   if (typeof name !== 'string' || !name || name.length > 500) throw fail('Provide a document filename.');
   const result = name.normalize('NFC').replace(/[\\/\x00-\x1f\x7f]/g, '_').replace(/^\.+/, '_').slice(0, 180);
@@ -89,7 +93,7 @@ class MeetingArtifacts {
         if (item.isSymbolicLink()) continue;
         const relative = prefix + item.name;
         if (item.isDirectory()) { if (relative !== 'raw/control') walk(path.join(directory, item.name), relative + '/'); continue; }
-        if (!item.isFile() || relative === 'artifacts.json' || /(?:\.partial(?:\.|$)|\.tmp-|\.lock$)/.test(relative)) continue;
+        if (!item.isFile() || !listed(relative)) continue;
         const stat = fs.statSync(path.join(directory, item.name));
         const kind = relative.startsWith('raw/') ? 'original' : relative.startsWith('context/') ? 'background'
           : relative.startsWith('outputs/') ? 'generated' : relative.startsWith('exports/') ? 'export' : 'metadata';
@@ -104,10 +108,20 @@ class MeetingArtifacts {
     const { folder, ...portable } = result; atomicWrite(path.join(root, 'artifacts.json'), JSON.stringify(portable, null, 2));
     return result;
   }
+  // Read-only, once per Range request: accept exactly what inventory() would
+  // list, without walking the folder or rewriting its index files.
   file(id, relative) {
-    const inventory = this.inventory(id);
-    if (!inventory.entries.some(e => e.path === relative)) throw fail('The archive file is not committed or registered.', 404);
-    return relativeFile(this.archives.dir(id), relative);
+    this.archives.manifest(id);
+    const root = this.archives.dir(id), missing = () => fail('The archive file is not committed or registered.', 404);
+    if (typeof relative !== 'string' || !listed(relative)) throw missing();
+    let file;
+    try { file = relativeFile(root, relative); } catch { throw missing(); }
+    let current = root;
+    for (const part of relative.split('/')) {
+      current = path.join(current, part);
+      if (fs.lstatSync(current).isSymbolicLink()) throw missing();
+    }
+    return file;
   }
 }
 module.exports = { MeetingArtifacts, relativeFile, safeName };

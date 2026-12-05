@@ -121,7 +121,7 @@ function createRecorderServer(options = {}) {
         }
         if (url.pathname === '/api/meetings' && req.method === 'GET') return json(res, 200, store.list().map(m => m.archiveError
           ? { ...m, projectId: projects.read().meetingProjects[m.id] || null, notesPreview: m.archiveError.message }
-          : { ...m, projectId: projects.assignment(m.id), notesPreview: store.meeting(m.id).notes.slice(0, 1000) }));
+          : { ...m, projectId: projects.assignment(m.id), notesPreview: store.readNotes(m.id).slice(0, 1000) }));
         if (url.pathname === '/api/trash' && req.method === 'GET') return json(res, 200, lifecycle.list());
         const restoreMatch = /^\/api\/trash\/([a-z0-9-]{1,100})\/restore$/.exec(url.pathname);
         if (restoreMatch && req.method === 'POST') { await body(req); return json(res, 200, lifecycle.restore(restoreMatch[1])); }

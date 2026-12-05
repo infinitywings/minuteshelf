@@ -154,3 +154,65 @@ test('HTTP blocks unauthenticated, hostile origins and hosts; media supports ran
   assert.equal((await request(port,`/api/meetings/${m.id}/media/video-000001.mp4`,{headers:{Cookie:cookie,Range:'bytes=100-200'}})).status,416);
   assert.equal((await request(port,'/mcp',{headers:{Cookie:cookie}})).status,404);
 });
+function snapshot(directory) {
+  const result = {};
+  const walk = (folder, prefix = '') => { for (const item of fs.readdirSync(folder, { withFileTypes: true })) {
+    const full = path.join(folder, item.name), stat = fs.lstatSync(full);
+    if (item.isDirectory()) walk(full, prefix + item.name + '/'); else result[prefix + item.name] = `${stat.ino}:${stat.size}:${stat.mtimeMs}`;
+  } };
+  walk(directory); return result;
+}
+test('serving a media segment or an artifact range never writes into the meeting folder', async t => {
+  const { root, store, manifest: m } = fixture(t), raw = store.raw(m.id);
+  fs.writeFileSync(path.join(raw, 'video-000001.mp4'), '0123456789');
+  atomicWrite(path.join(raw, 'video-000001.json'), JSON.stringify({ kind: 'video', file: 'video-000001.mp4', status: 'complete', startPTS: { seconds: 100 }, endPTS: { seconds: 110 } }));
+  fs.writeFileSync(path.join(raw, 'capture_events.jsonl'), JSON.stringify({ event: 'stopped', clean: true }) + '\n');
+  fs.mkdirSync(path.join(store.dir(m.id), 'exports', 'run'), { recursive: true });
+  fs.writeFileSync(path.join(store.dir(m.id), 'exports', 'run', 'meeting.mp4'), 'export bytes');
+  const runtime = createRecorderServer({ dataDir: root, config: defaults, store, token: 'read-only' });
+  await new Promise(resolve => runtime.server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => runtime.server.close(resolve)));
+  const port = runtime.server.address().port, headers = { Authorization: 'Bearer read-only', Range: 'bytes=0-3' };
+  store.refresh(m.id); runtime.artifacts.inventory(m.id);
+  const before = snapshot(store.dir(m.id));
+  const media = await request(port, `/api/meetings/${m.id}/media/video-000001.mp4`, { headers });
+  const artifact = await request(port, `/api/meetings/${m.id}/artifact?path=${encodeURIComponent('exports/run/meeting.mp4')}&inline=1`, { headers });
+  assert.equal(media.status, 206); assert.equal(media.body.toString(), '0123');
+  assert.equal(artifact.status, 206); assert.equal(artifact.body.toString(), 'expo');
+  assert.deepEqual(snapshot(store.dir(m.id)), before);
+});
+test('the meeting list reuses unchanged manifests and still shows new segments and live status', async t => {
+  const { root, store, manifest: m } = fixture(t), raw = store.raw(m.id);
+  const commit = n => {
+    const name = `video-${String(n).padStart(6, '0')}`;
+    fs.writeFileSync(path.join(raw, `${name}.mp4`), 'video');
+    atomicWrite(path.join(raw, `${name}.json`), JSON.stringify({ kind: 'video', file: `${name}.mp4`, status: 'complete', startPTS: { seconds: 100 + n }, endPTS: { seconds: 101 + n } }));
+  };
+  for (let n = 1; n <= 5; n++) commit(n);
+  atomicWrite(path.join(raw, 'timeline.json'), JSON.stringify({ originPTS: { seconds: 100 } }));
+  const runtime = createRecorderServer({ dataDir: root, config: defaults, store, token: 'list' });
+  await new Promise(resolve => runtime.server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => runtime.server.close(resolve)));
+  const port = runtime.server.address().port, headers = { Authorization: 'Bearer list' };
+  const list = async () => JSON.parse((await request(port, '/api/meetings', { headers })).body)[0];
+  const original = fs.readFileSync; let sidecarReads = 0;
+  t.mock.method(fs, 'readFileSync', function (file, ...args) {
+    if (/(?:video|microphone|system)-\d{6}\.json$/.test(String(file))) sidecarReads++;
+    return original.call(fs, file, ...args);
+  });
+  atomicWrite(path.join(raw, 'capture-status.json'), JSON.stringify({ state: 'recording', pid: process.pid, updatedAt: new Date().toISOString(), clockPTS: { seconds: 130 } }));
+  let meeting = await list();
+  assert.equal(meeting.status, 'recording'); assert.equal(meeting.durationSeconds, 30); assert.equal(meeting.segments.length, 5);
+  assert.equal(sidecarReads, 5, 'one list request reads each sidecar once');
+  atomicWrite(path.join(raw, 'capture-status.json'), JSON.stringify({ state: 'recording', pid: process.pid, updatedAt: new Date().toISOString(), clockPTS: { seconds: 131 } }));
+  assert.equal((await list()).durationSeconds, 31, 'a live heartbeat is never served from a stale cache');
+  fs.writeFileSync(path.join(raw, 'capture_events.jsonl'), JSON.stringify({ event: 'stopped', clean: true, endPTS: { seconds: 140 } }) + '\n');
+  atomicWrite(path.join(raw, 'capture-status.json'), JSON.stringify({ state: 'recorded', pid: process.pid, updatedAt: new Date().toISOString() }));
+  meeting = await list(); assert.equal(meeting.status, 'recorded'); assert.equal(meeting.durationSeconds, 40);
+  await list(); sidecarReads = 0;
+  for (let i = 0; i < 3; i++) assert.equal((await list()).segments.length, 5);
+  assert.equal(sidecarReads, 0, 'an unchanged meeting is not rescanned');
+  commit(6);
+  assert.equal((await list()).segments.length, 6);
+  assert.equal(JSON.parse((await request(port, `/api/meetings/${m.id}`, { headers })).body).manifest.segments.length, 6);
+});

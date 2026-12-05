@@ -95,6 +95,7 @@
 !/test/permissions.test.js
 !/test/standalone-validation.test.mjs
 !/test/ui.test.js
+!/tools/bench-archive.mjs
 !/tools/build-app.mjs
 !/tools/build-icons.mjs
 !/tools/build-native.mjs
