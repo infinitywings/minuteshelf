@@ -99,6 +99,7 @@ function createRecorderServer(options = {}) {
         }
         if (url.pathname === '/api/analysis/runtime-install' && req.method === 'GET') return json(res, 200, {
           installation: analysis.install?.state || null,
+          speech: analysis.speechStatus(),
           busy: Boolean(analysis.worker || analysis.queue.length || analysis.install?.running || exports.active().length),
           recording: Boolean(store.active().length)
         });

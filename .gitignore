@@ -141,3 +141,6 @@
 !/native/LocalSpeech-Info.plist
 !/test/LocalSpeechCoreTests.swift
 !/tools/test-local-speech.mjs
+!/server/local-speech.js
+!/tools/local-speech-model.lock.json
+!/test/local-speech.test.js

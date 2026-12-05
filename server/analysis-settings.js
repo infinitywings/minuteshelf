@@ -6,7 +6,7 @@ const { spawn } = require('node:child_process');
 const { endpointURL, isLoopbackHost } = require('./analysis-providers');
 const fail = message => Object.assign(new Error(message), { statusCode: 400 });
 const providers = {
-  transcription: ['disabled', 'local-qwen', 'local-mimo', 'local-whisper', 'stt-api', 'imported-transcript'],
+  transcription: ['disabled', 'local-qwen-ane', 'local-qwen', 'local-mimo', 'local-whisper', 'stt-api', 'imported-transcript'],
   vision: ['disabled', 'chatgpt-plan', 'openai-compatible', 'anthropic-api', 'claude-agent-sdk', 'local-service'],
   summary: ['disabled', 'chatgpt-plan', 'openai-compatible', 'anthropic-api', 'claude-agent-sdk', 'local-service']
 };
@@ -32,7 +32,7 @@ function validateSettings(input) {
     else if (config.provider === 'anthropic-api') auth = ['api-key'];
     else if (['stt-api', 'openai-compatible', 'local-service'].includes(config.provider)) auth = ['none', 'api-key'];
     if (!auth.includes(config.authentication)) throw fail(`The selected authentication is unsupported for ${task}. Save its settings again.`);
-    if (['disabled', 'local-qwen', 'local-mimo', 'local-whisper', 'imported-transcript', 'chatgpt-plan', 'claude-agent-sdk'].includes(config.provider)) {
+    if (['disabled', 'local-qwen-ane', 'local-qwen', 'local-mimo', 'local-whisper', 'imported-transcript', 'chatgpt-plan', 'claude-agent-sdk'].includes(config.provider)) {
       if (config.endpoint) throw fail(`${task}: this provider does not use an endpoint.`);
     } else { endpointURL(config.endpoint, config.provider === 'stt-api' ? 'openai-compatible' : config.provider); }
     if (!['disabled', 'imported-transcript'].includes(config.provider) && !config.model) throw fail(`Select a ${task} model.`);

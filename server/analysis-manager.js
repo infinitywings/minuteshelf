@@ -34,7 +34,8 @@ function transcriptSegments(value, durationMs) {
     return { id: `t${String(index + 1).padStart(6, '0')}`, source: ['system', 'microphone'].includes(s.source) ? s.source : 'imported', startMs, endMs, text,
       speaker: null, language: cleanText(s.language, 100) || null, timingAccuracy: cleanText(s.timingAccuracy || s.timing, 100) || 'ASR-estimated',
       model: cleanText(s.model, 1024) || null, modelRevision: cleanText(s.modelRevision, 200) || null,
-      audioPath: cleanText(s.audioPath, 2048) || null, speakerCluster: cleanText(s.speakerCluster, 200) || null };
+      audioPath: cleanText(s.audioPath, 2048) || null, speakerCluster: cleanText(s.speakerCluster, 200) || null,
+      ...(s.reviewRequired === true ? { reviewRequired: true, reviewReason: cleanText(s.reviewReason, 1000) || 'Check the original audio.' } : {}) };
   });
 }
 function normalizeSummary(raw, evidence, warnings = []) {
@@ -311,6 +312,12 @@ class AnalysisManager {
     const directory = path.join(this.store.dir(id), 'outputs', runId);
     return { job, summary: readJSON(path.join(directory, 'summary.json')), transcript: readJSON(path.join(directory, 'transcript.json'))?.segments || [],
       evidence: readJSON(path.join(directory, 'evidence.json'), []), visual: readJSON(path.join(directory, 'visual.json')) };
+  }
+  speechStatus() {
+    try {
+      const config = this.settings().tasks.transcription;
+      return ['local-qwen-ane', 'local-qwen', 'local-mimo'].includes(config.provider) ? { provider: config.provider, ...this.dependencies.localASRStatus({ config, dataDirectory: this.dataDirectory }) } : null;
+    } catch { return null; }
   }
   installRuntime() {
     if (this.stopping || this.worker || this.queue.length || this.store.active().length || this.exports?.active().length || this.install?.running) throw fail('Wait until recording, export, or analysis finishes before installing a speech model.', 409);

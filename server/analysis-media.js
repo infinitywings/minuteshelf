@@ -5,6 +5,7 @@ const os = require('node:os');
 const crypto = require('node:crypto');
 const { spawn } = require('node:child_process');
 const { atomicWrite, readJSON } = require('./archive-store');
+const localSpeech = require('./local-speech');
 
 const MODEL_SPECS = Object.freeze({
   'local-qwen': { repo: 'mlx-community/Qwen3-ASR-1.7B-4bit', revision: '78a389c776a5483b2d0d4ea5494e11012e0d6159', directory: 'Qwen3-ASR-1.7B-4bit' },
@@ -92,6 +93,7 @@ function modelLocation(config, root) {
   return { path: path.join(root, 'models', spec.directory), model: selected, revision: spec.revision, spec };
 }
 function localASRStatus({ config, dataDirectory }) {
+  if (config.provider === localSpeech.PROVIDER) return localSpeech.localSpeechStatus({ dataDirectory });
   if (!MODEL_SPECS[config.provider]) return { ready: false, supported: false, reason: 'Select Local Qwen or Local MiMo for automatic setup.' };
   const root = runtimeRoot(dataDirectory), location = modelLocation(config, root), runtime = readJSON(path.join(root, 'runtime.json'));
   const installed = readJSON(path.join(location.path, 'meeting-archive-model.json'));
@@ -124,7 +126,7 @@ async function setupLocalASR({ config, dataDirectory, signal, onProgress }) {
   }
   return localASRStatus({ config, dataDirectory });
 }
-async function transcribeLocal({ config, audio, runDirectory, signal, dataDirectory }) {
+async function transcribeLocal({ config, audio, runDirectory, signal, dataDirectory, speechHelper }) {
   const output = fs.realpathSync(runDirectory), root = runtimeRoot(dataDirectory);
   for (const chunk of audio) {
     inside(output, chunk.path);
@@ -132,6 +134,8 @@ async function transcribeLocal({ config, audio, runDirectory, signal, dataDirect
   }
   if (!audio.length) return { segments: [], uncertainties: ['No audio was recorded.'], model: config.model };
   if (config.provider === 'local-whisper') return transcribeWhisper({ config, audio, runDirectory: output, signal, dataDirectory });
+  if (config.provider === localSpeech.PROVIDER) return localSpeech.transcribe({ config, audio, runDirectory: output, signal, dataDirectory, run,
+    environment: environment(localSpeech.speechRoot(dataDirectory)), binary: speechHelper });
   if (!localASRStatus({ config, dataDirectory }).ready) throw error('The local STT runtime or selected model is not installed. Use Install Local STT in Analysis settings, then retry.');
   const location = modelLocation(config, root), requestFile = path.join(output, 'asr-request.json');
   atomicWrite(requestFile, JSON.stringify({ provider: config.provider, model: location.model, modelPath: location.path, revision: location.revision, runDirectory: output, audio, attemptID: crypto.randomUUID() }));
