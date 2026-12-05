@@ -67,7 +67,60 @@ import WebKit
         try check(!refreshed.contains(where: { $0.key == "project-note:project:note-9" }), "Reassignment must remove the old child row")
         try check(refreshed.contains(where: { $0.key == "project-note:other:note-9" }), "Reassignment must add the new child row")
         try check(refreshed.first(where: { $0.key == "project-note:project:note-0" })?.title == "Renamed note", "Polling must update child titles without changing stable IDs")
+        try pictureLossNotifications()
         print("MeetingArchiveShellTests: \(checks) checks passed (no UI, permissions, or user data opened).")
+    }
+
+    final class FakeNotifier: RecordingNotifier {
+        var authorizationRequests = 0
+        var posted: [(identifier: String, title: String, body: String)] = []
+        func requestAuthorization() { authorizationRequests += 1 }
+        func post(identifier: String, title: String, body: String) { posted.append((identifier, title, body)) }
+    }
+    // Picture loss is reported from api/status as the app polls it, so it works
+    // with the window hidden. No real notification or permission is requested.
+    @MainActor static func pictureLossNotifications() throws {
+        func active(_ status: String = "recording", id: String = "meeting-1", missing: Double? = nil, audio: Bool = true) -> [String: Any] {
+            var capture: [String: Any] = ["state": status, "audioSources": audio ? ["microphone": ["state": "live"]] : [:]]
+            if let missing { capture["pictureMissingSeconds"] = missing }
+            return ["id": id, "title": "Weekly sync", "status": status, "capture": capture]
+        }
+        let start = Date(timeIntervalSince1970: 1_000_000)
+        let notifier = FakeNotifier()
+        let attention = RecordingAttention(notifier: notifier)
+        // A recording already running at launch never asks for permission.
+        attention.observe(active: [active()], at: start)
+        try check(notifier.authorizationRequests == 0, "Launch must not request notification permission")
+        attention.observe(active: [], at: start.addingTimeInterval(1))
+        attention.observe(active: [active("starting", id: "meeting-2")], at: start.addingTimeInterval(2))
+        try check(notifier.authorizationRequests == 1, "Starting a recording requests notification permission")
+        attention.observe(active: [active(id: "meeting-2", missing: 4)], at: start.addingTimeInterval(4))
+        try check(notifier.posted.isEmpty, "A short picture loss does not notify")
+        attention.observe(active: [active(id: "meeting-2", missing: 10.5)], at: start.addingTimeInterval(11))
+        try check(notifier.posted.count == 1, "About 10 seconds without picture notifies once")
+        try check(notifier.posted.last?.title == "Meeting picture is not being recorded", "The notification names the problem")
+        try check(notifier.posted.last?.body.contains("Audio continues to record") == true, "The notification says audio continues")
+        try check(notifier.posted.last?.body.contains("Weekly sync") == true, "The notification names the meeting")
+        attention.observe(active: [active(id: "meeting-2", missing: 30)], at: start.addingTimeInterval(31))
+        try check(notifier.posted.count == 1, "A continuing loss is not repeated")
+        attention.observe(active: [active("paused", id: "meeting-2")], at: start.addingTimeInterval(32))
+        try check(notifier.posted.count == 1, "Pausing is not reported as the picture returning")
+        attention.observe(active: [active(id: "meeting-2")], at: start.addingTimeInterval(33))
+        try check(notifier.posted.count == 2 && notifier.posted.last?.title == "Meeting picture is recording again", "Returning picture notifies")
+        try check(notifier.posted.map(\.identifier) == ["picture-meeting-2", "picture-meeting-2"], "Both notices share one identifier per recording")
+        // A flapping source: a second loss within two minutes stays quiet
+        // until the interval has passed and the picture is still missing.
+        attention.observe(active: [active(id: "meeting-2", missing: 12)], at: start.addingTimeInterval(45))
+        attention.observe(active: [active(id: "meeting-2")], at: start.addingTimeInterval(46))
+        attention.observe(active: [active(id: "meeting-2", missing: 12)], at: start.addingTimeInterval(60))
+        try check(notifier.posted.count == 2, "A flapping source cannot spam notifications")
+        attention.observe(active: [active(id: "meeting-2", missing: 140)], at: start.addingTimeInterval(140))
+        try check(notifier.posted.count == 3 && notifier.posted.last?.title == "Meeting picture is not being recorded", "A loss that persists past the interval is reported")
+        attention.observe(active: [], at: start.addingTimeInterval(150))
+        try check(notifier.posted.count == 3, "Stopping the recording sends no further notices")
+        let videoOnly = FakeNotifier(), quiet = RecordingAttention(notifier: videoOnly)
+        quiet.observe(active: [active(missing: 11, audio: false)], at: start)
+        try check(videoOnly.posted.first?.body.contains("No audio source is recording") == true, "Video-only recordings never claim audio continues")
     }
 
     @MainActor static func settingsLifecycle() async throws {

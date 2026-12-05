@@ -285,10 +285,11 @@ final class ArchiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     let directory: URL
     let queue = DispatchQueue(label: "meeting.archive.media")
     let controlQueue = DispatchQueue(label: "meeting.archive.control")
-    // Guards the five fields below, shared by the media and control queues.
+    // Guards the six fields below, shared by the media and control queues.
     let controlLock = NSLock()
     var latestStatus: [String: Any] = [:]
     var statusRefreshedAt: CMTime?
+    var pictureLostAt: CMTime?
     var statusRequested = false
     var stopWatchdogArmed = false
     var finalStatusWritten = false
@@ -883,9 +884,16 @@ final class ArchiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         guard !finalStatusWritten, !latestStatus.isEmpty else { return }
         var status = latestStatus
         status["updatedAt"] = ISO8601DateFormatter().string(from: Date())
+        let now = CMClockGetTime(CMClockGetHostTimeClock())
+        // How long usable picture has been missing during recording; the app
+        // notifies the user from this. A blocked media queue records nothing.
+        var missing = pictureLostAt.map { CMTimeGetSeconds(CMTimeSubtract(now, $0)) }
         if let refreshed = statusRefreshedAt {
-            status["mediaQueueAgeSeconds"] = CMTimeGetSeconds(CMTimeSubtract(CMClockGetTime(CMClockGetHostTimeClock()), refreshed))
+            let age = CMTimeGetSeconds(CMTimeSubtract(now, refreshed))
+            status["mediaQueueAgeSeconds"] = age
+            if age > 2 && status["state"] as? String == "recording" { missing = max(missing ?? 0, age) }
         }
+        if let missing = missing { status["pictureMissingSeconds"] = missing }
         try atomicJSON(status, at: directory.appendingPathComponent("capture-status.json"))
     }
     func updateStatus() throws {
@@ -901,7 +909,13 @@ final class ArchiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
             "diagnostics": diagnosticSnapshot(reason: "status"),
             "lastWrittenPTS": lastWrittenPTS.mapValues { ptsObject($0) },
             "originPTS": origin.map { ptsObject($0) } ?? [:], "clockPTS": ptsObject(CMClockGetTime(CMClockGetHostTimeClock()))]
-        controlLock.lock(); latestStatus = status; statusRefreshedAt = CMClockGetTime(CMClockGetHostTimeClock()); controlLock.unlock()
+        let now = CMClockGetTime(CMClockGetHostTimeClock())
+        let missing = hasStarted && !paused && !stopping && !hasUsableVideo
+        controlLock.lock()
+        latestStatus = status; statusRefreshedAt = now
+        // The video gap start is on the host clock; otherwise count from now.
+        pictureLostAt = missing ? (pictureLostAt ?? videoGapStart ?? now) : nil
+        controlLock.unlock()
         persistDiagnostics(reason: "periodic")
         let attrs = try FileManager.default.attributesOfFileSystem(forPath: directory.path)
         let free = (attrs[.systemFreeSize] as? NSNumber)?.int64Value ?? Int64.max

@@ -220,6 +220,11 @@ try {
     assert(silent, 'status reports that the selected source stopped sending video');
     assert.equal(silent.videoAvailable, false);
     assert.match(silent.videoWarning, /stopped sending video/);
+    // The app notifies when this reaches about 10 s.
+    const missing = run.statuses.filter(status => Number.isFinite(status.pictureMissingSeconds));
+    assert(missing.some(status => status.pictureMissingSeconds >= 1.5), 'status reports how long usable picture has been missing');
+    const recovered = run.statuses.find(status => status.videoState === 'complete' && Date.parse(status.updatedAt) > Date.parse(silent.updatedAt));
+    assert(recovered && recovered.pictureMissingSeconds === undefined, 'picture loss clears when frames return');
     assertAudioContinuous(run, 'callback-silence');
     report.checks.callbackSilenceIsAGap = { passed: true, gapSeconds: gapEnd.pts.seconds - gap.pts.seconds,
       lastVideoEnd: last.endPTS.seconds - run.origin, stopAt: run.final.endPTS.seconds - run.origin };
@@ -242,6 +247,7 @@ try {
       const later = read(statusFile);
       assert(Date.parse(later.updatedAt) > Date.parse(blocked.updatedAt), `${how}: the heartbeat runs while the media queue is blocked`);
       assert(later.mediaQueueAgeSeconds > 2, `${how}: status reports how long the media queue has been unresponsive`);
+      assert(later.pictureMissingSeconds > 2, `${how}: a blocked media queue counts as missing picture`);
       const stopAt = Date.now();
       if (how === 'control') {
         const name = `${crypto.randomUUID()}.json`, command = path.join(raw, 'control', 'inbox', name);
