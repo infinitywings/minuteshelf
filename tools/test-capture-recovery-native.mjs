@@ -221,8 +221,10 @@ try {
     assert.equal(silent.videoAvailable, false);
     assert.match(silent.videoWarning, /stopped sending video/);
     // The app notifies when this reaches about 10 s.
-    const missing = run.statuses.filter(status => Number.isFinite(status.pictureMissingSeconds));
-    assert(missing.some(status => status.pictureMissingSeconds >= 1.5), 'status reports how long usable picture has been missing');
+    // Silence is detected one second after the last frame, and the loss is
+    // counted from the gap start, not from detection.
+    assert(run.statuses.filter(status => status.videoState === 'no-callbacks').every(status => status.pictureMissingSeconds >= 0.9),
+      'status reports how long usable picture has been missing');
     const recovered = run.statuses.find(status => status.videoState === 'complete' && Date.parse(status.updatedAt) > Date.parse(silent.updatedAt));
     assert(recovered && recovered.pictureMissingSeconds === undefined, 'picture loss clears when frames return');
     assertAudioContinuous(run, 'callback-silence');
