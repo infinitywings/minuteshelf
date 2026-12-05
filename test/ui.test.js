@@ -105,7 +105,8 @@ test('first playback preparation is deduplicated, visibly pending, and never aut
     if (options.method === 'POST') state = 'preparing';
     return {status:state,progress:.4,path:'exports/cache/recording.m4a'};
   }});
-  sessionPlaybackMeeting(ui);
+  // Without a picture there is nothing to play until the audio is ready.
+  sessionPlaybackMeeting(ui, { videoRanges:[] });
   await Promise.all([ui.run('ensureMeetingPlayback(true)'),ui.run('ensureMeetingPlayback(true)')]);
   assert.deepEqual(calls,['GET','POST']); assert.equal(ui.get('play-session').disabled,true);
   assert.match(ui.get('playback-state').textContent,/Preparing continuous meeting audio/);
@@ -113,10 +114,10 @@ test('first playback preparation is deduplicated, visibly pending, and never aut
   assert.equal(ui.get('play-session').disabled,false); assert.equal(ui.get('meeting-audio').playCount,0);
 });
 
-test('playback polling preserves the disabled transport until audio preparation is ready', async () => {
+test('without a picture, playback polling preserves the disabled transport until audio preparation is ready', async () => {
   let state = 'preparing';
   const ui = harness(undefined, { playback: () => ({ status:state, path:'exports/cache/recording.m4a' }) });
-  sessionPlaybackMeeting(ui);
+  sessionPlaybackMeeting(ui, { videoRanges:[] });
   await ui.run('ensureMeetingPlayback(true)');
   for (let i = 0; i < 4; i++) {
     ui.advance(150); await ui.run('updateSessionPlayback()');
@@ -1343,4 +1344,68 @@ test('live audio meters report per-source liveness instead of a stale level', ()
   const rows = ui.get('gaps').children.map(row => row.textContent);
   assert.match(rows[1], /Audio restored/);
   assert.match(rows[2], /Video restored/);
+});
+
+test('while meeting audio prepares or fails, the picture plays without audio and Retry and Cancel are offered', async () => {
+  const requests = []; let state = { status:'preparing', jobId:'job-1', progress:.037 };
+  const ui = harness((url, options) => { requests.push([options.method || 'GET', url, options.body]); return { status:'cancelled' }; }, { playback:(url, options) => {
+    requests.push([options.method || 'GET', url, options.body]);
+    if (options.method === 'POST') state = { status:'preparing', jobId:'job-2', progress:0 };
+    return state;
+  } });
+  sessionPlaybackMeeting(ui);
+  await ui.run('ensureMeetingPlayback(true)');
+  assert.equal(ui.get('play-session').disabled, false, 'The picture is playable while audio prepares');
+  assert.equal(ui.get('playback-prepare').hidden, false); assert.equal(ui.get('playback-prepare').textContent, 'Retry preparation');
+  assert.equal(ui.get('playback-cancel').hidden, false);
+  assert.match(ui.get('playback-state').textContent, /4%.*picture without audio/);
+  await ui.get('play-session').click(); ui.advance(2500); await ui.run('updateSessionPlayback()');
+  assert.equal(Number(ui.get('timeline').value), 2.5, 'The session clock runs without audio');
+  assert.equal(ui.get('video').src, '/api/meetings/session/media/video-1.mp4'); assert(ui.get('video').playCount > 0);
+  assert.equal(ui.get('meeting-audio').playCount, 0);
+  ui.run('pauseRawPlayback()');
+  requests.length = 0; await ui.get('playback-cancel').click();
+  assert.deepEqual(requests[0].slice(0, 2), ['POST', '/api/meetings/session/export-cancel/job-1']);
+  requests.length = 0; await ui.get('playback-prepare').click();
+  assert.deepEqual(requests[0], ['POST', '/api/meetings/session/playback', JSON.stringify({ retry:true })]);
+  ui.run("applyPlaybackState({status:'failed',error:'Stopped after 5 minutes without progress.'})");
+  assert.equal(ui.get('play-session').disabled, false); assert.equal(ui.get('playback-prepare').hidden, false);
+  assert.equal(ui.get('playback-cancel').hidden, true);
+  state = { status:'failed', error:'Stopped after 5 minutes without progress.' }; requests.length = 0;
+  await ui.get('play-session').click();
+  assert(!requests.some(([method]) => method === 'POST'), 'Play never restarts a failed preparation; Retry does');
+  assert.equal(ui.get('meeting-audio').playCount, 0);
+});
+
+test('audio that becomes ready during picture-only playback takes over from the same position', async () => {
+  let state = { status:'preparing', jobId:'job-1', progress:.5 };
+  const ui = harness(undefined, { playback:() => state }); sessionPlaybackMeeting(ui);
+  await ui.run('ensureMeetingPlayback(true)');
+  await ui.get('play-session').click(); ui.advance(3000); await ui.run('updateSessionPlayback()');
+  state = { status:'ready', path:'exports/cache/recording.m4a' }; await ui.run('ensureMeetingPlayback(false)');
+  assert.equal(ui.run('rawPlaying'), false, 'Preparation finishing never autoplays audio');
+  assert.equal(ui.get('meeting-audio').playCount, 0);
+  await ui.get('play-session').click();
+  assert.equal(ui.get('meeting-audio').currentTime, 3); assert.equal(ui.get('meeting-audio').playCount, 1);
+});
+
+test('a running export offers Cancel', async () => {
+  const requests = [];
+  const ui = harness((url, options) => { requests.push([options.method || 'GET', url]); return {}; });
+  ui.load(meeting('m1'));
+  ui.run(`artifactState = { entries:[], exports:[] }; renderExports([{ id:'job-9', status:'processing', progress:.2, createdAt:'2026-10-04T12:00:00Z' }])`);
+  assert.equal(ui.get('export-cancel').hidden, false);
+  await ui.get('export-cancel').click();
+  assert.deepEqual(requests[0], ['POST', '/api/meetings/m1/export-cancel/job-9']);
+  ui.run(`renderExports([{ id:'job-9', status:'cancelled', createdAt:'2026-10-04T12:00:00Z' }])`);
+  assert.equal(ui.get('export-cancel').hidden, true); assert.match(ui.get('export-state').textContent, /cancelled/);
+});
+
+test('a preparation waiting behind another job says so and can still be cancelled', async () => {
+  const ui = harness(undefined, { playback:() => ({ status:'preparing', queued:true, jobId:'job-3', progress:0 }) });
+  sessionPlaybackMeeting(ui); await ui.run('ensureMeetingPlayback(true)');
+  assert.match(ui.get('playback-state').textContent, /Waiting for another export or playback preparation to finish/);
+  assert.equal(ui.get('playback-cancel').hidden, false); assert.equal(ui.get('play-session').disabled, false);
+  ui.run(`artifactState = { entries:[], exports:[] }; renderExports([{ id:'job-4', status:'queued', createdAt:'2026-10-04T12:00:00Z' }])`);
+  assert.match(ui.get('export-state').textContent, /Waiting for another job to finish/);
 });

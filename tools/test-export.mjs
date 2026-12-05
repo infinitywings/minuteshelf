@@ -18,11 +18,94 @@ const root = path.dirname(path.dirname(fileURLToPath(import.meta.url))), data = 
 const exportBinary = process.env.MEETING_EXPORT_TEST_BINARY || path.join(root, '.build', 'archive-export');
 const archives = new ArchiveStore(data), projects = new ProjectStore(data, archives), artifacts = new MeetingArtifacts(archives, projects);
 const exports = new MediaExports(archives, artifacts, { binary: exportBinary }), manager = new SessionManager(archives, defaults);
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+// Resolves to 'timeout' without keeping the process alive after the race.
+const deadline = ms => new Promise(resolve => setTimeout(() => resolve('timeout'), ms).unref());
+const hash = file => crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+// Regression for the playback hang: AVFoundation deadlocked when many short
+// audio edits sat at nanosecond times off the sample grid. Build that input
+// shape directly: many files per source placed with sub-sample jitter, a
+// source whose format changes between files, a pause and a trailing gap.
+function wav(file, rate, channels, frames, amplitude, hertz) {
+  const data = Buffer.alloc(frames * channels * 2);
+  for (let i = 0; i < frames; i++) for (let c = 0; c < channels; c++) data.writeInt16LE(Math.round(Math.sin(2 * Math.PI * hertz * i / rate) * amplitude * 32767), (i * channels + c) * 2);
+  const header = Buffer.alloc(44);
+  header.write('RIFF', 0); header.writeUInt32LE(36 + data.length, 4); header.write('WAVEfmt ', 8); header.writeUInt32LE(16, 16);
+  header.writeUInt16LE(1, 20); header.writeUInt16LE(channels, 22); header.writeUInt32LE(rate, 24); header.writeUInt32LE(rate * channels * 2, 28);
+  header.writeUInt16LE(channels * 2, 32); header.writeUInt16LE(16, 34); header.write('data', 36); header.writeUInt32LE(data.length, 40);
+  fs.writeFileSync(file, Buffer.concat([header, data]));
+}
+async function fragmentedAudioRegression() {
+  const meeting = path.join(data, 'meetings', 'fragmented-audio-fixture'), raw = path.join(meeting, 'raw'), jobId = crypto.randomUUID(), job = path.join(meeting, 'exports', jobId);
+  fs.mkdirSync(raw, { recursive: true }); fs.mkdirSync(job, { recursive: true });
+  // Real recordings commit one ~10 s file per source and place each at its
+  // own PTS. The old composition hung on this shape about 70 s in: the
+  // microphone starts 0.16 sample off the grid and files have odd lengths;
+  // system files alternate +-42 ns of jitter.
+  const files = 14, pauseAfter = 10, pauseSeconds = 2, trailingSeconds = 3, audio = [];
+  for (const source of ['microphone', 'system']) {
+    let start = source === 'microphone' ? 0.15 + 0.16 / 48000 : 0;
+    for (let index = 0; index < files; index++) {
+      if (index === pauseAfter) start += pauseSeconds;
+      // After the pause the microphone switches from 48 kHz to 24 kHz mono.
+      const [rate, channels] = source === 'system' ? [48000, 2] : index < pauseAfter ? [48000, 1] : [24000, 1];
+      const frames = source === 'system' ? 10 * rate : Math.round(480256 * rate / 48000);
+      const jitter = source === 'system' && index > 0 ? (index % 2 ? 42e-9 : -42e-9) : 0;
+      const name = `${source}-${String(index + 1).padStart(6, '0')}.wav`;
+      // Distinct tones per source, so mixing can never cancel them out.
+      wav(path.join(raw, name), rate, channels, frames, 0.2, source === 'system' ? 660 : 440);
+      audio.push({ path: `raw/${name}`, source, sampleRate: rate, spans: [{ startSeconds: start + jitter, frameOffset: 0, frames }] });
+      start += frames / rate;
+    }
+  }
+  const pause = audio.find(a => a.path === `raw/system-${String(pauseAfter + 1).padStart(6, '0')}.wav`).spans[0].startSeconds - pauseSeconds;
+  const durationSeconds = Math.max(...audio.map(a => a.spans[0].startSeconds + a.spans[0].frames / a.sampleRate)) + trailingSeconds;
+  const audioEnd = Math.max(...audio.flatMap(a => a.spans.map(s => s.startSeconds + s.frames / a.sampleRate)));
+  assert(durationSeconds - audioEnd > 2.5, 'The fixture keeps a trailing silent gap');
+  fs.writeFileSync(path.join(job, 'export-plan.json'), JSON.stringify({ durationSeconds, video: [], audio, mixedAudioGainPerSource: 0.5, jitterToleranceMs: 2 }));
+  fs.writeFileSync(path.join(job, 'export-status.json'), JSON.stringify({ id: jobId, createdAt: new Date().toISOString(), status: 'queued', files: [] }));
+  for (const name of fs.readdirSync(raw)) fs.chmodSync(path.join(raw, name), 0o400);
+  const before = fs.readdirSync(raw).map(name => [name, hash(path.join(raw, name))]);
+  const started = Date.now(), worker = spawn(exportBinary, ['--archive', meeting, '--job', jobId], { stdio: 'ignore' });
+  const exit = await Promise.race([new Promise(resolve => worker.on('exit', code => resolve(code))), deadline(60000)]);
+  if (exit === 'timeout') worker.kill('SIGKILL');
+  assert.equal(exit, 0, `Fragmented audio export must finish (got ${exit} after ${((Date.now() - started) / 1000).toFixed(1)} s)`);
+  const status = JSON.parse(fs.readFileSync(path.join(job, 'export-status.json')));
+  assert.equal(status.status, 'ready', status.error);
+  const output = path.join(job, 'recording.m4a'), times = [1.05, 72, pause + 1, pause + pauseSeconds + 2, audioEnd + 1, durationSeconds - 0.3, pause + pauseSeconds - 0.12, pause + pauseSeconds + 0.01];
+  const report = JSON.parse(execFileSync(exportBinary, ['--inspect', output, '--sample-times', times.join(',')], { encoding: 'utf8' }));
+  assert(Math.abs(report.durationSeconds - durationSeconds) < 0.01, `Mixed audio lasts ${report.durationSeconds}s, not ${durationSeconds}s`);
+  // The last two samples bracket where audio resumes, within 0.12 s.
+  for (const index of [0, 1, 3, 7]) assert(report.samples[index].audioRMS > 0.02, `Audio is missing at ${times[index]} s`);
+  for (const index of [2, 4, 5, 6]) assert(report.samples[index].audioRMS < 0.001, `Gap at ${times[index]} s must stay silent`);
+  assert.deepEqual(fs.readdirSync(job).filter(name => name.includes('.partial.')), [], 'No temporary output remains');
+  for (const [name, digest] of before) assert.equal(hash(path.join(raw, name)), digest);
+  return { seconds: (Date.now() - started) / 1000, spans: audio.reduce((n, a) => n + a.spans.length, 0), durationSeconds: report.durationSeconds };
+}
+const fragmented = await fragmentedAudioRegression();
+console.log(`Fragmented audio regression: ${fragmented.spans} spans mixed in ${fragmented.seconds.toFixed(1)} s`);
+// A worker that stops advancing must end itself with a clear reason. A FIFO
+// with no writer blocks the first read forever, like a parked AVFoundation.
+async function stalledWorkerRegression() {
+  const meeting = path.join(data, 'meetings', 'stalled-worker-fixture'), raw = path.join(meeting, 'raw'), jobId = crypto.randomUUID(), job = path.join(meeting, 'exports', jobId);
+  fs.mkdirSync(raw, { recursive: true }); fs.mkdirSync(job, { recursive: true });
+  execFileSync('/usr/bin/mkfifo', [path.join(raw, 'microphone-000001.wav')]);
+  fs.writeFileSync(path.join(job, 'export-plan.json'), JSON.stringify({ durationSeconds: 5, video: [], mixedAudioGainPerSource: 1, jitterToleranceMs: 2,
+    audio: [{ path: 'raw/microphone-000001.wav', source: 'microphone', sampleRate: 48000, spans: [{ startSeconds: 0, frameOffset: 0, frames: 48000 }] }] }));
+  fs.writeFileSync(path.join(job, 'export-status.json'), JSON.stringify({ id: jobId, createdAt: new Date().toISOString(), status: 'queued', files: [] }));
+  const started = Date.now(), worker = spawn(exportBinary, ['--archive', meeting, '--job', jobId], { stdio: 'ignore', env: { ...process.env, MEETING_EXPORT_STALL_SECONDS: '2' } });
+  const exit = await Promise.race([new Promise(resolve => worker.on('exit', code => resolve(code))), deadline(20000)]);
+  if (exit === 'timeout') worker.kill('SIGKILL');
+  assert.notEqual(exit, 'timeout', 'A stalled worker must stop itself');
+  const status = JSON.parse(fs.readFileSync(path.join(job, 'export-status.json')));
+  assert.equal(status.status, 'failed'); assert.equal(status.reason, 'stalled'); assert.match(status.error, /without progress/);
+  assert(Date.now() - started < 10000, 'The stall is detected near its limit');
+}
+await stalledWorkerRegression();
+console.log('Stalled worker regression: failed itself with reason "stalled"');
 const m = archives.create({ window: { id: 1, app: 'Fixture', title: 'Synthetic export validation' }, microphone: true, systemAudio: true }, defaults.recording, '合成数据 · 会议资料和音视频合并');
 const child = spawn(path.join(root, '.build', 'archivecap'), ['fixture', '--dir', archives.raw(m.id), '--mic', '--system-audio', '--segment-seconds', '5'], { stdio: 'ignore' });
-const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 async function wait(fn, timeout = 30000) { const end = Date.now() + timeout; while (Date.now() < end) { const value = fn(); if (value) return value; await sleep(100); } throw new Error('Export validation timed out'); }
-const hash = file => crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 try {
   await wait(() => archives.status(m.id)?.state === 'recording');
   await sleep(1200); await manager.command(m.id, 'pause'); await sleep(1200); await manager.command(m.id, 'resume');
