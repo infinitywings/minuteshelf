@@ -127,7 +127,7 @@ Configure **STT**, **VLM**, and **LLM** independently in **Settings → Analysis
 
 | Task | Implemented options | Setup |
 | --- | --- | --- |
-| **STT — audio → transcript** | **Qwen3-ASR-1.7B MLX** by default; MiMo-V2.5-ASR MLX, whisper.cpp, a dedicated STT API, or transcript import | Qwen/MiMo require Python 3.11+ and **Install / Update Local STT…** in Settings → Analysis → Speech recognition. Whisper requires a compatible local runtime and model. API transcription needs an endpoint and any required credentials. |
+| **STT — audio → transcript** | **Qwen3-ASR-1.7B on the Neural Engine** by default; Qwen3-ASR-1.7B MLX, a dedicated STT API, or transcript import | Both local options need **Install / Update Local STT…** in Settings → Analysis → Speech recognition; the MLX option also requires Python 3.11+. API transcription needs an endpoint and any required credentials. |
 | **VLM — selected frames → visual evidence** | Codex, Claude Code, Anthropic API, OpenAI-compatible endpoints, local Ollama | Select an image-capable model available to your account/runtime. Remote image processing requires image-upload permission. |
 | **LLM — evidence + context → notes** | Codex, Claude Code, Anthropic API, OpenAI-compatible endpoints, local Ollama | Select independently from the VLM. Review permissions for transcripts, notes, and any included background documents. |
 
@@ -137,7 +137,7 @@ Use **Connect Codex** for the bundled runtime's browser sign-in. Claude Code req
 
 Model fields accept custom identifiers. Codex and Claude offer refreshable catalogs; a listed model is not proof of account access. Saving preferences or signing in does not start analysis or upload a meeting.
 
-Screen analysis currently samples a bounded set of images from the saved video. It does not send an entire audio/video recording to a coding agent and assume it will transcribe it. Local Qwen/MiMo timestamps currently describe chunks, not word-level alignment. Stable whole-meeting speaker separation and automatic real-name assignment are still on the roadmap.
+Screen analysis currently samples a bounded set of images from the saved video. It does not send an entire audio/video recording to a coding agent and assume it will transcribe it. Local Qwen timestamps currently describe chunks, not word-level alignment. Stable whole-meeting speaker separation and automatic real-name assignment are still on the roadmap.
 
 ## Your archive, on disk
 

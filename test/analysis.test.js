@@ -168,3 +168,15 @@ test('edited context copies cannot be cited under an old provenance hash', async
   fs.writeFileSync(path.join(f.store.dir(f.meeting.id), doc.path), 'edited');
   assert.throws(() => start(f), /document changed/i); assert.equal(f.calls.prepare, 0);
 });
+test('settings saved with a removed speech option fall back to the default local provider and say so', t => {
+  for (const removed of ['local-mimo', 'local-whisper']) {
+    const input = preferences(); input.tasks.transcription = { provider: removed, endpoint: '', model: 'large-v3-turbo', authentication: 'none' };
+    const f = fixture(t); f.setSettings(input);
+    const config = f.getSettings().tasks.transcription;
+    assert.equal(config.provider, 'local-qwen-ane'); assert.equal(config.model, 'raymondchins/qwen3-asr-1.7b-coreml-ane');
+    assert.match(f.manager.state(f.meeting.id).settingsNotice, /MiMo or whisper\.cpp.*removed/);
+    assert.equal(JSON.stringify(f.getSettings()).includes('removed'), false);
+    f.setSettings(preferences());
+    assert.equal(f.manager.state(f.meeting.id).settingsNotice, null);
+  }
+});

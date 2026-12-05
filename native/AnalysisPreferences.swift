@@ -11,15 +11,15 @@ enum AnalysisTask: String, CaseIterable, Codable {
     }
     var providers: [AnalysisProvider] {
         switch self {
-        case .transcription: return [.disabled, .localQwenNeuralEngine, .localQwen, .localMiMo, .localWhisper, .speechAPI, .importedTranscript]
+        case .transcription: return [.disabled, .localQwenNeuralEngine, .localQwen, .speechAPI, .importedTranscript]
         case .vision, .summary: return [.disabled, .chatGPTPlan, .openAICompatible, .anthropicAPI, .claudeAgentSDK, .localService]
         }
     }
 }
 
 enum AnalysisProvider: String, Codable {
-    case disabled, localWhisper = "local-whisper", speechAPI = "stt-api", importedTranscript = "imported-transcript"
-    case localQwen = "local-qwen", localMiMo = "local-mimo", localQwenNeuralEngine = "local-qwen-ane"
+    case disabled, speechAPI = "stt-api", importedTranscript = "imported-transcript"
+    case localQwen = "local-qwen", localQwenNeuralEngine = "local-qwen-ane"
     case chatGPTPlan = "chatgpt-plan", openAICompatible = "openai-compatible", anthropicAPI = "anthropic-api", localService = "local-service"
     case claudeAgentSDK = "claude-agent-sdk"
     var title: String {
@@ -27,8 +27,6 @@ enum AnalysisProvider: String, Codable {
         case .disabled: return "Disabled"
         case .localQwenNeuralEngine: return "Local Qwen3-ASR (Neural Engine)"
         case .localQwen: return "Local Qwen3-ASR (MLX)"
-        case .localMiMo: return "Local MiMo V2.5-ASR"
-        case .localWhisper: return "Local Whisper"
         case .speechAPI: return "Speech-to-text API"
         case .importedTranscript: return "Existing transcript"
         case .chatGPTPlan: return "Codex / ChatGPT plan"
@@ -39,7 +37,7 @@ enum AnalysisProvider: String, Codable {
         }
     }
     var acceptsEndpoint: Bool { [.speechAPI, .openAICompatible, .anthropicAPI, .localService].contains(self) }
-    var acceptsModel: Bool { acceptsEndpoint || [.localQwenNeuralEngine, .localQwen, .localMiMo, .localWhisper, .claudeAgentSDK, .chatGPTPlan].contains(self) }
+    var acceptsModel: Bool { acceptsEndpoint || [.localQwenNeuralEngine, .localQwen, .claudeAgentSDK, .chatGPTPlan].contains(self) }
     var catalogSource: String? {
         switch self { case .chatGPTPlan: return "codex"; case .claudeAgentSDK, .anthropicAPI: return "claude"; default: return nil }
     }
@@ -48,8 +46,6 @@ enum AnalysisProvider: String, Codable {
         switch self {
         case .localQwenNeuralEngine: return "raymondchins/qwen3-asr-1.7b-coreml-ane"
         case .localQwen: return "mlx-community/Qwen3-ASR-1.7B-4bit"
-        case .localMiMo: return "mlx-community/MiMo-V2.5-ASR-MLX"
-        case .localWhisper: return "large-v3-turbo"
         default: return ""
         }
     }
@@ -58,8 +54,7 @@ enum AnalysisProvider: String, Codable {
     // available to the account. Custom IDs and local paths remain valid.
     func modelPresets(for task: AnalysisTask) -> [String] {
         switch self {
-        case .localQwenNeuralEngine, .localQwen, .localMiMo: return [defaultModel]
-        case .localWhisper: return ["large-v3-turbo", "large-v3", "medium", "small"]
+        case .localQwenNeuralEngine, .localQwen: return [defaultModel]
         case .claudeAgentSDK: return ["sonnet", "opus", "haiku"]
         case .anthropicAPI: return ["claude-sonnet-5-5", "claude-opus-5-5", "claude-haiku-4-5-20251001"]
         case .localService: return task == .vision ? ["qwen3-vl:4b"] : ["qwen3:8b"]
@@ -94,7 +89,7 @@ struct AnalysisTaskPreferences: Codable, Equatable {
 
 struct AnalysisTaskRouting: Codable, Equatable {
     // Applies to new preferences only. Decoding preserves an existing explicit
-    // Whisper/API/disabled selection and its model, endpoint, and auth choices.
+    // API/disabled selection and its model, endpoint, and auth choices.
     var transcription = AnalysisTaskPreferences.initial(.localQwenNeuralEngine)
     var vision = AnalysisTaskPreferences.initial(.disabled)
     var summary = AnalysisTaskPreferences.initial(.disabled)
@@ -184,14 +179,29 @@ struct AnalysisPreferencesStore {
     var directory: URL { dataDirectory.appendingPathComponent("settings", isDirectory: true) }
     var file: URL { directory.appendingPathComponent("analysis-preferences.json") }
 
-    func load() throws -> AnalysisPreferences {
+    // Speech options that older versions saved and this version no longer offers.
+    static let removedSpeechProviders = ["local-mimo", "local-whisper"]
+    static let removedSpeechNotice = "The speech option saved earlier (MiMo or whisper.cpp) was removed. Local Qwen3-ASR (Neural Engine) is selected instead. Save Preferences to keep this."
+
+    func load() throws -> AnalysisPreferences { try loadWithNotice().preferences }
+
+    // A saved removed provider loads as the default one; the file is left as it is until the user saves.
+    func loadWithNotice() throws -> (preferences: AnalysisPreferences, notice: String?) {
         let manager = FileManager.default
-        guard manager.fileExists(atPath: file.path) else { return AnalysisPreferences() }
+        guard manager.fileExists(atPath: file.path) else { return (AnalysisPreferences(), nil) }
         let attributes = try manager.attributesOfItem(atPath: file.path)
         guard attributes[.type] as? FileAttributeType == .typeRegular,
               (attributes[.size] as? NSNumber)?.intValue ?? Int.max <= 65536 else { throw analysisPreferenceError("Analysis settings must be a regular file smaller than 64 KB.") }
-        let value = try JSONDecoder().decode(AnalysisPreferences.self, from: Data(contentsOf: file))
-        return try value.validated()
+        var data = try Data(contentsOf: file), notice: String?
+        if var root = try JSONSerialization.jsonObject(with: data) as? [String: Any], var tasks = root["tasks"] as? [String: Any],
+           var transcription = tasks["transcription"] as? [String: Any], let provider = transcription["provider"] as? String,
+           Self.removedSpeechProviders.contains(provider) {
+            let fallback = AnalysisTaskPreferences.initial(.localQwenNeuralEngine)
+            transcription = ["provider": fallback.provider.rawValue, "endpoint": fallback.endpoint, "model": fallback.model, "authentication": fallback.authentication.rawValue]
+            tasks["transcription"] = transcription; root["tasks"] = tasks
+            data = try JSONSerialization.data(withJSONObject: root); notice = Self.removedSpeechNotice
+        }
+        return (try JSONDecoder().decode(AnalysisPreferences.self, from: data).validated(), notice)
     }
 
     @discardableResult func save(_ preferences: AnalysisPreferences) throws -> AnalysisPreferences {
@@ -452,8 +462,6 @@ struct AnalysisPreferencesStore {
         case .importedTranscript: status.stringValue = "Paste transcript text or JSON segments in the saved meeting's Analysis panel before starting. Plain text uses the whole meeting as its evidence time range."
         case .localQwenNeuralEngine: status.stringValue = "Default local option for Chinese and English transcription. Runs on this Mac's Neural Engine and needs a one-time 2.7 GB model download with Install Local STT. Saving preferences does not download models or start analysis."
         case .localQwen: status.stringValue = "Optional local Chinese and English transcription on the GPU. Requires the local MLX runtime and model. Saving preferences does not download models or start analysis."
-        case .localMiMo: status.stringValue = "Optional local transcription model. Requires the local MLX runtime and model. Saving preferences does not download models or start analysis."
-        case .localWhisper: status.stringValue = "Uses the local whisper.cpp runtime and model. Install both before starting analysis."
         default:
             status.stringValue = current.endpoint.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || current.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 ? "Add an endpoint and model before starting analysis."
@@ -597,7 +605,7 @@ struct AnalysisPreferencesStore {
         NSLayoutConstraint.activate([scroll.topAnchor.constraint(equalTo: view.topAnchor), scroll.leadingAnchor.constraint(equalTo: view.leadingAnchor), scroll.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             scroll.bottomAnchor.constraint(equalTo: footer.topAnchor, constant: -10), footer.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 18),
             footer.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -18), footer.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -14)])
-        do { apply(try store.load()) }
+        do { let loaded = try store.loadWithNotice(); apply(loaded.preferences); if let notice = loaded.notice { message.stringValue = notice } }
         catch { loadFailed = true; apply(AnalysisPreferences()); save.isEnabled = false; message.stringValue = "Could not read saved preferences. Existing file preserved. \(error.localizedDescription)" }
         for source in ["codex", "claude"] {
             if let snapshot = try? catalogStore.load(source) {
@@ -724,7 +732,7 @@ struct AnalysisPreferencesStore {
         return current.provider == saved.provider && current.model == saved.model && current.endpoint == saved.endpoint && current.authentication == saved.authentication
     }
     private func updateSpeechSetupControls() {
-        let local = editors[.transcription].map { [.localQwenNeuralEngine, .localQwen, .localMiMo].contains($0.value.provider) } ?? false
+        let local = editors[.transcription].map { [.localQwenNeuralEngine, .localQwen].contains($0.value.provider) } ?? false
         speechSetupRow.isHidden = !local
         installLocalSTT.isEnabled = interactionEnabled && !loadFailed && !speechSetupBusy && !speechSetupBlocked && speechPreferencesSaved
         if local && !speechPreferencesSaved { speechSetupStatus.stringValue = "Save Preferences before installing the selected speech model." }

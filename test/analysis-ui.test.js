@@ -185,3 +185,9 @@ test('meeting analysis opens native settings without starting a model download',
   assert.equal(ui.requests.some(r => r.method === 'POST'), false);
   assert.equal(ui.get('analysis-review').open, false);
 });
+
+test('a removed speech option is reported once in the analysis status text', async () => {
+  const ui = harness(() => state({ settingsNotice: 'The speech option saved earlier was removed.' }));
+  await ui.open('A');
+  assert.equal(ui.get('analysis-state').textContent, 'The speech option saved earlier was removed.');
+});

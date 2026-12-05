@@ -95,7 +95,7 @@ class AnalysisManager {
   state(id) {
     let settings, settingsError;
     try { settings = this.settings(); } catch (error) { settingsError = error.message; }
-    return { jobs: this.jobs(id), settings, settingsRevision: settings ? settingsAPI.revision(settings) : null, settingsError,
+    return { jobs: this.jobs(id), settings, settingsRevision: settings ? settingsAPI.revision(settings) : null, settingsError, settingsNotice: settings?.notice || null,
       installation: this.install?.state || null, busy: Boolean(this.worker || this.install?.running), recording: Boolean(this.store.active().length) };
   }
   preview(id, options = {}) {
@@ -328,13 +328,13 @@ class AnalysisManager {
   speechStatus() {
     try {
       const config = this.settings().tasks.transcription;
-      return ['local-qwen-ane', 'local-qwen', 'local-mimo'].includes(config.provider) ? { provider: config.provider, ...this.dependencies.localASRStatus({ config, dataDirectory: this.dataDirectory }) } : null;
+      return ['local-qwen-ane', 'local-qwen'].includes(config.provider) ? { provider: config.provider, ...this.dependencies.localASRStatus({ config, dataDirectory: this.dataDirectory }) } : null;
     } catch { return null; }
   }
   installRuntime() {
     if (this.stopping || this.worker || this.queue.length || this.store.active().length || this.exports?.active().length || this.install?.running) throw fail('Wait until recording, export, or analysis finishes before installing a speech model.', 409);
     const config = this.settings().tasks.transcription;
-    if (!['local-qwen-ane', 'local-qwen', 'local-mimo'].includes(config.provider)) throw fail('Select a local Qwen or MiMo speech provider in Settings → Analysis before installing it.');
+    if (!['local-qwen-ane', 'local-qwen'].includes(config.provider)) throw fail('Select a local Qwen speech provider in Settings → Analysis before installing it.');
     const controller = new AbortController(), state = { status: 'installing', provider: config.provider, model: config.model, startedAt: stamp(), message: 'Preparing the local speech runtime…' };
     const installation = { controller, state, running: true }; this.install = installation;
     installation.done = Promise.resolve().then(() => this.dependencies.setupLocalASR({ config, dataDirectory: this.dataDirectory, signal: controller.signal,

@@ -11,7 +11,7 @@ Version **0.1.13 development preview** supports Apple Silicon Macs running macOS
 
 The ZIP contains the same app. Unzip it and move **MinuteShelf.app** to Applications. Do not run from inside the mounted DMG or keep editing the app bundle after installation.
 
-Node.js and Codex are bundled. Optional local Qwen/MiMo transcription needs Python 3.11+ and an explicit model installation; Claude Code needs its own official native runtime. Cloud providers require your account and permission to send the selected content.
+Node.js and Codex are bundled. Local Qwen transcription needs an explicit model installation, and its MLX option also needs Python 3.11+; Claude Code needs its own official native runtime. Cloud providers require your account and permission to send the selected content.
 
 ## Signing and first launch
 
@@ -51,7 +51,7 @@ The old and new app names share a bundle identifier. Keeping both as launchable 
 
 Use **Settings → Analysis → Check Connection** to verify the existing Codex sign-in. For a saved API key or Claude Code token, use **Authorize Access…** if the app reports that Keychain needs permission for this version. Verify the requesting app is MinuteShelf and enter passwords only in the macOS dialog. **Background access verified** confirms the installed app's reader can access that saved credential; it does not confirm model access or quota. A new ad-hoc build may need consent again.
 
-To install local Qwen/MiMo speech recognition, save the selected model and use **Settings → Analysis → Speech recognition → Install / Update Local STT…**. Downloading requires separate confirmation. The control waits for recording, analysis, export, or another installation to finish; returning to Analysis refreshes that state.
+To install local Qwen speech recognition, save the selected model and use **Settings → Analysis → Speech recognition → Install / Update Local STT…**. Downloading requires separate confirmation. The control waits for recording, analysis, export, or another installation to finish; returning to Analysis refreshes that state.
 
 ## Screen access still fails after an update
 

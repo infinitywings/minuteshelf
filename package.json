@@ -38,6 +38,7 @@
     "test:zero-pts": "node tools/test-zero-pts-native.mjs",
     "test:shell": "node tools/test-shell.mjs",
     "test:capture-recovery": "node tools/test-capture-recovery-native.mjs",
+    "test:analysis-preferences": "node tools/test-analysis-preferences.mjs",
     "test:local-speech": "node tools/test-local-speech.mjs"
   }
 }
