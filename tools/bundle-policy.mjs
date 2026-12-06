@@ -13,6 +13,7 @@ export const appIdentity = Object.freeze({
 });
 
 export const runtimeModules = Object.freeze([
+  'server/agent-access.js',
   'server/analysis-manager.js', 'server/analysis-media.js',
   'server/analysis-providers.js', 'server/analysis-settings.js',
   'server/archive-config.js', 'server/archive-session.js',
