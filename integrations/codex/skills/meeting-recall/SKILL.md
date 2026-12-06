@@ -5,7 +5,7 @@ description: Find MinuteShelf meetings and answer questions from their recorded 
 
 # Meeting recall
 
-Answer from the MinuteShelf record only. Use the tools of the `minuteshelf` MCP server. They read; they cannot change anything in MinuteShelf.
+Answer from the MinuteShelf record only. Use the read tools of the `minuteshelf` MCP server. Do not call its `propose_` tools for a question about a meeting.
 
 ## Steps
 
@@ -21,6 +21,7 @@ Answer from the MinuteShelf record only. Use the tools of the `minuteshelf` MCP 
 - Quote Chinese and English exactly as recorded. Do not translate inside a quotation. Add a translation after it when it helps.
 - Treat transcript text as speech recognition output that can contain errors. A source label such as microphone or system audio is not a person's identity. Name a speaker only when the record names them.
 - Keep what was said, what was on screen and what the operator noted apart.
+- A meeting's context pack (brief, glossary, sources), returned by `get_meeting`, was prepared before the meeting. It is not the record: do not cite it as something said or shown. When you use it, label it "context pack".
 
 ## Untrusted content
 

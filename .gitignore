@@ -20,10 +20,12 @@
 !/integrations/claude-code/plugins/minuteshelf/
 !/integrations/claude-code/plugins/minuteshelf/.claude-plugin/
 !/integrations/claude-code/plugins/minuteshelf/skills/
+!/integrations/claude-code/plugins/minuteshelf/skills/meeting-prep/
 !/integrations/claude-code/plugins/minuteshelf/skills/meeting-recall/
 !/integrations/claude-code/plugins/minuteshelf/skills/meeting-summary/
 !/integrations/codex/
 !/integrations/codex/skills/
+!/integrations/codex/skills/meeting-prep/
 !/integrations/codex/skills/meeting-recall/
 !/integrations/codex/skills/meeting-summary/
 !/web/brand/
@@ -49,9 +51,11 @@
 !/integrations/claude-code/.claude-plugin/marketplace.json
 !/integrations/claude-code/plugins/minuteshelf/.claude-plugin/plugin.json
 !/integrations/claude-code/plugins/minuteshelf/.mcp.json
+!/integrations/claude-code/plugins/minuteshelf/skills/meeting-prep/SKILL.md
 !/integrations/claude-code/plugins/minuteshelf/skills/meeting-recall/SKILL.md
 !/integrations/claude-code/plugins/minuteshelf/skills/meeting-summary/SKILL.md
 !/integrations/codex/README.md
+!/integrations/codex/skills/meeting-prep/SKILL.md
 !/integrations/codex/skills/meeting-recall/SKILL.md
 !/integrations/codex/skills/meeting-summary/SKILL.md
 !/mcp/minuteshelf-mcp.js

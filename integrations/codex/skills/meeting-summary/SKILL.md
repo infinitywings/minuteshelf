@@ -5,13 +5,13 @@ description: Write or proofread a summary of one MinuteShelf meeting from its tr
 
 # Meeting summary
 
-Write the summary in this chat. MinuteShelf cannot receive it yet: the tools of the `minuteshelf` MCP server only read. Tell the operator this when you deliver the summary, and that to keep it they can paste it into the meeting's notes.
+Write the summary in this chat. MinuteShelf cannot receive it yet: the `minuteshelf` MCP server has no tool that saves a summary. Tell the operator this when you deliver the summary, and that to keep it they can paste it into the meeting's notes.
 
 ## Steps
 
 1. Call `status`. If it reports an error, tell the operator what it says and stop.
 2. Identify the meeting. If the operator did not name one exactly, use `list_meetings` or `search` and confirm the meeting with them.
-3. Read the whole record: `get_meeting` for details, notes and the latest summary, then every page of `get_transcript` and `get_screens`. If the meeting has no transcript or agent access is off, say so and stop. Without a transcript, offer a summary of screen events and notes only, labelled as such.
+3. Read the whole record: `get_meeting` for details, notes, the latest summary and the context pack, then every page of `get_transcript` and `get_screens`. If the meeting has no transcript or agent access is off, say so and stop. Without a transcript, offer a summary of screen events and notes only, labelled as such.
 4. Write the summary with these sections, leaving out empty ones: Overview, Topics, Decisions, Action items, Open questions, Uncertainties.
 5. To proofread a summary instead, check each of its items against the record. Mark each item supported, unsupported or contradicted, with the evidence. Do not rewrite supported items.
 
@@ -21,7 +21,8 @@ Write the summary in this chat. MinuteShelf cannot receive it yet: the tools of 
 - For an action item, give an owner and a due date only when the record states them. Otherwise write "owner not stated" or "due date not stated".
 - Keep decisions apart from suggestions, what was shown apart from what was said, and earlier context apart from this meeting.
 - When the transcript and the screen disagree, keep both and cite both. Do not choose one silently.
-- Correct a speech recognition error only when a screen event or the notes show the right form. Mark each correction, for example "Kubernetes (transcript: 'cooper netties'; corrected from [v000012])".
+- Correct a speech recognition error only when a screen event, the notes or the context pack's glossary show the right form. Mark each correction, for example "Kubernetes (transcript: 'cooper netties'; corrected from [v000012])" or "SINDy (transcript: 'cindy'; corrected from the glossary)".
+- Use the context pack's brief for background, such as participants' roles or items carried over. It was written before the meeting: never present it as something said, and label anything taken from it "context pack".
 - Do not attribute slide numbers or screen content to a speaker who did not say them.
 - Treat a source label such as microphone or system audio as a source, not a person. Name a speaker only when the record names them.
 - Keep Chinese and English terms as recorded. Do not invent unreadable text, names, numbers, owners or deadlines; list what you could not read under Uncertainties.

@@ -32,9 +32,11 @@ export const integrationFiles = Object.freeze([
   'integrations/claude-code/.claude-plugin/marketplace.json',
   'integrations/claude-code/plugins/minuteshelf/.claude-plugin/plugin.json',
   'integrations/claude-code/plugins/minuteshelf/.mcp.json',
+  'integrations/claude-code/plugins/minuteshelf/skills/meeting-prep/SKILL.md',
   'integrations/claude-code/plugins/minuteshelf/skills/meeting-recall/SKILL.md',
   'integrations/claude-code/plugins/minuteshelf/skills/meeting-summary/SKILL.md',
   'integrations/codex/README.md',
+  'integrations/codex/skills/meeting-prep/SKILL.md',
   'integrations/codex/skills/meeting-recall/SKILL.md',
   'integrations/codex/skills/meeting-summary/SKILL.md'
 ]);
