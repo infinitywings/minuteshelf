@@ -13,15 +13,16 @@ export const appIdentity = Object.freeze({
 });
 
 export const runtimeModules = Object.freeze([
-  'server/agent-access.js',
+  'server/agent-access.js', 'server/agent-inbox.js',
   'server/analysis-manager.js', 'server/analysis-media.js',
   'server/analysis-providers.js', 'server/analysis-settings.js',
   'server/archive-config.js', 'server/archive-session.js',
   'server/archive-store.js', 'server/archive-timeline.js',
-  'server/claude-analysis.js', 'server/codex-analysis.js', 'server/index.js',
+  'server/claude-analysis.js', 'server/codex-analysis.js', 'server/context-pack.js',
+  'server/index.js',
   'server/local-speech.js', 'server/local-speech-install.js',
   'server/media-export.js', 'server/meeting-artifacts.js',
-  'server/meeting-lifecycle.js', 'server/project-store.js',
+  'server/meeting-lifecycle.js', 'server/project-store.js', 'server/upcoming.js',
   'tools/desktop-server.js'
 ]);
 // The read-only MCP server agents start with the bundled Node. Node built-ins only.

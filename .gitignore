@@ -80,6 +80,7 @@
 !/package.json
 !/public-files.json
 !/server/agent-access.js
+!/server/agent-inbox.js
 !/server/analysis-manager.js
 !/server/analysis-media.js
 !/server/analysis-providers.js
@@ -90,11 +91,13 @@
 !/server/archive-timeline.js
 !/server/claude-analysis.js
 !/server/codex-analysis.js
+!/server/context-pack.js
 !/server/index.js
 !/server/media-export.js
 !/server/meeting-artifacts.js
 !/server/meeting-lifecycle.js
 !/server/project-store.js
+!/server/upcoming.js
 !/test/AnalysisCredentialCallerTests.swift
 !/test/AnalysisCredentialsKeychainTests.swift
 !/test/AnalysisCredentialsTests.swift
@@ -105,6 +108,7 @@
 !/test/MeetingArchiveShellTests.swift
 !/test/ModelCatalogTests.swift
 !/test/PlaybackWebKit.swift
+!/test/agent-inbox.test.js
 !/test/analysis-media.test.js
 !/test/analysis-providers.test.js
 !/test/analysis-ui.test.js

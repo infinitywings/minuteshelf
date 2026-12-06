@@ -67,6 +67,9 @@ function startDesktopServer(options = {}) {
   // Agent access is optional: a failure here must not stop recording.
   try { writeAgentContract(dataDir); } catch (error) { console.error(`Agent contract: ${error.message}`); }
   const runtime = createRecorderServer({ ...options, dataDir });
+  // Agent proposals: processed now and then every few seconds, a few small files
+  // at a time, in this process only. Failures are logged and never stop recording.
+  runtime.inbox.start(options.inboxIntervalMs);
   // After the app dies, stdout has no reader; a write must not crash teardown.
   output.on('error', () => {});
   const send = value => output.write(JSON.stringify(value) + '\n');
@@ -75,6 +78,7 @@ function startDesktopServer(options = {}) {
   const close = async ({ graceMs }) => {
     closing = true;
     runtime.server.shuttingDown = true;
+    runtime.inbox.stop();
     try { await runtime.analysis.shutdown(); } catch (error) { console.error(`Analysis shutdown: ${error.message}`); }
     // Finish in-flight writes. A stuck media download must not hang app exit.
     const timer = setTimeout(() => runtime.server.closeAllConnections(), graceMs);
