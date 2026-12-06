@@ -326,7 +326,60 @@ import WebKit
             try await eventually("Visible polling must restore installation after \(name)") { installButton.isEnabled }
         }
         try check(installs == 0, "Tab activation and polling must only read status, never start installation")
+        try await settingsApplyImmediately(shell: shell, panel: panel, tabs: tabs, analysisView: analysisView, installButton: installButton,
+                                           directory: directory, installs: { installs })
         print("Settings lifecycle: \(checks) checks passed (recording/export/install recovery, isolated preferences, no model downloads).")
+    }
+
+    // Analysis settings apply as they change, an unsavable change is not
+    // dropped silently on close, Install saves first, and the web entry point
+    // opens the Analysis tab while ⌘, keeps the last tab.
+    @MainActor static func settingsApplyImmediately(shell: MeetingArchiveShell, panel: NSWindow, tabs: NSTabView, analysisView: NSView,
+                                                    installButton: NSButton, directory: URL, installs: () -> Int) async throws {
+        func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
+        let store = AnalysisPreferencesStore(dataDirectory: directory)
+        tabs.selectTabViewItem(withIdentifier: "analysis")
+        try check(!descendants(analysisView).contains { ($0 as? NSButton)?.title == "Save Preferences" }, "Analysis settings have no separate Save step")
+        guard let policy = descendants(analysisView).compactMap({ $0 as? NSPopUpButton }).first(where: { $0.itemTitles.contains("Allow selected remote providers") }),
+              let model = descendants(analysisView).compactMap({ $0 as? NSComboBox }).first else { throw failure("Analysis controls were not found") }
+        policy.selectItem(withTitle: "Allow selected remote providers"); _ = policy.sendAction(policy.action, to: policy.target)
+        let savedPolicy = try store.load().networkPolicy
+        try check(savedPolicy == .selectedRemoteAllowed, "A changed setting is saved without a Save button")
+
+        // A change that cannot be saved asks before the window closes.
+        let savedModel = try store.load().tasks.transcription.model
+        model.stringValue = "bad\u{7}model"
+        NotificationCenter.default.post(name: NSControl.textDidChangeNotification, object: model)
+        let modelAfterInvalid = try store.load().tasks.transcription.model
+        try check(modelAfterInvalid == savedModel, "An invalid value is not written")
+        panel.performClose(nil)
+        try await eventually("Closing with an unsaved change must ask first") { panel.attachedSheet != nil }
+        try check(panel.isVisible, "The settings window stays open while asking")
+        guard let sheet = panel.attachedSheet, let discard = descendants(sheet.contentView!).compactMap({ $0 as? NSButton }).first(where: { $0.title == "Discard Change" }) else {
+            throw failure("The close prompt offers no Discard Change button")
+        }
+        discard.performClick(nil)
+        try await eventually("Discard Change closes the window") { !panel.isVisible }
+        try check(model.stringValue == savedModel, "Discarding restores the saved value")
+
+        // ⌘, reopens the last tab; the web "Analysis settings…" entry selects Analysis.
+        tabs.selectTabViewItem(withIdentifier: "general")
+        shell.showSettings(refresh: false)
+        try check(tabs.selectedTabViewItem?.identifier as? String == "general", "Settings reopens the tab last used")
+        shell.showSettings(tab: "analysis", refresh: false)
+        try check(tabs.selectedTabViewItem?.identifier as? String == "analysis", "The Analysis entry point selects the Analysis tab")
+
+        // Install on a fresh setup saves the speech choice itself.
+        try FileManager.default.removeItem(at: store.file)
+        try await eventually("Install is available before any save") { installButton.isEnabled }
+        installButton.performClick(nil)
+        try await eventually("Install asks for confirmation") { panel.attachedSheet != nil }
+        guard let confirm = descendants(panel.attachedSheet!.contentView!).compactMap({ $0 as? NSButton }).first(where: { $0.title == "Download & Install" }) else {
+            throw failure("The install confirmation was not shown")
+        }
+        confirm.performClick(nil)
+        try await eventually("Confirming starts installation") { installs() == 1 }
+        try check(FileManager.default.fileExists(atPath: store.file.path), "Install saves the speech choice before it starts")
     }
 
     static func failure(_ message: String) -> NSError {

@@ -341,9 +341,10 @@ final class UserRecordingNotifier: NSObject, RecordingNotifier, UNUserNotificati
     }
     @objc private func search() { perform("search") }
     @objc private func save() { perform("save") }
-    @objc private func settings() {
+    @objc private func settings() { showSettings(tab: nil) }
+    private func showSettings(tab: String?) {
         guard ready, !quitting, !closingWindow else { return }
-        nativeShell.showSettings()
+        nativeShell.showSettings(tab: tab)
     }
     private func perform(_ action: String, payload: [String: Any] = [:]) {
         guard ready, !quitting, !closingWindow,
@@ -379,7 +380,8 @@ final class UserRecordingNotifier: NSObject, RecordingNotifier, UNUserNotificati
               let body = message.body as? [String: Any], body["version"] as? Int == 1 else { return }
         if body["event"] as? String == "command" {
             guard ready, !quitting, !closingWindow else { return }
-            if body["action"] as? String == "settings" { settings() }
+            // ⌘, typed in the page sends no tab; "Analysis settings…" sends "analysis".
+            if body["action"] as? String == "settings" { showSettings(tab: body["tab"] as? String == "analysis" ? "analysis" : nil) }
             else if body["action"] as? String == "search" { search() }
             return
         }

@@ -343,7 +343,7 @@ private final class ArchiveNavigationTableView: NSTableView {
 }
 private final class ArchiveProjectDisclosure: NSButton { var projectId = "" }
 
-@MainActor final class MeetingArchiveShell: NSObject, NSTableViewDataSource, NSTableViewDelegate, NSSearchFieldDelegate, NSToolbarDelegate, NSTabViewDelegate {
+@MainActor final class MeetingArchiveShell: NSObject, NSTableViewDataSource, NSTableViewDelegate, NSSearchFieldDelegate, NSToolbarDelegate, NSTabViewDelegate, NSWindowDelegate {
     let split = NSSplitViewController()
     private let sidebarController = ArchiveContentViewController()
     private let contentController = ArchiveContentViewController()
@@ -392,6 +392,7 @@ private final class ArchiveProjectDisclosure: NSButton { var projectId = "" }
     private let emptyNewButton = NSButton(title: "New Meeting", target: nil, action: nil)
     private var toolbar: NSToolbar!
     private var settingsWindow: NSWindow?
+    private weak var settingsTabs: NSTabView?
     private var dataDirectory: URL?
     private var analysisPreferences: AnalysisPreferencesViewController?
     private let settingsPath = NSTextField(wrappingLabelWithString: "Loading archive location…")
@@ -928,8 +929,12 @@ private final class ArchiveProjectDisclosure: NSButton { var projectId = "" }
         guard canAct, let active = snapshot?.activeRecording, ["paused", "recording"].contains(active.status) else { return }
         onAction?("stop", ["id": active.id])
     }
-    func showSettings(refresh: Bool = true) {
+    // Without a tab, Settings opens on the tab last shown, as ⌘, does on macOS.
+    func showSettings(tab: String? = nil, refresh: Bool = true) {
         constructSettings(); updateSettings(); refreshControls()
+        if let tab, let tabs = settingsTabs, tabs.tabViewItems.contains(where: { $0.identifier as? String == tab }) {
+            tabs.selectTabViewItem(withIdentifier: tab)
+        }
         settingsWindow?.makeKeyAndOrderFront(nil)
         if refresh && canAct {
             onAction?("settings-refresh", [:])
@@ -949,12 +954,27 @@ private final class ArchiveProjectDisclosure: NSButton { var projectId = "" }
         guard tabViewItem?.identifier as? String == "analysis" else { return }
         analysisPreferences?.refreshSpeechSetup()
     }
+    // Analysis settings save as they change; only a change that failed
+    // validation is still unsaved, and closing must not drop it silently.
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        guard sender === settingsWindow, let analysis = analysisPreferences, let reason = analysis.unsavedReason else { return true }
+        settingsTabs?.selectTabViewItem(withIdentifier: "analysis")
+        let alert = NSAlert(); alert.alertStyle = .warning
+        alert.messageText = "An Analysis setting was not saved"
+        alert.informativeText = reason + " Keep editing to correct it, or discard the change and keep the saved settings."
+        alert.addButton(withTitle: "Keep Editing"); alert.addButton(withTitle: "Discard Change")
+        alert.beginSheetModal(for: sender) { response in
+            guard response == .alertSecondButtonReturn else { return }
+            analysis.discardUnsavedChanges(); sender.close()
+        }
+        return false
+    }
     private func constructSettings() {
         guard settingsWindow == nil else { return }
         let panel = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 700, height: 570), styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
         panel.title = "MinuteShelf Settings"; panel.isReleasedWhenClosed = false; panel.center()
-        panel.contentMinSize = NSSize(width: 660, height: 520)
-        let tabs = NSTabView(); tabs.tabViewType = .topTabsBezelBorder; tabs.delegate = self
+        panel.contentMinSize = NSSize(width: 660, height: 520); panel.delegate = self
+        let tabs = NSTabView(); tabs.tabViewType = .topTabsBezelBorder; tabs.delegate = self; settingsTabs = tabs
         let general = NSTabViewItem(identifier: "general"); general.label = "General"; general.view = NSView()
         tabs.addTabViewItem(general)
         if let dataDirectory {
