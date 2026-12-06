@@ -5,6 +5,7 @@
 
 !/design/
 !/docs/
+!/mcp/
 !/native/
 !/server/
 !/test/
@@ -32,6 +33,7 @@
 !/docs/assets/screenshot-notes.webp
 !/docs/assets/screenshot-playback.webp
 !/docs/assets/screenshot-project.webp
+!/mcp/minuteshelf-mcp.js
 !/native/AnalysisCredentials.swift
 !/native/AnalysisCredentialsCLI.swift
 !/native/AnalysisMedia.swift
@@ -91,6 +93,7 @@
 !/test/context.test.js
 !/test/desktop.test.js
 !/test/local_asr_test.py
+!/test/mcp.test.js
 !/test/meeting-lifecycle.test.js
 !/test/permissions.test.js
 !/test/standalone-validation.test.mjs
