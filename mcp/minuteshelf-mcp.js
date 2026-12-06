@@ -506,12 +506,16 @@ function handle(message, context) {
     if (!object(meta[META.capabilities])) return failure(id, -32602, `Missing _meta["${META.capabilities}"].`);
   }
   const reply = result => ({ jsonrpc: '2.0', id, result: { resultType: 'complete', ...result, ...(modern ? { _meta: { [META.serverInfo]: info } } : {}) } });
+  // 2026-07-28 makes server/discover and tools/list cacheable results: ttlMs and cacheScope
+  // are required there, and Claude Code 2.1.x rejects a tool list without them. The tool
+  // list only changes with the app version; "private" because the data is the operator's.
+  const cacheable = { ttlMs: 300000, cacheScope: 'private' };
   switch (message.method) {
     case 'server/discover':
-      return reply({ supportedVersions: [...MODERN_VERSIONS, ...LEGACY_VERSIONS], capabilities: { tools: { listChanged: false } }, instructions: INSTRUCTIONS });
+      return reply({ supportedVersions: [...MODERN_VERSIONS, ...LEGACY_VERSIONS], capabilities: { tools: { listChanged: false } }, instructions: INSTRUCTIONS, ...cacheable });
     case 'ping': return reply({});
     case 'tools/list':
-      return reply({ tools: TOOLS.map(({ name, title, description, inputSchema }) => ({ name, title, description, inputSchema, annotations: { title, ...readOnly } })) });
+      return reply({ tools: TOOLS.map(({ name, title, description, inputSchema }) => ({ name, title, description, inputSchema, annotations: { title, ...readOnly } })), ...cacheable });
     case 'tools/call': {
       if (typeof params.name !== 'string' || !TOOL_BY_NAME.has(params.name)) return failure(id, -32602, `Unknown tool: ${typeof params.name === 'string' ? params.name : '(none)'}`);
       if (params.arguments !== undefined && !object(params.arguments)) return failure(id, -32602, 'arguments must be an object.');

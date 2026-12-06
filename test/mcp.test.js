@@ -158,6 +158,13 @@ test('serves modern per-request metadata, discovery and version errors', async t
   const discover = await server.request('server/discover', {}, MODERN);
   assert.ok(discover.result.supportedVersions.includes('2026-07-28'));
   assert.equal(discover.result._meta['io.modelcontextprotocol/serverInfo'].name, 'minuteshelf');
+  // Cacheable results must carry both cache fields; Claude Code rejects a tool list without them.
+  const listed = await server.request('tools/list', {}, MODERN);
+  for (const result of [discover.result, listed.result]) {
+    assert.ok(Number.isInteger(result.ttlMs) && result.ttlMs >= 0);
+    assert.equal(result.cacheScope, 'private');
+  }
+  assert.equal(listed.result.tools.length, 6);
   const status = await server.request('tools/call', { name: 'status', arguments: {} }, MODERN);
   assert.equal(status.result.resultType, 'complete');
   assert.equal(status.result.isError, false);
