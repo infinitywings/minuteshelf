@@ -143,14 +143,17 @@ Screen analysis currently samples a bounded set of images from the saved video. 
 
 ## Use with Claude Code and Codex
 
-MinuteShelf includes a read-only MCP server, a Claude Code plugin and Codex skills, so you can ask Claude Code or Codex about your meetings before and after them. Two skills come with it:
+MinuteShelf includes an MCP server, a Claude Code plugin and Codex skills, so you can prepare meetings with Claude Code or Codex and ask about them afterwards. Three skills come with it:
 
+- **meeting-prep** prepares a meeting. The agent gathers background from the calendar, mail, documents and earlier meetings you point it to, then gives MinuteShelf a context pack: a glossary of names, acronyms and terms, spelled as they should appear in the transcript, and a brief with its sources.
 - **meeting-recall** finds meetings and answers questions from the transcript, screen events and your notes. Every answer cites evidence ids, such as `t000123` for a transcript line and `v000004` for a screen event.
 - **meeting-summary** writes or checks a summary of one meeting in the chat, with the same evidence rules as the app's own analysis.
 
 Each meeting's **Files** tab has a switch, **Claude Code and Codex can read this meeting through MinuteShelf**, on by default. When it is off, the server shows only the meeting's id and that access is off. The switch controls what MinuteShelf offers. It cannot stop an agent that you allow to read files on this Mac from opening the meeting folder directly.
 
-The agents can read but not change anything: they cannot save a summary, notes or to-dos back to MinuteShelf. Content from meetings is treated as data, and the skills tell the agent never to send, invite, post or edit anything elsewhere because of it unless you ask in the chat. See [setup steps](docs/INSTALL.md#use-with-claude-code-and-codex).
+**Glossary and brief.** A pack lands on the meeting's **Files** tab under **Meeting context**, or, for a meeting not yet recorded, under **Prepared meeting** in the New meeting form, where you attach it when you start recording. You can also type terms there yourself, one per line. The local transcriber receives the terms only, never the brief. Terms are applied when the meeting is analysed: after changing them, run **Review & analyze** again. How much the glossary improves accuracy is still being measured.
+
+The agents can add a prepared meeting and a context pack, and MinuteShelf checks each one before applying it. They cannot change recordings or save a summary, notes or to-dos back to MinuteShelf. Content from meetings is treated as data, and the skills tell the agent never to send, invite, post or edit anything elsewhere because of it unless you ask in the chat. See [setup steps](docs/INSTALL.md#use-with-claude-code-and-codex).
 
 ## Your archive, on disk
 
