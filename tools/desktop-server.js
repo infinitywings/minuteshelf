@@ -7,6 +7,24 @@ const crypto = require('node:crypto');
 const readline = require('node:readline');
 const { spawnSync } = require('node:child_process');
 const { createRecorderServer } = require('../server/index');
+const { atomicWrite } = require('../server/archive-store');
+
+function appVersion() {
+  // Development: package.json. App bundle: Resources/build-info.json above runtime/.
+  for (const file of [path.join(__dirname, '..', 'package.json'), path.join(__dirname, '..', '..', 'build-info.json')]) {
+    try { const version = JSON.parse(fs.readFileSync(file, 'utf8')).version; if (typeof version === 'string') return version; } catch {}
+  }
+  return 'unknown';
+}
+// Tells the bundled MCP server which data format this app writes. Rewritten
+// only when its content differs, so an unchanged start leaves the file alone.
+function writeAgentContract(dataDir) {
+  const file = path.join(dataDir, 'agent-contract.json');
+  const content = JSON.stringify({ schemaVersion: 1, appVersion: appVersion(), dataDirectory: fs.realpathSync(dataDir) }, null, 2) + '\n';
+  let current = null;
+  try { current = fs.readFileSync(file, 'utf8'); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+  if (current !== content) atomicWrite(file, content);
+}
 
 // A pid alone is not an owner: after a crash the pid can belong to another
 // process. The owner is the pid whose start time matches the lock.
@@ -46,6 +64,8 @@ function startDesktopServer(options = {}) {
   const dataDir = options.dataDir || process.env.MEETING_DATA || path.join(os.homedir(), 'Library', 'Application Support', 'Meeting Archive');
   const release = lockDataDirectory(dataDir);
   process.on('exit', release);
+  // Agent access is optional: a failure here must not stop recording.
+  try { writeAgentContract(dataDir); } catch (error) { console.error(`Agent contract: ${error.message}`); }
   const runtime = createRecorderServer({ ...options, dataDir });
   // After the app dies, stdout has no reader; a write must not crash teardown.
   output.on('error', () => {});
@@ -123,4 +143,4 @@ if (require.main === module) {
     runtime.server.on('error', error => { console.error(error.message); process.exit(1); });
   }
 }
-module.exports = { startDesktopServer, lockDataDirectory };
+module.exports = { startDesktopServer, lockDataDirectory, writeAgentContract };

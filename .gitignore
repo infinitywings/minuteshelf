@@ -6,6 +6,7 @@
 !/design/
 !/docs/
 !/integrations/
+!/mcp/
 !/native/
 !/server/
 !/test/
@@ -53,6 +54,7 @@
 !/integrations/codex/README.md
 !/integrations/codex/skills/meeting-recall/SKILL.md
 !/integrations/codex/skills/meeting-summary/SKILL.md
+!/mcp/minuteshelf-mcp.js
 !/native/AnalysisCredentials.swift
 !/native/AnalysisCredentialsCLI.swift
 !/native/AnalysisMedia.swift
@@ -113,6 +115,7 @@
 !/test/context.test.js
 !/test/desktop.test.js
 !/test/local_asr_test.py
+!/test/mcp.test.js
 !/test/meeting-lifecycle.test.js
 !/test/permissions.test.js
 !/test/standalone-validation.test.mjs
