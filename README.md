@@ -160,7 +160,7 @@ Imported documents are copied into the archive. Current analysis reads text file
 
 Original recordings are retained by default. Analysis runs and exports have separate outputs.
 
-The first time you play a meeting, MinuteShelf prepares one continuous meeting audio track. You can watch the picture while the audio is prepared. **Cancel** stops a preparation or export, and **Retry preparation** starts a new one. Jobs for different meetings wait in a queue, and a job that stops making progress fails by itself. A new recording interrupts export work. Project grouping and chronological note views are implemented; automatic AI summaries across multiple meetings are not yet available.
+The first time you play a meeting, MinuteShelf prepares one continuous combined audio track. You can watch the picture while the audio is prepared. **Cancel** stops a preparation or export, and **Retry preparation** starts a new one. Jobs for different meetings wait in a queue, and a job that stops making progress fails by itself. A new recording interrupts export work. Project grouping and chronological note views are implemented; automatic AI summaries across multiple meetings are not yet available.
 
 ## Privacy and control
 

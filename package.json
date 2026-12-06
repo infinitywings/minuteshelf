@@ -1,6 +1,6 @@
 {
   "name": "minuteshelf",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "MinuteShelf: a macOS meeting recorder with local speech and modular post-meeting AI.",
   "license": "MIT",
   "repository": {
