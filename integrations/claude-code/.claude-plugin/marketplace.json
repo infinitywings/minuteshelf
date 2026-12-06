@@ -1,0 +1,14 @@
+{
+  "name": "minuteshelf",
+  "description": "MinuteShelf integration for Claude Code, shipped inside the MinuteShelf app.",
+  "owner": {
+    "name": "MinuteShelf"
+  },
+  "plugins": [
+    {
+      "name": "minuteshelf",
+      "source": "./plugins/minuteshelf",
+      "description": "Read MinuteShelf meeting records and answer questions or write summaries with cited evidence."
+    }
+  ]
+}
