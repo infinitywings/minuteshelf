@@ -2,6 +2,22 @@
 (() => {
   let available = false, meetingId = null, state = null, polling = false, generation = 0, resultSignature = '', review = null, runSelection = null;
   const names = { transcription: 'Speech', vision: 'Screen', summary: 'Summary' };
+  // Display names for every id the analysis service can return. Provider
+  // titles match Settings → Analysis. An unknown id is shown as it is.
+  const displayNames = {
+    provider: { disabled: 'Off', 'local-qwen-ane': 'Local Qwen3-ASR (Neural Engine)', 'local-qwen': 'Local Qwen3-ASR (MLX)', 'stt-api': 'Speech-to-text API',
+      'imported-transcript': 'Existing transcript', 'chatgpt-plan': 'Codex / ChatGPT plan', 'openai-compatible': 'OpenAI-compatible Chat Completions',
+      'anthropic-api': 'Claude / Anthropic API', 'claude-agent-sdk': 'Claude Code / Agent SDK', 'local-service': 'Local model service' },
+    stage: { queued: 'Waiting', 'prepare-media': 'Preparing media', transcript: 'Transcribing speech', visual: 'Reading the screen', context: 'Gathering context', summary: 'Writing notes', complete: 'Complete' },
+    status: { queued: 'Queued', processing: 'Running', ready: 'Ready', paused: 'Paused', failed: 'Failed', interrupted: 'Interrupted' },
+    audioSource: { microphone: 'Microphone', system: 'System audio' }
+  };
+  const nameOf = (kind, id) => displayNames[kind][id] || id;
+  function sharedContent(kind, preview) {
+    if (kind === 'audio') return preview.audioSources.length ? preview.audioSources.map(source => nameOf('audioSource', source).toLowerCase()).join(' and ') : 'recorded audio';
+    if (kind === 'images') return `up to ${preview.maxSelectedImages} screen images`;
+    return { transcriptsAndNotes: 'transcript and your notes', contextDocuments: 'attached context documents' }[kind] || kind;
+  }
   const labels = { overview: 'Overview', topics: 'Topics', decisions: 'Decisions', actionItems: 'Action items', openQuestions: 'Open questions', uncertainties: 'Uncertainties' };
   const text = (tag, value, className) => { const node = document.createElement(tag); node.textContent = value; if (className) node.className = className; return node; };
   const status = message => { $('analysis-state').textContent = message; };
@@ -24,16 +40,16 @@
   }
   function renderState() {
     const tasks = state.settings?.tasks;
-    $('analysis-models').textContent = tasks ? Object.entries(tasks).map(([task, config]) => `${names[task]}: ${config.provider}${config.model ? ` · ${config.model}` : ''}`).join('  |  ') : '';
+    $('analysis-models').textContent = tasks ? Object.entries(tasks).map(([task, config]) => `${names[task]}: ${nameOf('provider', config.provider)}${config.model ? ` · ${config.model}` : ''}`).join('  |  ') : '';
     $('analysis-import').hidden = tasks?.transcription.provider !== 'imported-transcript';
     const running = state.jobs.find(job => ['queued', 'processing'].includes(job.status));
     $('analysis-start').disabled = state.recording || Boolean(running) || state.installation?.status === 'installing';
-    status(state.settingsError || (state.installation?.status === 'installing' ? state.installation.message : state.recording ? 'Save the recording before analysis. Background analysis pauses when a new recording starts.' : running ? `${running.stage.replace(/-/g, ' ')} · ${Math.round(running.progress * 100)}%${running.detail ? ` · ${running.detail}` : ''}` : state.installation?.message || state.settingsNotice || 'Analysis starts only when you confirm. Originals stay in this meeting’s folder.'));
+    status(state.settingsError || (state.installation?.status === 'installing' ? state.installation.message : state.recording ? 'Save the recording before analysis. Background analysis pauses when a new recording starts.' : running ? `${nameOf('stage', running.stage)} · ${Math.round(running.progress * 100)}%${running.detail ? ` · ${running.detail}` : ''}` : state.installation?.message || state.settingsNotice || 'Analysis starts only when you confirm. Originals stay in this meeting’s folder.'));
     updateList('analysis-jobs', state.jobs, root => {
       root.replaceChildren();
       for (const job of state.jobs) {
         const row = document.createElement('div'); row.className = 'analysis-job';
-        const caption = text('div', `${new Date(job.createdAt).toLocaleString()} · ${job.status} · ${job.stage.replace(/-/g, ' ')}`);
+        const caption = text('div', `${new Date(job.createdAt).toLocaleString()} · ${nameOf('status', job.status)} · ${nameOf('stage', job.stage)}`);
         if (job.error) caption.append(text('p', job.error, 'hint'));
         row.append(caption);
         const button = text('button', ['queued', 'processing'].includes(job.status) ? 'Pause' : 'View'); button.dataset.focusKey = job.id;
@@ -67,7 +83,7 @@
   function renderResult(result) {
     const evidence = new Map((result.evidence || []).map(item => [item.id, item]));
     $('analysis-result').hidden = !result.summary && !evidence.size;
-    $('analysis-result-label').textContent = `${new Date(result.job.createdAt).toLocaleString()} · ${result.job.status}. Check important claims against the original evidence.`;
+    $('analysis-result-label').textContent = `${new Date(result.job.createdAt).toLocaleString()} · ${nameOf('status', result.job.status)}. Check important claims against the original evidence.`;
     $('analysis-download').hidden = result.job.status !== 'ready';
     $('analysis-download').href = artifactURL(meetingId, `outputs/${result.job.id}/summary.md`);
     $('analysis-summary').replaceChildren();
@@ -102,8 +118,8 @@
     if (!isCurrent(id, revision)) return;
     if (preview.transcriptImportRequired && !retryRunId && !options.transcript.trim()) throw new Error('Paste a transcript before analyzing.');
     review = { id, revision, options: { ...options, settingsRevision: preview.settingsRevision } };
-    const uploads = preview.uploads.length ? preview.uploads.map(u => `${names[u.task]} → ${u.provider} / ${u.model}\n${u.endpoint || 'Managed provider connection'}\nShared: ${u.content.join(', ')}`).join('\n\n') : 'All selected analysis providers run locally. No meeting content will be sent to a cloud model.';
-    $('analysis-review-details').textContent = `${uploads}\n\nDuration: ${seconds(preview.durationSeconds)}\nAudio: ${preview.audioSources.join(', ') || 'None'}\nSelected images: at most ${preview.maxSelectedImages}\nContext: ${preview.includeContext ? 'Attached documents' : 'Excluded'}\n\n${preview.limitations.join('\n')}`;
+    const uploads = preview.uploads.length ? preview.uploads.map(u => `${names[u.task]}: ${nameOf('provider', u.provider)}\nModel: ${u.model}\nEndpoint: ${u.endpoint || 'Managed provider connection'}\nSends: ${u.content.map(kind => sharedContent(kind, preview)).join('; ')}`).join('\n\n') : 'All selected analysis providers run locally. No meeting content will be sent to a cloud model.';
+    $('analysis-review-details').textContent = `${uploads}\n\nDuration: ${seconds(preview.durationSeconds)}\nAudio: ${preview.audioSources.map(source => nameOf('audioSource', source)).join(', ') || 'None'}\nSelected images: at most ${preview.maxSelectedImages}\nContext: ${preview.includeContext ? 'Attached documents' : 'Excluded'}\n\n${preview.limitations.join('\n')}`;
     $('analysis-review-error').textContent = '';
     $('analysis-review-confirm').disabled = false;
     $('analysis-review-confirm').textContent = retryRunId ? 'Retry analysis' : 'Start analysis';

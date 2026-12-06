@@ -61,7 +61,7 @@ test('opening analysis only reads status; upload preview and confirmation are se
   await ui.get('analysis-start').click();
   assert.equal(running, false); assert.equal(ui.get('analysis-review').open, true);
   assert.match(ui.get('analysis-review-details').textContent, /api\.example\.test/);
-  assert.match(ui.get('analysis-review-details').textContent, /transcriptsAndNotes/);
+  assert.match(ui.get('analysis-review-details').textContent, /Sends: transcript and your notes/);
   assert.match(ui.get('analysis-review-details').textContent, /Context: Excluded/);
   ui.get('analysis-transcript').value = 'Unreviewed edit';
   await ui.get('analysis-review-confirm').click();
@@ -190,4 +190,34 @@ test('a removed speech option is reported once in the analysis status text', asy
   const ui = harness(() => state({ settingsNotice: 'The speech option saved earlier was removed.' }));
   await ui.open('A');
   assert.equal(ui.get('analysis-state').textContent, 'The speech option saved earlier was removed.');
+});
+
+test('the upload review names each provider, model, endpoint and kind of content in plain words', async () => {
+  const uploads = [
+    { task: 'transcription', provider: 'stt-api', model: 'whisper-fixture', endpoint: 'https://stt.example.test/v1', content: ['audio'] },
+    { task: 'vision', provider: 'chatgpt-plan', model: 'gpt-fixture', endpoint: null, content: ['images'] },
+    { task: 'summary', provider: 'anthropic-api', model: 'claude-fixture', endpoint: 'https://api.example.test/v1', content: ['transcriptsAndNotes', 'contextDocuments'] },
+    { task: 'summary', provider: 'future-provider', model: 'm', endpoint: null, content: ['futureContent'] }
+  ];
+  const ui = harness(({ method }) => method === 'GET' ? state() : preview({ uploads, maxSelectedImages: 60 }));
+  await ui.open('A'); ui.get('analysis-transcript').value = 'Words'; await ui.get('analysis-start').click();
+  const details = ui.get('analysis-review-details').textContent;
+  for (const raw of ['stt-api', 'chatgpt-plan', 'anthropic-api', 'transcriptsAndNotes', 'contextDocuments', 'Shared:']) assert.equal(details.includes(raw), false, raw);
+  assert.match(details, /Speech: Speech-to-text API\nModel: whisper-fixture\nEndpoint: https:\/\/stt\.example\.test\/v1\nSends: microphone and system audio/);
+  assert.match(details, /Screen: Codex \/ ChatGPT plan\nModel: gpt-fixture\nEndpoint: Managed provider connection\nSends: up to 60 screen images/);
+  assert.match(details, /Summary: Claude \/ Anthropic API\nModel: claude-fixture\nEndpoint: https:\/\/api\.example\.test\/v1\nSends: transcript and your notes; attached context documents/);
+  assert.match(details, /Summary: future-provider\n.*\n.*\nSends: futureContent/, 'an unknown value falls back to its raw id');
+  assert.match(details, /Audio: Microphone, System audio/);
+});
+
+test('analysis status shows provider names and readable stages instead of raw ids', async () => {
+  const running = job({ id: 'run-B', status: 'processing', stage: 'prepare-media', progress: 0.4 });
+  const ui = harness(({ method, url }) => url.endsWith('/run-B') ? emptyResult(running) : method === 'GET' ? state({ settings: { tasks: {
+    transcription: { provider: 'local-qwen-ane', model: 'raymondchins/qwen3-asr-1.7b-coreml-ane' }, vision: { provider: 'disabled', model: '' }, summary: { provider: 'chatgpt-plan', model: 'gpt-fixture' } } },
+    jobs: [running] }) : {});
+  await ui.open('A');
+  const models = ui.get('analysis-models').textContent;
+  assert.equal(models, 'Speech: Local Qwen3-ASR (Neural Engine) · raymondchins/qwen3-asr-1.7b-coreml-ane  |  Screen: Off  |  Summary: Codex / ChatGPT plan · gpt-fixture');
+  assert.match(ui.get('analysis-state').textContent, /^Preparing media · 40%/);
+  assert.match(ui.get('analysis-jobs').textContent, /Running · Preparing media/);
 });
