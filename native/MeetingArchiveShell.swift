@@ -46,18 +46,25 @@ protocol RecordingNotifier: AnyObject {
     func requestAuthorization()
     func post(identifier: String, title: String, body: String)
 }
-// Tells the user when an active recording has had no usable picture for about
-// ten seconds, and when the picture returns. The app polls api/status for this
-// rather than the recorder posting it: the recorder is a bare helper executable,
-// which cannot use UserNotifications, while the app process keeps running and
-// polling with its window hidden.
+// Tells the user when an active recording has had no usable picture, or an
+// enabled audio source has recorded nothing, for about ten seconds, and when it
+// returns. The app polls api/status for this rather than the recorder posting
+// it: the recorder is a bare helper executable, which cannot use
+// UserNotifications, while the app process keeps running and polling with its
+// window hidden.
 @MainActor final class RecordingAttention {
     static let lossThreshold = 10.0
     // A flapping source gets at most one loss notice per interval.
     static let minimumInterval = 120.0
-    private struct Picture { var reported = false; var lastLossNotice: Date? }
+    // `waiting` means no buffer has arrived since the recorder started. Sources
+    // deliver buffers continuously, silence included, so waiting past the
+    // threshold means the source is recording nothing.
+    static let audioTrouble: Set<String> = ["stalled", "restarting", "unavailable", "waiting"]
+    private static let sourceNames = ["microphone": "Microphone", "system": "System audio"]
+    private struct Watch { var reported = false; var lastLossNotice: Date?; var troubleSince: Date? }
     private let notifier: RecordingNotifier
-    private var pictures: [String: Picture] = [:]
+    // Recording ID, then "picture", "microphone" or "system".
+    private var watches: [String: [String: Watch]] = [:]
     private var known: Set<String>?
     private var authorizationRequested = false
     init(notifier: RecordingNotifier) { self.notifier = notifier }
@@ -71,29 +78,98 @@ protocol RecordingNotifier: AnyObject {
             notifier.requestAuthorization()
         }
         known = ids
-        pictures = pictures.filter { ids.contains($0.key) }
+        watches = watches.filter { ids.contains($0.key) }
         for recording in active {
-            guard let id = recording["id"] as? String, recording["status"] as? String == "recording" else { continue }
+            guard let id = recording["id"] as? String else { continue }
+            var parts = watches[id] ?? [:]
+            defer { watches[id] = parts }
+            // Time spent paused or preparing is not time without sound.
+            guard recording["status"] as? String == "recording" else {
+                for key in parts.keys { parts[key]?.troubleSince = nil }
+                continue
+            }
             let capture = recording["capture"] as? [String: Any] ?? [:]
             let title = recording["title"] as? String ?? "Meeting"
-            var picture = pictures[id] ?? Picture()
             let missing = (capture["pictureMissingSeconds"] as? NSNumber)?.doubleValue
-            if let missing, missing >= Self.lossThreshold, !picture.reported,
-               picture.lastLossNotice.map({ now.timeIntervalSince($0) >= Self.minimumInterval }) ?? true {
-                picture.reported = true; picture.lastLossNotice = now
-                let audio = (capture["audioSources"] as? [String: Any])?.isEmpty == false
+            let sources = (capture["audioSources"] as? [String: Any] ?? [:]).compactMapValues { ($0 as? [String: Any])?["state"] as? String }
+            func others(than part: String) -> String { Self.otherParts(excluding: part, pictureMissing: missing != nil, sources: sources) }
+            update(&parts["picture", default: Watch()], lost: missing.map { $0 >= Self.lossThreshold } ?? false, returned: missing == nil, now: now) {
                 notifier.post(identifier: "picture-" + id, title: "Meeting picture is not being recorded",
-                    body: "MinuteShelf is not receiving a picture for “\(title)”. "
-                        + (audio ? "Audio continues to record." : "No audio source is recording.")
+                    body: "MinuteShelf is not receiving a picture for “\(title)”. " + others(than: "picture")
                         + " Check that the selected window or display is visible on screen.")
-            } else if missing == nil, picture.reported {
-                picture.reported = false
+            } back: {
                 notifier.post(identifier: "picture-" + id, title: "Meeting picture is recording again",
                     body: "MinuteShelf is receiving a picture for “\(title)” again.")
             }
-            pictures[id] = picture
+            for (source, state) in sources {
+                guard let name = Self.sourceNames[source] else { continue }
+                let identifier = (source == "system" ? "system-audio-" : "microphone-") + id
+                var watch = parts[source] ?? Watch()
+                watch.troubleSince = Self.audioTrouble.contains(state) ? (watch.troubleSince ?? now) : nil
+                // Turning the microphone off is the user's choice, not a return.
+                if state == "off" { watch.reported = false }
+                let lost = watch.troubleSince.map { now.timeIntervalSince($0) >= Self.lossThreshold } ?? false
+                update(&watch, lost: lost, returned: state == "live", now: now) {
+                    notifier.post(identifier: identifier, title: "\(name) is not being recorded",
+                        body: "MinuteShelf is not receiving \(name.lowercased()) sound for “\(title)”. " + others(than: source))
+                } back: {
+                    notifier.post(identifier: identifier, title: "\(name) is recording again",
+                        body: "MinuteShelf is receiving \(name.lowercased()) sound for “\(title)” again.")
+                }
+                parts[source] = watch
+            }
         }
     }
+    private func update(_ watch: inout Watch, lost: Bool, returned: Bool, now: Date, loss: () -> Void, back: () -> Void) {
+        if lost, !watch.reported, watch.lastLossNotice.map({ now.timeIntervalSince($0) >= Self.minimumInterval }) ?? true {
+            watch.reported = true; watch.lastLossNotice = now; loss()
+        } else if returned, watch.reported {
+            watch.reported = false; back()
+        }
+    }
+    // Says what still records and what else is missing, so a notice never
+    // claims that a source continues when it does not.
+    private static func otherParts(excluding part: String, pictureMissing: Bool, sources: [String: String]) -> String {
+        if part == "picture" && sources.isEmpty { return "No audio source is recording." }
+        var continuing: [String] = [], missing: [String] = [], off: [String] = []
+        if part != "picture" { if pictureMissing { missing.append("the picture") } else { continuing.append("the picture") } }
+        for source in ["microphone", "system"] where source != part {
+            guard let state = sources[source], let name = sourceNames[source]?.lowercased() else { continue }
+            if state == "live" { continuing.append(name) }
+            else if audioTrouble.contains(state) { missing.append(name) }
+            else if state == "off" { off.append(name) }
+        }
+        func sentence(_ names: [String], _ one: String, _ many: String) -> String? {
+            guard !names.isEmpty else { return nil }
+            let text = names.joined(separator: " and ")
+            return text.prefix(1).uppercased() + text.dropFirst() + (names.count == 1 ? one : many)
+        }
+        return [sentence(continuing, " continues to record.", " continue to record."),
+                sentence(missing, " is also not being recorded.", " are also not being recorded."),
+                sentence(off, " is off.", " are off.")].compactMap { $0 }.joined(separator: " ")
+    }
+}
+enum RecordingBarStyle {
+    static let fill = NSColor.controlBackgroundColor
+    // System orange is about 2.2:1 on the light bar; a darker orange keeps the
+    // warning colour above 4.5:1 there, and system orange already passes in dark mode.
+    static let warningText = NSColor(name: "RecordingWarning") { appearance in
+        appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? .systemOrange : NSColor(srgbRed: 0.70, green: 0.31, blue: 0, alpha: 1)
+    }
+    static let warningFont = NSFont.systemFont(ofSize: NSFont.smallSystemFontSize, weight: .medium)
+}
+// A layer fill resolved again on every appearance change. A CGColor assigned
+// once keeps the light or dark value of the moment it was assigned.
+final class AppearanceFillView: NSView {
+    let fill: NSColor
+    init(fill: NSColor) {
+        self.fill = fill
+        super.init(frame: .zero)
+        wantsLayer = true; applyFill()
+    }
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+    override func viewDidChangeEffectiveAppearance() { super.viewDidChangeEffectiveAppearance(); applyFill() }
+    private func applyFill() { effectiveAppearance.performAsCurrentDrawingAppearance { layer?.backgroundColor = fill.cgColor } }
 }
 // Quit sends Stop only to recordings that can still be stopped. A recording
 // already being saved answers Stop with an error, so it is only waited for.
@@ -302,10 +378,10 @@ private final class ArchiveProjectDisclosure: NSButton { var projectId = "" }
     private let errorLabel = NSTextField(wrappingLabelWithString: "")
     private let storageLabel = NSTextField(labelWithString: "Local archive")
     private let connectionLabel = NSTextField(labelWithString: "Connecting…")
-    private let recordingBar = NSView()
+    private let recordingBar = AppearanceFillView(fill: RecordingBarStyle.fill)
     private let recordingTitle = NSTextField(labelWithString: "")
     private let recordingStatus = NSTextField(labelWithString: "")
-    private let recordingWarning = NSTextField(labelWithString: "")
+    private let recordingWarning = NSTextField(wrappingLabelWithString: "")
     private let recordingHeight: NSLayoutConstraint
     private let pauseButton = NSButton(title: "Pause", target: nil, action: nil)
     private let stopButton = NSButton(title: "Stop & Save", target: nil, action: nil)
@@ -445,10 +521,11 @@ private final class ArchiveProjectDisclosure: NSButton { var projectId = "" }
             emptyView.trailingAnchor.constraint(lessThanOrEqualTo: libraryView.trailingAnchor, constant: -35)])
     }
     private func buildRecordingBar() {
-        recordingBar.wantsLayer = true; recordingBar.layer?.backgroundColor = NSColor.controlBackgroundColor.cgColor
         recordingTitle.font = .systemFont(ofSize: 12, weight: .semibold); recordingTitle.lineBreakMode = .byTruncatingTail
         recordingStatus.font = .systemFont(ofSize: 11); recordingStatus.textColor = .secondaryLabelColor
-        recordingWarning.font = .systemFont(ofSize: 10); recordingWarning.textColor = .systemOrange; recordingWarning.lineBreakMode = .byTruncatingTail
+        // Up to two lines, so a warning about the picture and an audio source fits.
+        recordingWarning.font = RecordingBarStyle.warningFont; recordingWarning.textColor = RecordingBarStyle.warningText
+        recordingWarning.maximumNumberOfLines = 2; recordingWarning.cell?.truncatesLastVisibleLine = true
         let text = NSStackView(views: [recordingTitle, recordingStatus, recordingWarning]); text.orientation = .vertical; text.alignment = .leading; text.spacing = 2
         pauseButton.target = self; pauseButton.action = #selector(togglePause)
         stopButton.target = self; stopButton.action = #selector(stopRecording)
@@ -621,7 +698,7 @@ private final class ArchiveProjectDisclosure: NSButton { var projectId = "" }
     }
     private func updateRecordingBar() {
         guard let active = snapshot?.activeRecording else { recordingBar.isHidden = true; recordingHeight.constant = 0; return }
-        recordingBar.isHidden = false; recordingHeight.constant = active.warning.isEmpty ? 62 : 78
+        recordingBar.isHidden = false; recordingHeight.constant = active.warning.isEmpty ? 62 : 92
         recordingTitle.stringValue = active.title
         let status = statusLabel(active.status)
         recordingStatus.stringValue = status + (active.microphoneSelected ? " · Microphone " + (active.micEnabled ? "on" : "off") : " · Microphone not recorded")
