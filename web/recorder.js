@@ -243,7 +243,21 @@ function setStart() {
     : $('mic').checked && !$('mic-device').value ? 'Choose a microphone in Audio, or turn off Record microphone.'
     : '';
   $('start').disabled = !!blocked;
-  $('start-status').textContent = blocked || 'Ready to record.';
+  $('start-status').textContent = blocked || (noAudioSelected() ? 'No audio will be recorded. Turn on system audio or the microphone.' : 'Ready to record.');
+}
+function noAudioSelected() { return !$('mic').checked && !$('system').checked; }
+// Picture-only recording stays possible, but never by accident. Cancel is
+// the default button and Escape.
+function confirmPictureOnly() {
+  const dialog = $('no-audio-dialog');
+  return new Promise(resolve => {
+    const finish = value => { dialog.oncancel = dialog.onclose = $('no-audio-cancel').onclick = $('no-audio-confirm').onclick = null; if (dialog.open) dialog.close(); resolve(value); };
+    $('no-audio-cancel').onclick = () => finish(false);
+    $('no-audio-confirm').onclick = () => finish(true);
+    dialog.oncancel = event => { event.preventDefault(); finish(false); };
+    dialog.onclose = () => finish(false);
+    dialog.showModal(); $('no-audio-cancel').focus();
+  });
 }
 function renderPermissions() {
   const screenGranted = permissionState?.screenRecording === 'granted', micGranted = permissionState?.microphone === 'granted';
@@ -1169,12 +1183,13 @@ $('preview').onclick = run(async () => {
   $('preview-image').src = `data:image/jpeg;base64,${data.jpeg}`; $('preview-image').hidden = false; $('preview-placeholder').hidden = true;
   $('confirmed').disabled = false; $('confirmed').checked = false; setStart();
 });
-for (const id of ['confirmed','mic-device']) $(id).onchange = setStart;
+for (const id of ['confirmed','mic-device','system']) $(id).onchange = setStart;
 $('mic').onchange = run(async () => { renderPermissions(); if ($('mic').checked) await updatePermissions({ microphone:true }); });
 $('start').onclick = run(async () => {
   $('start').disabled = true;
-  $('start-status').textContent = 'Starting recording…';
-  try { const projectId = $('setup-project').value; const m = await post('/api/record/start', { title:$('title').value, target:selectedCaptureTarget(), previewID, confirmed:$('confirmed').checked,
+  try { if (noAudioSelected() && !await confirmPictureOnly()) return;
+    $('start-status').textContent = 'Starting recording…';
+    const projectId = $('setup-project').value; const m = await post('/api/record/start', { title:$('title').value, target:selectedCaptureTarget(), previewID, confirmed:$('confirmed').checked,
     microphone:$('mic').checked, microphoneID:$('mic-device').value, systemAudio:$('system').checked, fps:Number($('fps').value) });
     if (projectId) { try { await api(`/api/meetings/${m.id}/project`, { method:'PUT', body:JSON.stringify({ projectId }) }); } catch (error) { showMessage(`Recording started, but the project assignment could not be saved: ${error.message}`); } }
     await openMeeting(m.id); await refresh(); }

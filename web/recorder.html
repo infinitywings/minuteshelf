@@ -54,7 +54,7 @@
         <label class="check"><input id="mic" type="checkbox"> Record microphone</label>
         <select id="mic-device" aria-label="Microphone device"><option value="">Refresh the list, then choose a device</option></select>
         <p class="hint">Muting your meeting app does not mute this recorder. You can turn microphone recording off here or in the menu bar.</p>
-        <label class="check"><input id="system" type="checkbox"> Record all system audio</label>
+        <label class="check"><input id="system" type="checkbox" checked> Record all system audio</label>
         <p class="hint">Includes sound from other apps, browser tabs, and notifications.</p>
         <details class="soft-details"><summary>Video quality</summary><label>Frame rate<select id="fps"><option value="15">15 fps · Discussions, slides, papers</option><option value="30">30 fps · Live demos</option></select></label><p class="hint">H.264 · Up to 2560 pixels on the longest edge · No upscaling<br>Microphone and system audio are archived separately.</p></details>
         <div class="start-area"><p class="hint">Inform participants before recording and follow your meeting policy.</p><p id="start-status" class="hint" role="status">Choose a window and preview it before starting.</p><button id="start" class="primary wide" aria-describedby="start-status" disabled>Start recording</button></div>
@@ -148,6 +148,7 @@
   </section>
 </dialog>
 <dialog id="analysis-review" aria-labelledby="analysis-review-heading"><h2 id="analysis-review-heading">Review analysis</h2><pre id="analysis-review-details" class="analysis-review-text"></pre><p id="analysis-review-error" role="alert"></p><div class="actions"><button id="analysis-review-cancel">Cancel</button><button id="analysis-review-confirm" class="primary">Start analysis</button></div></dialog>
+<dialog id="no-audio-dialog" aria-labelledby="no-audio-heading" aria-describedby="no-audio-detail"><h2 id="no-audio-heading">Record without audio?</h2><p id="no-audio-detail">System audio and the microphone are both off. Only the picture will be recorded.</p><div class="actions"><button id="no-audio-cancel" type="button" autofocus>Cancel</button><button id="no-audio-confirm" type="button">Record Picture Only</button></div></dialog>
 <script src="/recorder.js" defer></script>
 <script src="/analysis.js" defer></script>
 </body></html>

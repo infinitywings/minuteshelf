@@ -1626,3 +1626,42 @@ test('healthy, paused and deliberately off sources are not recording warnings', 
   const paused = liveMeeting({ sources:{ microphone:{ state:'paused' }, system:{ state:'paused' } } }); paused.manifest.status = 'paused';
   assert.equal(recordingHealthOf(paused).warning, '');
 });
+
+function readyToRecord(starts) {
+  const ui = harness((url, options) => { if (url === '/api/record/start') { starts.push(JSON.parse(options.body)); throw new Error('stop after start'); } throw new Error(url); });
+  ui.run("permissionState={screenRecording:'granted',microphone:'granted'}; previewID='preview'; $('window').value='7'; $('confirmed').checked=true; setStart();");
+  return ui;
+}
+
+test('system audio is recorded by default', () => {
+  const html = fs.readFileSync(path.join(__dirname, '../web/recorder.html'), 'utf8');
+  assert.match(html, /<input id="system" type="checkbox" checked>/);
+  assert.doesNotMatch(html, /<input id="mic" type="checkbox" checked>/, 'the microphone stays an explicit choice');
+});
+
+test('with both audio sources off, the start status says so and Start asks before recording picture only', async () => {
+  const starts = [], ui = readyToRecord(starts);
+  ui.get('system').checked = true; ui.get('system').onchange();
+  assert.equal(ui.get('start-status').textContent, 'Ready to record.');
+  ui.get('system').checked = false; ui.get('system').onchange();
+  assert.equal(ui.get('start').disabled, false, 'picture-only recording is still allowed');
+  assert.equal(ui.get('start-status').textContent, 'No audio will be recorded. Turn on system audio or the microphone.');
+  const cancelled = ui.get('start').click(); await tick();
+  assert.equal(ui.get('no-audio-dialog').open, true); assert.equal(ui.document.activeElement, ui.get('no-audio-cancel'));
+  assert.equal(starts.length, 0);
+  await ui.get('no-audio-cancel').click(); await cancelled;
+  assert.equal(ui.get('no-audio-dialog').open, false); assert.equal(starts.length, 0);
+  const escaped = ui.get('start').click(); await tick();
+  ui.get('no-audio-dialog').oncancel({ preventDefault() {} }); await escaped;
+  assert.equal(starts.length, 0, 'Escape cancels');
+  const confirmed = ui.get('start').click(); await tick();
+  await ui.get('no-audio-confirm').click(); await confirmed;
+  assert.equal(starts.length, 1); assert.equal(starts[0].systemAudio, false); assert.equal(starts[0].microphone, false);
+});
+
+test('Start with an audio source on records without a confirmation', async () => {
+  const starts = [], ui = readyToRecord(starts);
+  ui.get('system').checked = true; ui.run('setStart()');
+  await ui.get('start').click();
+  assert.equal(ui.get('no-audio-dialog').open, false); assert.equal(starts.length, 1); assert.equal(starts[0].systemAudio, true);
+});
