@@ -136,3 +136,42 @@ test('a slow document upload reserves the archive before body completion', async
   assert.equal((await request(`/api/meetings/${id}/trash`, {})).status, 200);
   assert.equal(runtime.lifecycle.operations.size, 0);
 });
+
+test('agent access sidecar defaults to readable and is written atomically, 0600, inside the meeting folder', t => {
+  const f = fixture(t), { AgentAccess } = require('../server/agent-access');
+  const access = new AgentAccess({ store: f.store, lifecycle: f.lifecycle }), file = path.join(f.store.dir(f.meeting.id), 'agent-access.json');
+  assert.deepEqual(access.read(f.meeting.id), { read: true, updatedAt: null });
+  const saved = access.write(f.meeting.id, false);
+  const stored = JSON.parse(fs.readFileSync(file, 'utf8'));
+  assert.deepEqual(Object.keys(stored), ['schemaVersion', 'read', 'updatedAt']);
+  assert.equal(stored.schemaVersion, 1); assert.equal(stored.read, false); assert.equal(stored.updatedAt, saved.updatedAt);
+  assert.ok(Number.isFinite(Date.parse(stored.updatedAt)));
+  assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+  assert.deepEqual(fs.readdirSync(f.store.dir(f.meeting.id)).filter(name => name.startsWith('agent-access')), ['agent-access.json']);
+  assert.equal(access.read(f.meeting.id).read, false);
+  fs.writeFileSync(file, '{ not json'); assert.equal(access.read(f.meeting.id).read, true);
+  fs.writeFileSync(file, JSON.stringify({ schemaVersion: 1, read: true })); assert.equal(access.read(f.meeting.id).read, true);
+  for (const invalid of [undefined, 'false', 0, null]) assert.throws(() => access.write(f.meeting.id, invalid), { statusCode: 400 });
+  for (const invalid of ['../elsewhere', 'a/b']) assert.throws(() => access.write(invalid, false));
+  assert.throws(() => access.write('missing-meeting', false), { statusCode: 404 });
+});
+
+test('agent access route reads and saves the switch and refuses a meeting in Recently Deleted', async t => {
+  const f = fixture(t), { base, request } = await server(t, f), route = `/api/meetings/${f.meeting.id}/agent-access`;
+  const put = (value, token = 'lifecycle-test') => fetch(base + route, { method: 'PUT',
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body: JSON.stringify(value) });
+  assert.equal((await put({ read: false }, 'wrong')).status, 401);
+  assert.deepEqual(await (await request(route)).json(), { read: true, updatedAt: null });
+  assert.equal((await put({ read: 'no' })).status, 400);
+  const saved = await put({ read: false });
+  assert.equal(saved.status, 200); assert.equal((await saved.json()).read, false);
+  assert.equal((await (await request(route)).json()).read, false);
+  assert.equal((await request(`/api/meetings/${f.meeting.id}/trash`, {})).status, 200);
+  const refused = await put({ read: true });
+  assert.equal(refused.status, 409); assert.match((await refused.json()).error, /Recently Deleted/);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(f.root, 'trash', f.meeting.id, 'agent-access.json'), 'utf8')).read, false);
+  assert.equal((await put({ read: true })).status, 409);
+  assert.equal((await request(`/api/trash/${f.meeting.id}/restore`, {})).status, 200);
+  assert.equal((await (await request(route)).json()).read, false);
+  assert.equal((await put({ read: true })).status, 200);
+});

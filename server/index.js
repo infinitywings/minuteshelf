@@ -14,6 +14,7 @@ const { MeetingArtifacts } = require('./meeting-artifacts');
 const { MediaExports } = require('./media-export');
 const { AnalysisManager } = require('./analysis-manager');
 const { MeetingLifecycle } = require('./meeting-lifecycle');
+const { AgentAccess } = require('./agent-access');
 
 function safeEqual(a, b) {
   if (typeof a !== 'string' || typeof b !== 'string') return false;
@@ -65,6 +66,7 @@ function createRecorderServer(options = {}) {
   const openFolder = options.openFolder || (folder => promisify(execFile)('/usr/bin/open', [folder]));
   const analysis = options.analysis || new AnalysisManager({ store, artifacts, dataDirectory: dataDir, exports, dependencies: options.analysisDependencies });
   const lifecycle = new MeetingLifecycle({ store, projects, sessions, analysis, exports });
+  const agentAccess = new AgentAccess({ store, lifecycle });
   sessions.beforeStart = async () => { exports.cancelForRecording(); await analysis.cancelForRecording(); };
   const token = options.token || crypto.randomBytes(32).toString('hex');
   const cookie = crypto.randomBytes(32).toString('hex');
@@ -154,6 +156,8 @@ function createRecorderServer(options = {}) {
         const match = /^\/api\/meetings\/([a-z0-9-]{1,100})(?:\/([a-z-]+)(?:\/([^/]+))?)?$/.exec(url.pathname);
         if (match) {
           const [, id, action, file] = match;
+          // Name Recently Deleted in the refusal instead of the generic 404.
+          if (action === 'agent-access' && req.method === 'PUT') agentAccess.directory(id);
           // Reserve the archive across asynchronous bodies/uploads and native
           // recovery/control operations. A concurrent delete cannot move it
           // while any request is still writing into its original location.
@@ -163,6 +167,8 @@ function createRecorderServer(options = {}) {
           if (action === 'rename' && req.method === 'POST') return json(res, 200, lifecycle.rename(id, (await body(req)).title));
           if (action === 'trash' && req.method === 'POST') { await body(req); return json(res, 200, lifecycle.trash(id)); }
           if (!action && req.method === 'GET') return json(res, 200, { ...store.meeting(id), projectId: projects.assignment(id) });
+          if (action === 'agent-access' && req.method === 'GET') return json(res, 200, agentAccess.read(id));
+          if (action === 'agent-access' && req.method === 'PUT') return json(res, 200, agentAccess.write(id, (await body(req)).read));
           if (action === 'playback' && req.method === 'GET') return json(res, 200, exports.playback(id));
           if (action === 'playback' && req.method === 'POST') {
             const retry = (await body(req))?.retry === true;

@@ -44,6 +44,7 @@
     "package-lock.json",
     "package.json",
     "public-files.json",
+    "server/agent-access.js",
     "server/analysis-manager.js",
     "server/analysis-media.js",
     "server/analysis-providers.js",
