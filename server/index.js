@@ -15,6 +15,9 @@ const { MediaExports } = require('./media-export');
 const { AnalysisManager } = require('./analysis-manager');
 const { MeetingLifecycle } = require('./meeting-lifecycle');
 const { AgentAccess } = require('./agent-access');
+const { UpcomingStore } = require('./upcoming');
+const { AgentInbox } = require('./agent-inbox');
+const packs = require('./context-pack');
 
 function safeEqual(a, b) {
   if (typeof a !== 'string' || typeof b !== 'string') return false;
@@ -67,6 +70,21 @@ function createRecorderServer(options = {}) {
   const analysis = options.analysis || new AnalysisManager({ store, artifacts, dataDirectory: dataDir, exports, dependencies: options.analysisDependencies });
   const lifecycle = new MeetingLifecycle({ store, projects, sessions, analysis, exports });
   const agentAccess = new AgentAccess({ store, lifecycle });
+  const upcoming = new UpcomingStore(dataDir);
+  const inbox = new AgentInbox({ dataDir, store, lifecycle, agentAccess, upcoming, projects });
+  // A recording started for an upcoming meeting takes its context pack and project.
+  // Called after the recorder is running: a broken pack must not stop a recording.
+  const attachUpcoming = (upcomingId, meetingId) => {
+    try {
+      const item = upcoming.get(upcomingId);
+      if (item.state !== 'open') throw new Error(`The upcoming meeting is ${item.state}.`);
+      const pack = upcoming.pack(upcomingId);
+      if (pack) packs.writePack(store.dir(meetingId), { ...pack, origin: { ...pack.origin, upcomingId }, updatedAt: new Date().toISOString() });
+      if (item.projectId) try { projects.assign(meetingId, item.projectId); } catch {} // The project may have been deleted.
+      upcoming.markUsed(upcomingId, meetingId);
+      return { id: upcomingId, attached: true, contextPack: Boolean(pack) };
+    } catch (error) { return { id: upcomingId, attached: false, error: error.message }; }
+  };
   sessions.beforeStart = async () => { exports.cancelForRecording(); await analysis.cancelForRecording(); };
   const token = options.token || crypto.randomBytes(32).toString('hex');
   const cookie = crypto.randomBytes(32).toString('hex');
@@ -121,7 +139,8 @@ function createRecorderServer(options = {}) {
           // Recheck after reading the body: a desktop quit can begin while a
           // slow request is arriving. Never spawn a recorder after shutdown.
           if (server.shuttingDown) return json(res, 503, { error: 'The app is quitting. Reopen it before starting a recording.' });
-          return json(res, 201, await sessions.start(input));
+          const meeting = await sessions.start(input);
+          return json(res, 201, input.upcomingId === undefined || input.upcomingId === null ? meeting : { ...meeting, upcoming: attachUpcoming(input.upcomingId, meeting.id) });
         }
         if (url.pathname === '/api/meetings' && req.method === 'GET') return json(res, 200, store.list().map(m => {
           if (!m.archiveError) {
@@ -131,6 +150,9 @@ function createRecorderServer(options = {}) {
           return { ...m, projectId: projects.read().meetingProjects[m.id] || null, notesPreview: m.archiveError.message };
         }));
         if (url.pathname === '/api/trash' && req.method === 'GET') return json(res, 200, lifecycle.list());
+        if (url.pathname === '/api/upcoming' && req.method === 'GET') return json(res, 200, upcoming.list());
+        const upcomingMatch = /^\/api\/upcoming\/(u-[a-f0-9]{32})\/dismiss$/.exec(url.pathname);
+        if (upcomingMatch && req.method === 'POST') { await body(req); return json(res, 200, upcoming.dismiss(upcomingMatch[1])); }
         const restoreMatch = /^\/api\/trash\/([a-z0-9-]{1,100})\/restore$/.exec(url.pathname);
         if (restoreMatch && req.method === 'POST') { await body(req); return json(res, 200, lifecycle.restore(restoreMatch[1])); }
         if (url.pathname === '/api/projects' && req.method === 'GET') return json(res, 200, projects.list());
@@ -157,7 +179,7 @@ function createRecorderServer(options = {}) {
         if (match) {
           const [, id, action, file] = match;
           // Name Recently Deleted in the refusal instead of the generic 404.
-          if (action === 'agent-access' && req.method === 'PUT') agentAccess.directory(id);
+          if (['agent-access', 'context-pack'].includes(action) && !['GET', 'HEAD'].includes(req.method)) agentAccess.directory(id);
           // Reserve the archive across asynchronous bodies/uploads and native
           // recovery/control operations. A concurrent delete cannot move it
           // while any request is still writing into its original location.
@@ -169,6 +191,19 @@ function createRecorderServer(options = {}) {
           if (!action && req.method === 'GET') return json(res, 200, { ...store.meeting(id), projectId: projects.assignment(id) });
           if (action === 'agent-access' && req.method === 'GET') return json(res, 200, agentAccess.read(id));
           if (action === 'agent-access' && req.method === 'PUT') return json(res, 200, agentAccess.write(id, (await body(req)).read));
+          if (action === 'context-pack') {
+            const folder = agentAccess.directory(id); store.manifest(id);
+            if (req.method === 'GET') return json(res, 200, { pack: packs.readPack(packs.packFile(folder, true)) });
+            if (req.method === 'DELETE') { await body(req); return json(res, 200, { deleted: packs.deletePack(folder) }); }
+            if (req.method === 'PUT') {
+              const input = await body(req);
+              let current = null;
+              try { current = packs.readPack(packs.packFile(folder, true)); } catch {} // The operator's edit replaces a damaged pack.
+              const parsed = packs.parseContent({ glossary: input.glossary, brief: input.brief, sources: input.sources === undefined ? current?.sources || [] : input.sources });
+              if (parsed.reasons) return json(res, 400, { error: parsed.reasons[0], reasons: parsed.reasons });
+              return json(res, 200, { pack: packs.writePack(folder, packs.makePack(parsed.value, { by: 'operator', upcomingId: current?.origin.upcomingId || null })) });
+            }
+          }
           if (action === 'playback' && req.method === 'GET') return json(res, 200, exports.playback(id));
           if (action === 'playback' && req.method === 'POST') {
             const retry = (await body(req))?.retry === true;
@@ -231,7 +266,7 @@ function createRecorderServer(options = {}) {
     } catch (error) { if (!res.headersSent) json(res, error.statusCode || 400, { error: error.message }); else res.destroy(); }
     finally { releaseMeeting?.(); }
   });
-  return { server, store, sessions, projects, artifacts, exports, analysis, lifecycle, token, config };
+  return { server, store, sessions, projects, artifacts, exports, analysis, lifecycle, upcoming, inbox, token, config };
 }
 if (require.main === module) {
   const runtime = createRecorderServer();
