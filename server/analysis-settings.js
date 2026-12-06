@@ -52,7 +52,7 @@ function validateSettings(input) {
 }
 function loadSettings(dataDirectory) {
   const file = path.join(dataDirectory, 'settings', 'analysis-preferences.json');
-  if (!fs.existsSync(file)) throw fail('Open Settings → Analysis, choose providers, and save your preferences.');
+  if (!fs.existsSync(file)) throw fail('Open Settings → Analysis and choose providers.');
   if (fs.statSync(file).size > 65536) throw fail('Analysis settings are too large.');
   let input; try { input = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { throw fail('Analysis settings could not be read. Save them again.'); }
   return validateSettings(input);

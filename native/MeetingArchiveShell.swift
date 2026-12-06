@@ -222,6 +222,7 @@ struct ArchiveShellSnapshot {
     let busy: Bool
     let notesDirty: Bool
     let message: String
+    let messageIsError: Bool
     let permissions: [String: String]
     let settingsError: String
     let settingsChecking: Bool
@@ -259,6 +260,7 @@ struct ArchiveShellSnapshot {
         busy = value["busy"] as? Bool ?? false
         notesDirty = value["notesDirty"] as? Bool ?? false
         message = value["message"] as? String ?? ""
+        messageIsError = value["messageKind"] as? String != "info"
         let settings = value["settings"] as? [String: Any] ?? [:]
         permissions = settings["permissions"] as? [String: String] ?? [:]
         settingsError = settings["error"] as? String ?? ""
@@ -610,6 +612,8 @@ private final class ArchiveProjectDisclosure: NSButton { var projectId = "" }
         connectionLabel.textColor = snapshot.connected ? .secondaryLabelColor : .systemOrange
         storageLabel.stringValue = snapshot.freeBytes.map { ByteCountFormatter.string(fromByteCount: Int64(max(0, $0)), countStyle: .file) + " available" } ?? "Local archive"
         storageLabel.toolTip = snapshot.archivePath
+        // The page marks transient confirmations as info; only errors are red.
+        errorLabel.textColor = snapshot.message.isEmpty || snapshot.messageIsError ? .systemRed : .secondaryLabelColor
         errorLabel.stringValue = snapshot.message.isEmpty && !snapshot.connected ? "The local service is disconnected. Your saved recordings remain on this Mac." : snapshot.message
         updateLibrary(); updateRecordingBar(); updateSettings(); refreshControls()
     }

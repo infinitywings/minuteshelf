@@ -72,9 +72,11 @@ function enableNativeShell() {
   nativeShell = true; document.body.classList.toggle('native-shell', true);
   closeSettings(false); publishDesktopState(true); return true;
 }
-function sendNativeCommand(action) {
+// `tab` lets a page control open a specific Settings tab; ⌘, sends none and
+// the native window keeps the tab last used.
+function sendNativeCommand(action, tab) {
   if (!nativeShell || !['search','settings'].includes(action)) return false;
-  try { window.webkit.messageHandlers.meetingArchiveState.postMessage({ version:1, event:'command', action }); return true; }
+  try { window.webkit.messageHandlers.meetingArchiveState.postMessage({ version:1, event:'command', action, ...(action === 'settings' && tab === 'analysis' ? { tab } : {}) }); return true; }
   catch { return false; }
 }
 function validatedDesktopCommand(action, payload) {

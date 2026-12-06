@@ -41,7 +41,7 @@ function harness(handler = request => { if (request.method === 'GET') return sta
     artifactURL: (id, relative) => `/artifact/${id}/${relative}`, artifactLink(id, relative, label) { const a = new Element('a'); a.href = `/artifact/${id}/${relative}`; a.textContent = label; return a; },
     seconds: number => `${number}s`, selectMeetingTab(tab) { navigation.push({ tab }); }, async seek(time, playing) { navigation.push({ time, playing }); },
     async jumpToSource(evidence) { navigation.push({ source: evidence.source, startMs: evidence.startMs }); }, showMessage(message) { get('message').textContent = message; },
-    sendNativeCommand(command) { native.push(command); return true; }
+    sendNativeCommand(command, tab) { native.push(tab ? `${command}:${tab}` : command); return true; }
   });
   function $(id) { return get(id); }
   vm.runInContext(fs.readFileSync(path.join(__dirname, '../web/analysis.js'), 'utf8'), context);
@@ -183,6 +183,7 @@ test('meeting analysis opens native settings without starting a model download',
   const ui = harness(({ method, url }) => method === 'GET' ? state({ settings: { tasks: { transcription: { provider: 'local-qwen', model: 'fixture-local' } } } }) : {});
   await ui.open('A'); await ui.get('analysis-settings').click();
   assert.equal(ui.requests.some(r => r.method === 'POST'), false);
+  assert.deepEqual(ui.native, ['settings:analysis'], 'the button asks for the Analysis tab');
   assert.equal(ui.get('analysis-review').open, false);
 });
 

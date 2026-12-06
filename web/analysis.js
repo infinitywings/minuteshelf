@@ -132,7 +132,7 @@
     finally { if (isCurrent(pending.id, pending.revision)) $('analysis-review-confirm').disabled = false; }
   }
   $('analysis-start').onclick = guarded(() => beginReview());
-  $('analysis-settings').onclick = () => { if (!sendNativeCommand('settings')) status('Open the installed MinuteShelf app and choose Settings → Analysis to configure providers and credentials.'); };
+  $('analysis-settings').onclick = () => { if (!sendNativeCommand('settings', 'analysis')) status('Open the installed MinuteShelf app and choose Settings → Analysis to configure providers and credentials.'); };
   $('analysis-review-cancel').onclick = () => { review = null; $('analysis-review').close(); };
   window.meetingAnalysis = {
     setAvailable(value) { available = value; },
