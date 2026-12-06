@@ -77,6 +77,98 @@ func speechPauseWindows(_ samples: [Int16], capSeconds: Double? = 16) -> [Range<
     return zip(cuts, cuts.dropFirst()).map { $0..<$1 }
 }
 
+/// Qwen2 byte-level BPE from the model's vocab.json alone (the model folder has no merges.txt). In this vocabulary every
+/// merged piece has id 256 + its merge rank, so merging the adjacent pair whose joined piece has the lowest id follows
+/// merges.txt exactly: checked against the reference Qwen3-ASR merges.txt on 211,659 strings, with no difference.
+struct SpeechTokenizer {
+    private let ids: [[UInt8]: Int]
+    /// `pieces` maps a token id to its bytes.
+    init(pieces: [Int: [UInt8]]) { ids = Dictionary(pieces.map { ($0.value, $0.key) }, uniquingKeysWith: min) }
+    /// Qwen2's pre-tokenizer pattern; text is NFC-normalized first, as the reference tokenizer does.
+    private static let pattern = try! NSRegularExpression(pattern: #"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"#)
+    func encode(_ text: String) -> [Int] {
+        let normalized = text.precomposedStringWithCanonicalMapping as NSString
+        return Self.pattern.matches(in: normalized as String, range: NSRange(location: 0, length: normalized.length))
+            .flatMap { merge(Array(normalized.substring(with: $0.range).utf8)) }
+    }
+    private func merge(_ bytes: [UInt8]) -> [Int] {
+        var parts = bytes.map { [$0] }
+        while parts.count > 1 {
+            var best: (id: Int, at: Int)? = nil
+            for i in 0..<parts.count - 1 {
+                if let id = ids[parts[i] + parts[i + 1]], id < best?.id ?? .max { best = (id, i) }
+            }
+            guard let best else { break }
+            parts[best.at] += parts[best.at + 1]; parts.remove(at: best.at + 1)
+        }
+        return parts.compactMap { ids[$0] }
+    }
+}
+
+/// A meeting glossary in the decoder's system message, where Qwen3-ASR's chat template puts context text.
+/// Terms only, joined by ", ": an explanatory sentence there once made the model translate Chinese speech.
+enum SpeechGlossary {
+    static let maxTerms = 200, maxLength = 48, separator = ", "
+    /// The context pack's term rule, applied again because the helper does not trust its caller: trimmed, 1 to 48
+    /// characters, one line, no control characters. Other terms and repeats are dropped; at most 200 are kept.
+    static func sanitized(_ terms: [String]) -> [String] {
+        var seen = Set<String>(), kept: [String] = []
+        for raw in terms {
+            let term = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard (1...maxLength).contains(term.count), !term.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) || CharacterSet.newlines.contains($0) }),
+                  seen.insert(term).inserted else { continue }
+            kept.append(term)
+            if kept.count == maxTerms { break }
+        }
+        return kept
+    }
+    /// Decoder rows left for the glossary in the longest window: the cache minus the prompt around 16 s of audio and
+    /// that window's token limit. Every window then fits with the same glossary.
+    static func budget(prefix: Int, suffix: Int) -> Int {
+        Speech.cacheRows - prefix - suffix - speechAudioTokens(melFrames: 16 * Speech.sampleRate / 160) - speechTokenLimit(samples: 16 * Speech.sampleRate)
+    }
+    /// The highest-ranked terms whose joined text fits `budget` tokens: lower-ranked terms are dropped from the end.
+    static func fit(_ terms: [String], budget: Int, encode: (String) -> [Int]) -> (used: Int, ids: [Int]) {
+        var best: (used: Int, ids: [Int]) = (0, [])
+        for count in terms.indices.map({ $0 + 1 }) {
+            let ids = encode(terms[..<count].joined(separator: separator))
+            guard ids.count <= budget else { break }
+            best = (count, ids)
+        }
+        return best
+    }
+    /// The prompt prefix with the glossary ids after `<|im_start|>system\n`. No glossary leaves the prefix unchanged.
+    static func prefix(_ prefix: [Int], glossary: [Int]) throws -> [Int] {
+        guard !glossary.isEmpty else { return prefix }
+        guard prefix.starts(with: systemHeader) else { throw SpeechFailure("The model prompt has no system message for a glossary") }
+        return systemHeader + glossary + prefix.dropFirst(systemHeader.count)
+    }
+    /// `<|im_start|>`, `system`, `\n`.
+    static let systemHeader = [151644, 8948, 198]
+
+    /// Where the glossary is used, from measuring it on an English talk and a mostly-Chinese meeting (2026-12-05).
+    /// On English speech it fixed most misheard terms. On Chinese and mixed speech it made the model translate into
+    /// English or drop text; forcing the language instead stopped the translation but made it recite the glossary in a
+    /// near-silent window. So it is tried only on a window the model calls English without it (`language English`),
+    /// and kept only if that decode is still English and does not read out glossary terms in a row; otherwise the
+    /// window keeps its plain decode.
+    static let englishHeader = [SpeechHeaderRule.languageToken, SpeechHeaderRule.english]
+    static func tries(plainHeader: [Int]) -> Bool { plainHeader == englishHeader }
+    static func keeps(generated: [Int], text: String, terms: [String]) -> Bool {
+        generated.starts(with: englishHeader) && !recites(text, terms: terms)
+    }
+    /// Three or more glossary terms in a row, separated only by commas, are a recital, not speech.
+    static func recites(_ text: String, terms: [String]) -> Bool {
+        let known = Set(terms.map { $0.lowercased() })
+        var run = 0
+        for part in text.split(whereSeparator: { ",，、;".contains($0) }) {
+            run = known.contains(part.trimmingCharacters(in: .whitespacesAndNewlines.union(CharacterSet(charactersIn: ".。!?！？"))).lowercased()) ? run + 1 : 0
+            if run >= 3 { return true }
+        }
+        return false
+    }
+}
+
 /// Prompt rows: the fixed prefix, one placeholder (-1) per audio token, the fixed suffix.
 struct SpeechPrompt: Equatable {
     let ids: [Int]
@@ -154,6 +246,8 @@ struct SpeechRequest: Decodable {
     let runDirectory: String
     let audio: [SpeechChunk]
     let attemptID: String?
+    /// Glossary terms, highest ranked first. Sanitized again by `SpeechGlossary.sanitized`.
+    let glossary: [String]?
 
     func validated() throws -> SpeechRequest {
         guard provider == Speech.provider else { throw SpeechFailure("This helper serves only the \(Speech.provider) provider") }

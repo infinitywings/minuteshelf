@@ -194,6 +194,46 @@ import Foundation
         try rejects("a stereo file") { _ = try speechReadWave(wave(rate: 16000, channels: 2, samples: [1, 2], extra: false)) }
         try rejects("not a wave file") { _ = try speechReadWave(Data("hello world!".utf8)) }
 
+        // Glossary: the encoder against the reference tokenizer, then sanitizing, budget and prompt layout.
+        func bytes(_ hex: String) -> [UInt8] { stride(from: 0, to: hex.count, by: 2).map { UInt8(hex.dropFirst($0).prefix(2), radix: 16)! } }
+        let fixture = try JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: "test/local-speech-bpe.json"))) as! [String: Any]
+        let tokenizer = SpeechTokenizer(pieces: Dictionary(uniqueKeysWithValues: (fixture["pieces"] as! [String: String]).map { (Int($0.key)!, bytes($0.value)) }))
+        for item in fixture["cases"] as! [[String: Any]] {
+            let text = item["text"] as! String, ids = item["ids"] as! [Int]
+            try check(tokenizer.encode(text) == ids, "\(text.debugDescription) encodes as the reference tokenizer does: \(tokenizer.encode(text)) vs \(ids)")
+        }
+        let tiny = SpeechTokenizer(pieces: [0: [97], 1: [98], 2: [99], 10: [98, 99], 11: [97, 98]])
+        try check(tiny.encode("abc") == [0, 10], "the pair whose piece has the lowest id merges first")
+        try check(tiny.encode("") == [], "empty text has no tokens")
+
+        try check(SpeechGlossary.sanitized(["  PyTorch ", "PyTorch", "", "two\nlines", "tab\there", "bell\u{7}", String(repeating: "x", count: 49), String(repeating: "长", count: 48), "张伟"])
+                  == ["PyTorch", String(repeating: "长", count: 48), "张伟"], "terms are trimmed, one line, 1 to 48 characters, without control characters, once")
+        try check(SpeechGlossary.sanitized((0..<250).map { "term \($0)" }).count == 200, "at most 200 terms are kept")
+        let prefix = [151644, 8948, 198, 151645, 198, 151644, 872, 198, 151669], suffix = [151670, 151645, 198, 151644, 77091, 198]
+        let budget = SpeechGlossary.budget(prefix: prefix.count, suffix: suffix.count)
+        try check(budget == 145, "a 16 s window leaves 145 rows for the glossary")
+        let full = try SpeechGlossary.prefix(prefix, glossary: [Int](repeating: 5, count: budget))
+        let withGlossary = SpeechPrompt(prefix: full, audioTokens: speechAudioTokens(melFrames: 1600), suffix: suffix + [11528, 6364, 151704])
+        try check(withGlossary.fits(tokenLimit: speechTokenLimit(samples: 16 * 16000) - 3), "a 16 s window with a full glossary fits the cache; the fixed header counts against the token limit")
+        try check(!SpeechPrompt(prefix: full + [5], audioTokens: 208, suffix: suffix + [11528, 6364, 151704]).fits(tokenLimit: 141), "one glossary token more would not fit")
+        let bytesEncode: (String) -> [Int] = { Array($0.utf8).map(Int.init) }
+        try check(SpeechGlossary.fit(["aa", "bbb", "c"], budget: 7, encode: bytesEncode) == (2, bytesEncode("aa, bbb")), "the highest-ranked terms that fit are used, joined by a comma")
+        try check(SpeechGlossary.fit(["aa", String(repeating: "b", count: 20), "c"], budget: 7, encode: bytesEncode).used == 1, "terms after one that does not fit are dropped")
+        try check(SpeechGlossary.fit(["toolong"], budget: 3, encode: bytesEncode) == (0, []) && SpeechGlossary.fit([], budget: 3, encode: bytesEncode) == (0, []), "no fitting term gives no glossary")
+        try check(try SpeechGlossary.prefix(prefix, glossary: []) == prefix, "without a glossary the prompt is unchanged")
+        try check(try SpeechGlossary.prefix(prefix, glossary: [7, 8]) == [151644, 8948, 198, 7, 8, 151645, 198, 151644, 872, 198, 151669], "the glossary sits inside the system message")
+        try rejects("a prompt without a system message") { _ = try SpeechGlossary.prefix([151644, 872, 198], glossary: [7]) }
+        let english = [SpeechHeaderRule.languageToken, SpeechHeaderRule.english], chinese = [SpeechHeaderRule.languageToken, SpeechHeaderRule.chinese]
+        try check(SpeechGlossary.tries(plainHeader: english) && !SpeechGlossary.tries(plainHeader: chinese) && !SpeechGlossary.tries(plainHeader: [SpeechHeaderRule.languageToken, SpeechHeaderRule.none]),
+                  "the glossary is tried only where the model hears English without it")
+        let terms = ["PyTorch", "LoRA", "A*", "Kubernetes"]
+        try check(SpeechGlossary.keeps(generated: english + [151704, 5], text: "selected by LoRA and PyTorch.", terms: terms), "an English decode that uses the terms is kept")
+        try check(!SpeechGlossary.keeps(generated: chinese + [151704, 5], text: "公式", terms: terms), "a decode that switched language is not kept")
+        try check(!SpeechGlossary.keeps(generated: [SpeechHeaderRule.languageToken, SpeechHeaderRule.none, 151704], text: "", terms: terms), "a decode that hears no speech is not kept")
+        try check(SpeechGlossary.recites("PyTorch, LoRA, a*, and more", terms: terms) && SpeechGlossary.recites("Kubernetes、PyTorch、LoRA。", terms: terms), "three glossary terms in a row are a recital")
+        try check(!SpeechGlossary.recites("PyTorch, LoRA, and Kubernetes", terms: terms) && !SpeechGlossary.recites("PyTorch and LoRA and Kubernetes", terms: terms), "terms inside speech are not a recital")
+        try check(!SpeechGlossary.keeps(generated: english + [151704, 5], text: "PyTorch, LoRA, Kubernetes, A*", terms: terms), "a recital is not kept")
+
         // Request validation.
         func request(_ provider: String, path: String = "media/x/audio/system-000000.wav", attempt: String? = "0f-1") throws -> SpeechRequest {
             let json = ["provider": provider, "model": "m", "modelPath": "/m", "runDirectory": "/r", "attemptID": attempt as Any,
