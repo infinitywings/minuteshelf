@@ -95,7 +95,9 @@ test('audio export mapping preserves delay, within-file gaps and accumulated dri
 test('new recording cancels a live export even when its historical manifest is damaged', async t => {
   const {root,archives,artifacts,m}=fixture(t);
   // A harmless named sleeper exercises the real worker PID/name check and SIGTERM.
-  const binary=path.join(root,'archive-export');fs.copyFileSync('/bin/sleep',binary);fs.chmodSync(binary,0o700);
+  // It is a symbolic link, not a copy: macOS sometimes kills a freshly copied binary at
+  // its first exec when the machine is busy, which made these tests fail under load.
+  const binary=path.join(root,'archive-export');fs.symlinkSync('/bin/sleep',binary);
   const child=spawn(binary,['30'],{stdio:'ignore'});
   const exited=new Promise(resolve=>child.once('exit',resolve));
   t.after(async()=>{child.kill('SIGTERM');await exited;});
@@ -218,7 +220,7 @@ async function sleeper(t, root) {
   // A harmless sleeper named like the worker exercises the PID/name check,
   // its own process group and real signals. A copied system binary may exit
   // by SIGKILL on any signal, so tests assert that it stops, not how.
-  const binary=path.join(root,'archive-export');fs.copyFileSync('/bin/sleep',binary);fs.chmodSync(binary,0o700);
+  const binary=path.join(root,'archive-export');fs.symlinkSync('/bin/sleep',binary);
   const child=spawn(binary,['30'],{stdio:'ignore',detached:true});
   const exited=new Promise(resolve=>child.once('exit',(code,signal)=>resolve(signal||code)));
   t.after(async()=>{try{process.kill(child.pid,'SIGKILL');}catch{}await exited;});
@@ -272,7 +274,7 @@ test('HTTP cancel stops an export job and requires auth', async t => {
 });
 function sleeperExports(t, f) {
   // Real processes named like the worker, so liveness checks behave as in use.
-  const binary = path.join(f.root, 'archive-export'); fs.copyFileSync('/bin/sleep', binary); fs.chmodSync(binary, 0o700);
+  const binary = path.join(f.root, 'archive-export'); fs.symlinkSync('/bin/sleep', binary);
   const children = [];
   t.after(() => { for (const child of children) { child.removeAllListeners('close'); try { process.kill(child.pid, 'SIGKILL'); } catch {} } });
   const exports = new MediaExports(f.archives, f.artifacts, { binary, killGraceMs: 50,

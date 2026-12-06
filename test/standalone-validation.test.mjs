@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { parseArguments, isWithin, parseLibraries, parseRpaths, resolveLibrary, parseSmokeResult, validateSmokeResult, validateCodexVersion, validateCodexProtocol } from '../tools/test-standalone.mjs';
-import { appIdentity, runtimeModules, shippedFiles, validateBundleContents, validateBuildInformation, validateBundlePlist, validateAppSignature } from '../tools/bundle-policy.mjs';
+import { appIdentity, integrationFiles, runtimeModules, shippedFiles, validateBundleContents, validateBuildInformation, validateBundlePlist, validateAppSignature } from '../tools/bundle-policy.mjs';
 
 function fixture(t) {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'meeting-standalone-unit-')));
@@ -24,6 +24,13 @@ function fixture(t) {
 const integrations = path.join(import.meta.dirname, '..', 'integrations');
 const readJSON = file => JSON.parse(fs.readFileSync(path.join(integrations, file), 'utf8'));
 const listFiles = root => fs.readdirSync(root, { recursive:true }).filter(name => fs.statSync(path.join(root, name)).isFile()).sort();
+
+test('every integration file ships in the app bundle', () => {
+  const walk = directory => fs.readdirSync(directory, { withFileTypes: true }).flatMap(entry => entry.isDirectory() ? walk(path.join(directory, entry.name)) : entry.name === '.DS_Store' ? [] : [path.join(directory, entry.name)]);
+  const present = walk(integrations).map(file => 'integrations/' + path.relative(integrations, file)).sort();
+  assert.deepEqual(present, [...integrationFiles].sort(), 'Add new integration files to integrationFiles in tools/bundle-policy.mjs.');
+  for (const file of integrationFiles) assert.ok(shippedFiles().includes(`Contents/Resources/${file}`));
+});
 
 test('the Claude Code marketplace installs the minuteshelf plugin, which launches the bundled MCP helper', () => {
   const marketplace = readJSON('claude-code/.claude-plugin/marketplace.json');

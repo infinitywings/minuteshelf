@@ -25,6 +25,18 @@ export const runtimeModules = Object.freeze([
 ]);
 // The read-only MCP server agents start with the bundled Node. Node built-ins only.
 export const mcpFiles = Object.freeze(['mcp/minuteshelf-mcp.js']);
+// What connects Claude Code and Codex to the MCP server: a local Claude Code
+// marketplace with the plugin, and the Codex instructions and skills.
+export const integrationFiles = Object.freeze([
+  'integrations/claude-code/.claude-plugin/marketplace.json',
+  'integrations/claude-code/plugins/minuteshelf/.claude-plugin/plugin.json',
+  'integrations/claude-code/plugins/minuteshelf/.mcp.json',
+  'integrations/claude-code/plugins/minuteshelf/skills/meeting-recall/SKILL.md',
+  'integrations/claude-code/plugins/minuteshelf/skills/meeting-summary/SKILL.md',
+  'integrations/codex/README.md',
+  'integrations/codex/skills/meeting-recall/SKILL.md',
+  'integrations/codex/skills/meeting-summary/SKILL.md'
+]);
 export const webFiles = Object.freeze([
   'web/recorder.html', 'web/recorder.js', 'web/recorder.css', 'web/analysis.js',
   'web/brand/meeting-archive-mark.png'
@@ -44,6 +56,7 @@ export function shippedFiles({ signed = true } = {}) {
       .map(name => `Contents/Resources/Licenses/${name}`),
     ...binaryFiles,
     ...[...runtimeModules, ...mcpFiles, ...webFiles, 'tools/local-asr.py', 'tools/local-speech-model.lock.json'].map(name => `Contents/Resources/runtime/${name}`),
+    ...integrationFiles.map(name => `Contents/Resources/${name}`),
     ...(signed ? ['Contents/_CodeSignature/CodeResources'] : [])
   ].sort();
 }

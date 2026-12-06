@@ -6,7 +6,7 @@ import crypto from 'node:crypto';
 import { builtinModules } from 'node:module';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { appIdentity, mcpFiles, webFiles, validateBundleContents, validateBundlePlist, validateAppSignature } from './bundle-policy.mjs';
+import { appIdentity, integrationFiles, mcpFiles, webFiles, validateBundleContents, validateBundlePlist, validateAppSignature } from './bundle-policy.mjs';
 
 const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const build = path.join(root, '.build');
@@ -137,6 +137,7 @@ try {
   if (JSON.stringify(mcpModules) !== JSON.stringify([...mcpFiles].sort())) throw new Error(`MCP modules differ from the shipping policy: ${mcpModules.join(', ')}`);
   for (const file of mcpFiles) copyFile(path.join(root, file), path.join(runtime, file));
   for (const file of webFiles) copyFile(path.join(root, file), path.join(runtime, file));
+  for (const file of integrationFiles) copyFile(path.join(root, file), path.join(resources, file));
   copyFile(path.join(root, 'LICENSE'), path.join(resources, 'LICENSE'));
   copyFile(path.join(vendor, 'LICENSE'), path.join(resources, 'Licenses', 'Node-LICENSE.txt'));
   copyFile(path.join(root, 'tools', 'node-runtime.lock.json'), path.join(resources, 'Licenses', 'Node-runtime.lock.json'));

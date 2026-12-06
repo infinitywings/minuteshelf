@@ -1,7 +1,7 @@
 {
   "name": "minuteshelf",
   "displayName": "MinuteShelf",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "description": "Read MinuteShelf meeting records and answer questions or write summaries with cited evidence.",
   "author": {
     "name": "MinuteShelf"
