@@ -60,7 +60,7 @@ function meeting(id, notes = `Notes ${id}`, title = id) {
     selection:{ window:{ app:'Test', title:'Test' }, systemAudio:false }, preset:{ fps:15 }, capture:{}, timeline:{ originPTS:{ seconds:0 } },
     segments:[], recovered:[], gaps:[], interruptedTail:[], bookmarks:[] } };
 }
-function harness(handler = () => { throw new Error('Unexpected request'); }, { native = false, trash = () => [], playback = () => ({ status:'ready',path:'exports/prepared/recording.m4a' }) } = {}) {
+function harness(handler = () => { throw new Error('Unexpected request'); }, { native = false, trash = () => [], playback = () => ({ status:'ready',path:'exports/prepared/recording.m4a' }), agentAccess = () => ({ read:true, updatedAt:null }) } = {}) {
   const elements = new Map(), timers = new Map(), listeners = new Map(); let timerId = 0, clock = 0;
   const document = {};
   document.body = new Element('body', document); document.activeElement = document.body;
@@ -79,6 +79,7 @@ function harness(handler = () => { throw new Error('Unexpected request'); }, { n
       if (url === '/api/trash') data = trash();
       else if (url.endsWith('/artifacts')) data = { folder:'/test', documents:[], entries:[], exports:[], generatedContentAvailable:false };
       else if (url.endsWith('/playback')) data = await playback(url, options);
+      else if (url.endsWith('/agent-access') && !options.method) data = await agentAccess(url);
       else data = await handler(url, options);
       return { ok:true, json:async () => data };
     }
@@ -1762,4 +1763,46 @@ test('a repeating polling error is announced once and stays dismissed while it r
   failing = false; await ui.run('refresh().catch(reportPollingError)');
   failing = true; await ui.run('refresh().catch(reportPollingError)');
   assert.equal(ui.get('message-bar').hidden, false, 'a new failure after recovery is shown again');
+});
+
+test('the Files tab shows each meeting\'s agent access and saves a change with an info message', async () => {
+  const saves = [];
+  const ui = harness((url, options) => {
+    if (url === '/api/meetings/A') return meeting('A');
+    if (url === '/api/meetings/A/agent-access' && options.method === 'PUT') { saves.push(JSON.parse(options.body)); return { read:saves.at(-1).read, updatedAt:'2026-12-05T12:00:00Z' }; }
+    throw new Error(url);
+  }, { agentAccess:url => ({ read:url !== '/api/meetings/A/agent-access', updatedAt:null }) });
+  await ui.run("openMeeting('A')");
+  const box = ui.get('agent-access');
+  assert.equal(box.checked, false); assert.equal(box.disabled, false);
+  box.checked = true; await box.onchange();
+  assert.deepEqual(saves, [{ read:true }]);
+  assert.equal(box.checked, true); assert.equal(box.disabled, false);
+  assert.equal(ui.get('message').textContent, 'Claude Code and Codex can read this meeting through MinuteShelf.');
+  assert.equal(ui.get('message-bar').dataset.kind, 'info');
+  box.checked = false; await box.onchange();
+  assert.deepEqual(saves.at(-1), { read:false });
+  assert.equal(ui.get('message').textContent, 'Claude Code and Codex can no longer read this meeting through MinuteShelf.');
+});
+
+test('a refused agent access change restores the switch and shows the reason', async () => {
+  const ui = harness((url, options) => {
+    if (url === '/api/meetings/A') return meeting('A');
+    if (options.method === 'PUT') throw new Error('Restore this meeting from Recently Deleted before changing agent access.');
+    throw new Error(url);
+  });
+  await ui.run("openMeeting('A')");
+  const box = ui.get('agent-access');
+  assert.equal(box.checked, true);
+  box.checked = false; await box.onchange();
+  assert.equal(box.checked, true); assert.equal(box.disabled, false);
+  assert.match(ui.get('message').textContent, /Recently Deleted/);
+  assert.equal(ui.get('message-bar').dataset.kind, 'error');
+});
+
+test('the agent access switch states what it does not control', () => {
+  const html = fs.readFileSync(path.join(__dirname, '../web/recorder.html'), 'utf8');
+  const card = /<section class="card agent-access-card">[\s\S]*?<\/section>/.exec(html)?.[0] || '';
+  assert.match(card, /<input id="agent-access" type="checkbox" checked disabled> Claude Code and Codex can read this meeting through MinuteShelf<\/label>/);
+  assert.match(card, /It cannot stop an agent you allow to read files on this Mac from opening the meeting folder directly\./);
 });
