@@ -66,7 +66,7 @@ function harness(handler = () => { throw new Error('Unexpected request'); }, { n
   document.body = new Element('body', document); document.activeElement = document.body;
   const get = id => { if (!elements.has(id)) { const element = new Element(id, document); elements.set(id, element); document.body.append(element); } return elements.get(id); };
   Object.assign(document, { getElementById:get, querySelector:get, createElement:tag => new Element(tag, document), createTextNode:text => { const node = new Element('#text', document); node.textContent = text; return node; } });
-  const window = { addEventListener(name, handler) { if (!listeners.has(name)) listeners.set(name, []); listeners.get(name).push(handler); } };
+  const window = { scrolls:[], scrollTo(x, y) { this.scrolls.push([x, y]); }, addEventListener(name, handler) { if (!listeners.has(name)) listeners.set(name, []); listeners.get(name).push(handler); } };
   const nativeMessages = [];
   if (native) window.webkit = { messageHandlers:{ meetingArchiveState:{ postMessage(value) { nativeMessages.push(JSON.parse(JSON.stringify(value))); } } } };
   const context = vm.createContext({
@@ -1359,7 +1359,7 @@ test('rejected session audio play pauses with an actionable error and clears onl
   assert.equal(ui.run('rawPlaying'), false); assert.equal(ui.get('play-session').textContent, 'Play');
   assert.match(ui.get('message').textContent, /Combined audio could not start: User gesture required.*Press Play to retry/);
   await ui.get('play-session').click(); await tick();
-  assert.equal(ui.run('rawPlaying'), true); assert.equal(audio.paused, false); assert.equal(ui.get('message').hidden, true);
+  assert.equal(ui.run('rawPlaying'), true); assert.equal(audio.paused, false); assert.equal(ui.get('message-bar').hidden, true);
 });
 
 test('a stale rejected audio play cannot pause or show an error in a newer meeting', async () => {
@@ -1687,4 +1687,79 @@ test('Playback never describes a combined audio track for a meeting without audi
   assert.equal(silent.get('playback-audio-note').hidden, true);
   const audible = harness(); sessionPlaybackMeeting(audible);
   assert.equal(audible.get('playback-audio-note').hidden, false);
+});
+
+function navigationHarness() {
+  const ui = harness(url => {
+    if (url === '/api/status') return statusFixture;
+    if (url === '/api/meetings') return [{ ...catalogMeeting('A'), projectId:'P' }, catalogMeeting('B')];
+    if (url === '/api/projects') return [{ id:'P', name:'Project P', meetingCount:1 }];
+    if (url === '/api/meetings/A') return { ...meeting('A'), projectId:'P' };
+    if (url === '/api/meetings/B') return meeting('B');
+    if (url === '/api/projects/P') return { project:{ name:'Project P', description:'' }, meetings:[], durationSeconds:0 };
+    if (url.startsWith('/api/permissions')) return { screenRecording:'not-granted', microphone:'granted' };
+    throw new Error(url);
+  });
+  const highlighted = () => [...ui.get('projects').children, ...ui.get('meetings').children, ui.get('all-meetings')]
+    .filter(node => node.classList.contains('selected')).map(node => node.dataset.focusKey || node.id);
+  return { ui, highlighted };
+}
+
+test('opening a meeting, a project or New meeting scrolls to the top; a refresh does not', async () => {
+  const { ui } = navigationHarness(); await ui.run('refresh()');
+  await ui.run("openMeeting('A')"); assert.deepEqual(ui.window.scrolls, [[0, 0]]);
+  await ui.run('refresh()'); assert.equal(ui.window.scrolls.length, 1, 'polling keeps the reading position');
+  await ui.run("openMeeting('B')"); assert.equal(ui.window.scrolls.length, 2);
+  await ui.run("openProject('P')"); assert.equal(ui.window.scrolls.length, 3);
+  await ui.run('newMeeting()'); assert.equal(ui.window.scrolls.length, 4);
+});
+
+test('the sidebar highlights only the current meeting or project, and Recent is never filtered by project', async () => {
+  const { ui, highlighted } = navigationHarness(); await ui.run('refresh()');
+  assert.deepEqual(highlighted(), ['all-meetings']);
+  await ui.run("openProject('P')"); assert.deepEqual(highlighted(), ['P']);
+  assert.deepEqual(ui.get('meetings').children.map(node => node.dataset.focusKey), ['A', 'B'], 'Recent lists every meeting in project view');
+  await ui.run("openMeeting('A')"); assert.deepEqual(highlighted(), ['A']);
+  await ui.run('refresh()'); assert.deepEqual(highlighted(), ['A']);
+  await ui.run("openProject('P')"); await ui.run('newMeeting()');
+  assert.deepEqual(highlighted(), []); assert.equal(ui.get('setup-project').value, 'P', 'New meeting from a project still suggests it');
+  ui.get('setup-project').value = ''; await ui.run('refresh()');
+  assert.deepEqual(ui.get('meetings').children.map(node => node.dataset.focusKey), ['A', 'B']);
+});
+
+test('info messages clear themselves, errors stay until dismissed, and both keep the desktop snapshot', () => {
+  const ui = harness(), bar = ui.get('message-bar');
+  ui.run("showMessage('Meeting renamed.', 'info')");
+  assert.equal(bar.hidden, false); assert.equal(ui.get('message').textContent, 'Meeting renamed.');
+  assert.equal(bar.classList.contains('info'), true); assert.equal(ui.get('message').getAttribute('role'), 'status');
+  assert.equal(ui.window.MeetingArchiveDesktop.snapshot().message, 'Meeting renamed.');
+  for (const fire of [...ui.timers.values()]) fire();
+  assert.equal(bar.hidden, true); assert.equal(ui.window.MeetingArchiveDesktop.snapshot().message, '');
+  ui.run("showMessage('Saved.', 'info'); showMessage('Disk is full.')");
+  for (const fire of [...ui.timers.values()]) fire();
+  assert.equal(bar.hidden, false, 'an older info timer cannot clear a newer error');
+  assert.equal(bar.classList.contains('info'), false); assert.equal(ui.get('message').getAttribute('role'), 'alert');
+  assert.equal(ui.window.MeetingArchiveDesktop.snapshot().message, 'Disk is full.'); assert.equal(ui.window.MeetingArchiveDesktop.snapshot().messageKind, 'error');
+  ui.get('message-dismiss').click();
+  assert.equal(bar.hidden, true); assert.equal(ui.window.MeetingArchiveDesktop.snapshot().message, '');
+});
+
+test('a repeating polling error is announced once and stays dismissed while it repeats', async () => {
+  let failing = true;
+  const ui = harness(url => {
+    if (failing) throw new Error('Lost contact');
+    if (url === '/api/status') return statusFixture;
+    if (url === '/api/meetings' || url === '/api/projects') return [];
+    throw new Error(url);
+  });
+  const message = ui.get('message'); let writes = 0, value = '';
+  Object.defineProperty(message, 'textContent', { get:() => value, set:next => { writes++; value = String(next); }, configurable:true });
+  for (let i = 0; i < 3; i++) await ui.run('refresh().catch(reportPollingError)');
+  assert.equal(value, 'Lost contact'); assert.equal(writes, 1, 'the live region is not rewritten for the same error');
+  ui.get('message-dismiss').click();
+  await ui.run('refresh().catch(reportPollingError)');
+  assert.equal(ui.get('message-bar').hidden, true, 'a dismissed polling error does not come back while it repeats');
+  failing = false; await ui.run('refresh().catch(reportPollingError)');
+  failing = true; await ui.run('refresh().catch(reportPollingError)');
+  assert.equal(ui.get('message-bar').hidden, false, 'a new failure after recovery is shown again');
 });

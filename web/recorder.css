@@ -974,15 +974,24 @@ video {
   overflow: auto;
   margin-top: 15px;
 }
-#message {
-  color: var(--warning);
-  background: var(--warning-surface);
-  border: 1px solid var(--warning-border);
+#message-bar:not([hidden]) {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  color: var(--danger);
+  background: var(--danger-surface);
+  border: 1px solid var(--danger-border);
   border-radius: 8px;
-  padding: 12px 16px;
+  padding: 8px 8px 8px 16px;
   font-size: 12px;
   margin-bottom: 18px;
 }
+#message-bar.info {
+  color: var(--text);
+  background: var(--surface-secondary);
+  border-color: var(--border);
+}
+#message { flex: 1; margin: 0; }
 #auth-form {
   display: flex;
   gap: 10px;

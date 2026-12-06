@@ -22,7 +22,7 @@
 </aside>
 <main>
   <header><div><span class="eyebrow" id="page-kicker">Your meeting space</span><h1 id="heading" tabindex="-1">All meetings</h1></div><span id="connection" class="badge" role="status">Not connected</span></header>
-  <div id="message" role="status" hidden></div>
+  <div id="message-bar" hidden><p id="message" role="alert"></p><button id="message-dismiss" class="quiet" type="button">Dismiss</button></div>
   <section id="auth" class="card" hidden><h2>Connect to the local service</h2><p class="hint">Open the access link shown in the terminal, or enter an access token.</p><form id="auth-form"><label>Access token<input id="token" type="password" autocomplete="off" required></label><button class="primary">Connect</button></form></section>
   <section id="home">
     <div class="library-toolbar"><p id="library-count" class="hint">Your meeting notes, recordings, and documents, together.</p><input id="meeting-search" type="search" aria-label="Search meetings" placeholder="Search titles or notes…"></div>

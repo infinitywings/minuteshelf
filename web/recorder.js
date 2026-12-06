@@ -3,7 +3,7 @@ const $ = id => document.getElementById(id);
 const stateNames = { starting:'Starting', recording:'Recording', paused:'Paused', finalizing:'Saving', recorded:'Saved', partial:'Partially saved · Gaps detected', failed:'Recording failed', unavailable:'Archive unavailable' };
 let current = null, selected = null, previewID = null, connected = false, notesDirty = false;
 let captureSources = { windows:[], displays:[] }, sourceListRevision = 0, previewRequestRevision = 0;
-let localProjects = [], meetingCatalog = [], deletedMeetings = [], projectFilter = null, projectViewId = null, view = 'home', firstRefresh = true;
+let localProjects = [], meetingCatalog = [], deletedMeetings = [], lastProjectId = null, projectViewId = null, view = 'home', firstRefresh = true;
 let artifactState = null, exportSignature = '', exportPolling = false;
 let notesTimer = null, notesRevision = 0, notesSaving = null, notesMeetingId = null, meetingTab = 'notes';
 let meetingLoadRevision = 0, meetingLoading = false;
@@ -21,7 +21,23 @@ let meetingMutationInFlight = false;
 const renderedLists = new WeakMap();
 const countLabel = (count, noun) => `${count} ${noun}${count === 1 ? '' : 's'}`;
 const seconds = n => { n = Math.max(0, Math.floor(n || 0)); return `${Math.floor(n / 60).toString().padStart(2,'0')}:${(n % 60).toString().padStart(2,'0')}`; };
-const showMessage = message => { $('message').textContent = message; $('message').hidden = !message; publishDesktopState(); };
+let messageTimer = null, dismissedPollingError = '';
+// Errors stay until dismissed or replaced; info clears itself. The same text
+// is not written again, so assistive technology does not repeat it.
+function showMessage(message, kind = 'error') {
+  clearTimeout(messageTimer); messageTimer = null;
+  const bar = $('message-bar'), text = $('message');
+  if (!message) { bar.hidden = true; text.textContent = ''; }
+  else if (bar.hidden || text.textContent !== message || bar.dataset.kind !== kind) {
+    text.textContent = message; bar.dataset.kind = kind; bar.classList.toggle('info', kind === 'info');
+    text.setAttribute('role', kind === 'info' ? 'status' : 'alert'); bar.hidden = false;
+  }
+  if (message && kind === 'info') messageTimer = setTimeout(() => { if (text.textContent === message) showMessage(''); }, 5000);
+  publishDesktopState();
+}
+// Background polling repeats its failure every few seconds. Once dismissed,
+// the same failure stays hidden until a refresh succeeds.
+function reportPollingError(error) { if (error.message !== dismissedPollingError) showMessage(error.message); }
 // The web controller remains the sole owner of navigation and unsaved notes.
 // Native controls receive detached display data and send bounded commands back.
 function desktopSnapshot() {
@@ -38,7 +54,7 @@ function desktopSnapshot() {
       microphoneSelected:!!(active.capture?.micAuthorized ?? active.selection?.microphone),
       warning:recordingHealthWarning(active) } : null,
     archivePath:archiveRoot, freeBytes:Number.isFinite(desktopStatus?.freeBytes) ? desktopStatus.freeBytes : null,
-    notesDirty, message:$('message').hidden ? '' : $('message').textContent,
+    notesDirty, message:$('message-bar').hidden ? '' : $('message').textContent, messageKind:$('message-bar').hidden ? '' : $('message-bar').dataset.kind,
     settings:{ checking:!!permissionTask, error:desktopSettingsError,
       permissions:{ screenCapture:permissionState?.screenRecording || 'unknown', microphone:permissionState?.microphone || 'unknown', accessibility:'not-required' } }
   };
@@ -86,7 +102,7 @@ async function desktopMeetingAction(action, payload) {
     if (action === 'meeting-restore') {
       await post(`/api/trash/${payload.id}/restore`, {});
       await refresh(); await openMeeting(payload.id);
-      showMessage('Meeting restored.'); return;
+      showMessage('Meeting restored.', 'info'); return;
     }
     await post(`/api/meetings/${payload.id}/${action === 'meeting-rename' ? 'rename' : 'trash'}`,
       action === 'meeting-rename' ? { title:payload.title } : {});
@@ -94,7 +110,7 @@ async function desktopMeetingAction(action, payload) {
       clearPlayback(); showView('home'); $('heading').textContent = 'All meetings';
     }
     await refresh();
-    showMessage(action === 'meeting-trash' ? 'Meeting moved to Recently Deleted. You can restore it from the sidebar.' : 'Meeting renamed.');
+    showMessage(action === 'meeting-trash' ? 'Meeting moved to Recently Deleted. You can restore it from the sidebar.' : 'Meeting renamed.', 'info');
   } finally {
     // Keep the editor locked through every await, including a restored
     // meeting's detail load. Its own loading state remains authoritative.
@@ -173,9 +189,9 @@ function markCurrent(element, active) {
   if (active) element.setAttribute('aria-current', 'page'); else element.removeAttribute('aria-current');
 }
 function updateNavigationCurrent() {
-  markCurrent($('all-meetings'), view === 'home');
+  markCurrent($('all-meetings'), view === 'home'); $('all-meetings').classList.toggle('selected', view === 'home');
   for (const button of $('meetings').children) { const active = view === 'meeting' && button.dataset.focusKey === selected; markCurrent(button, active); button.classList.toggle('selected', active); }
-  for (const button of $('projects').children) { const active = view === 'project' && button.dataset.focusKey === projectViewId; markCurrent(button, active); button.classList.toggle('selected', button.dataset.focusKey === projectFilter); }
+  for (const button of $('projects').children) { const active = view === 'project' && button.dataset.focusKey === projectViewId; markCurrent(button, active); button.classList.toggle('selected', active); }
 }
 function focusHeading() { if (!$('settings-dialog').open) $('heading').focus({ preventScroll:true }); }
 async function api(url, options = {}) {
@@ -371,7 +387,7 @@ function restoreSettingsFocus() {
 }
 async function openLibrary(focusSearch = false) {
   if (notesDirty && notesMeetingId) await flushNotes();
-  clearPlayback(); projectFilter = null; showView('home'); $('heading').textContent = 'All meetings'; renderLibrary();
+  clearPlayback(); lastProjectId = null; showView('home'); $('heading').textContent = 'All meetings'; renderLibrary(); window.scrollTo(0, 0);
   if (!nativeShell) {
     if (focusSearch) { $('meeting-search').focus(); $('meeting-search').select(); } else focusHeading();
   }
@@ -380,7 +396,7 @@ async function openLibrary(focusSearch = false) {
 async function newMeeting() {
   if (notesDirty) await flushNotes();
   clearPlayback(); const revision = meetingLoadRevision;
-  showView('setup'); resetPreview(); $('title').value = ''; $('setup-project').value = projectFilter || ''; $('heading').textContent = 'New meeting'; $('title').focus();
+  showView('setup'); resetPreview(); $('title').value = ''; $('setup-project').value = lastProjectId || ''; $('heading').textContent = 'New meeting'; $('title').focus(); window.scrollTo(0, 0);
   await refresh();
   if (view === 'setup' && revision === meetingLoadRevision) await loadSources();
 }
@@ -394,7 +410,7 @@ async function performDesktopAction(action) {
     if (action === 'new') await newMeeting();
     else if (action === 'search') await openLibrary(true);
     else if (view === 'meeting' && notesMeetingId && !meetingLoading) await flushNotes();
-    else { showMessage('Open a meeting to save its notes.'); return false; }
+    else { showMessage('Open a meeting to save its notes.', 'info'); return false; }
     return true;
   } catch (error) { showMessage(error.message); return false; }
 }
@@ -419,6 +435,7 @@ async function refresh() {
   const refreshRevision = ++catalogRefreshRevision;
   const [status, meetings, projects, trashed] = await Promise.all([api('/api/status'), api('/api/meetings'), api('/api/projects'), nativeShell ? api('/api/trash') : []]);
   if (refreshRevision !== catalogRefreshRevision) return;
+  dismissedPollingError = '';
   window.meetingAnalysis?.setAvailable(status.processingAvailable === true);
   desktopStatus = status; localProjects = projects; meetingCatalog = meetings; deletedMeetings = trashed; renderProjectNavigation();
   connected = true; $('auth').hidden = true; $('connection').textContent = status.active.length ? 'Recorder running' : 'Connected locally';
@@ -426,10 +443,9 @@ async function refresh() {
   $('storage').textContent = `${(status.freeBytes / 1e9).toFixed(1)} GB free`;
   $('storage').title = status.archivePath; archiveRoot = status.archivePath; $('settings-archive-path').textContent = archiveRoot;
   if (!status.nativeBuilt) showMessage(nativeShell ? 'The recorder helper is missing. Reinstall MinuteShelf.' : 'The recorder helper is not built. Run npm run build:native in the project folder.');
-  const visibleMeetings = meetings.filter(m => !projectFilter || m.projectId === projectFilter);
-  updateList('meetings', visibleMeetings.map(m => [m.id, m.title, m.createdAt, m.status]), root => {
+  updateList('meetings', meetings.map(m => [m.id, m.title, m.createdAt, m.status]), root => {
     root.replaceChildren();
-    for (const m of visibleMeetings) {
+    for (const m of meetings) {
       const button = document.createElement('button'); button.dataset.focusKey = m.id;
       const title = document.createElement('strong'); title.textContent = m.title;
       const info = document.createElement('small'); info.textContent = `${new Date(m.createdAt).toLocaleDateString('en-US')} · ${stateNames[m.status] || m.status}`;
@@ -451,7 +467,6 @@ function showView(name) {
   view = name;
   for (const [id, target] of [['home','home'], ['setup','setup'], ['review','meeting'], ['project-view','project']]) { const hidden = name !== target; if ($(id).hidden !== hidden) $(id).hidden = hidden; }
   updateNavigationCurrent();
-  $('all-meetings').classList.toggle('selected', name === 'home');
   $('page-kicker').textContent = name === 'project' ? 'Project space' : name === 'meeting' ? 'Meeting notes' : name === 'setup' ? 'Start a discussion' : 'Your meeting space';
   publishDesktopState();
 }
@@ -511,7 +526,7 @@ async function openMeeting(id) {
     artifactState = null; exportSignature = ''; $('archive-path').textContent = 'Loading meeting folder…';
     $('document-list').replaceChildren(); $('artifact-list').replaceChildren(); $('export-files').replaceChildren(); $('document-state').textContent = 'Up to 100 MB per file';
     $('document-files').value = '';
-    renderMeeting(value, true); setMeetingLoading(false); focusHeading();
+    renderMeeting(value, true); setMeetingLoading(false); focusHeading(); window.scrollTo(0, 0);
     window.meetingAnalysis?.open(id);
     await loadArtifacts(id, revision).catch(error => { if (revision === meetingLoadRevision) showMessage(error.message); });
   } catch (error) {
@@ -1110,11 +1125,11 @@ async function openProject(id = null) {
     // Commit identity and fields together. A failed B load must never leave
     // project A's fields attached to B's Save route.
     clearPlayback(); committed = true;
-    projectViewId = id; projectFilter = id; showView('project');
+    projectViewId = id; lastProjectId = id; showView('project');
     $('project-save-state').textContent = ''; $('project-timeline').replaceChildren();
     $('heading').textContent = id ? data.project.name : 'Create project'; $('project-name').value = data.project.name; $('project-description').value = data.project.description;
     $('project-details').open = !id;
-    renderProjectTimeline(data); renderProjectNavigation(); focusHeading(); publishDesktopState();
+    renderProjectTimeline(data); renderProjectNavigation(); focusHeading(); window.scrollTo(0, 0); publishDesktopState();
   } finally {
     if (committed || revision === meetingLoadRevision) setMeetingLoading(false);
   }
@@ -1157,12 +1172,12 @@ for (const name of tabNames) {
 $('project-form').onsubmit = event => { event.preventDefault(); run(async () => {
   const input = { name: $('project-name').value, description: $('project-description').value };
   const id = projectViewId, p = id ? await api(`/api/projects/${id}`, { method: 'PUT', body: JSON.stringify(input) }) : await post('/api/projects', input);
-  if (view === 'project' && projectViewId === id) { projectViewId = p.id; projectFilter = p.id; $('heading').textContent = p.name; $('project-save-state').textContent = 'Saved'; }
+  if (view === 'project' && projectViewId === id) { projectViewId = p.id; lastProjectId = p.id; $('heading').textContent = p.name; $('project-save-state').textContent = 'Saved'; }
   await refresh();
 })(); };
 $('assign-project').onclick = run(async () => {
   const id = selected; await api(`/api/meetings/${id}/project`, { method: 'PUT', body: JSON.stringify({ projectId: $('meeting-project').value || null }) });
-  showMessage('Project assignment saved.'); await refresh();
+  showMessage('Project assignment saved.', 'info'); await refresh();
 });
 $('open-project').onclick = run(() => openProject(current.projectId));
 $('auth-form').onsubmit = event => { event.preventDefault(); run(() => authenticate($('token').value))(); };
@@ -1210,9 +1225,10 @@ $('stop').onclick = run(async () => { await post(`/api/meetings/${selected}/stop
 $('pause').onclick = run(async () => { await post(`/api/meetings/${selected}/${current.manifest.status === 'paused' ? 'resume' : 'pause'}`); await refresh(); });
 $('mic-toggle').onclick = run(async () => { await post(`/api/meetings/${selected}/mic`, { enabled:!current.manifest.capture?.micEnabled }); await refresh(); });
 $('bookmark').onclick = run(async () => { await post(`/api/meetings/${selected}/bookmark`, { text:$('bookmark-text').value }); $('bookmark-text').value = ''; await refresh(); });
-$('recover').onclick = run(async () => { const result = await post(`/api/meetings/${selected}/recover`); showMessage(`Recovered ${countLabel(result.filter(r=>r.recovered).length, 'tail file')}; ${result.filter(r=>r.status==='unrecoverable').length} still unrecoverable. Originals preserved.`); await refresh(); });
+$('recover').onclick = run(async () => { const result = await post(`/api/meetings/${selected}/recover`); showMessage(`Recovered ${countLabel(result.filter(r=>r.recovered).length, 'tail file')}; ${result.filter(r=>r.status==='unrecoverable').length} still unrecoverable. Originals preserved.`, 'info'); await refresh(); });
 $('notes').oninput = () => { if (meetingLoading || meetingMutationInFlight || !notesMeetingId) return; sizeNotes(); notesDirty = true; notesRevision++; $('notes-state').textContent = 'Unsaved'; clearTimeout(notesTimer); notesTimer = setTimeout(() => saveNotes().catch(error => showMessage(error.message)), 900); publishDesktopState(); };
 $('notes').onblur = () => { if (notesDirty) saveNotes().catch(error => showMessage(error.message)); };
+$('message-dismiss').onclick = () => { dismissedPollingError = $('message').textContent; showMessage(''); };
 $('save-notes').onclick = run(saveNotes); $('refresh-meetings').onclick = run(refresh);
 $('timeline').onpointerdown = beginTimelineGesture;
 $('timeline').oninput = previewTimelineGesture;
@@ -1257,10 +1273,10 @@ for (const picture of pictures) {
   picture.element.onplay = () => { if (playbackGroup !== 'raw' || !rawPlaying || picture !== frontPicture()) picture.element.pause(); };
   picture.element.onended = run(updateSessionPlayback);
 }
-setInterval(() => { if (connected && selected) updateSessionPlayback().catch(e=>showMessage(e.message)); },150);
-setInterval(() => { if (connected && !pendingDesktopCommands) refresh().catch(e=>showMessage(e.message)); },2500);
-setInterval(() => { if (connected) pollExports().catch(e=>showMessage(e.message)); },2000);
-setInterval(() => { if (connected && selected && meetingTab === 'playback' && meetingPlayback?.status === 'preparing') ensureMeetingPlayback(false).catch(e=>showMessage(e.message)); },1000);
+setInterval(() => { if (connected && selected) updateSessionPlayback().catch(reportPollingError); },150);
+setInterval(() => { if (connected && !pendingDesktopCommands) refresh().catch(reportPollingError); },2500);
+setInterval(() => { if (connected) pollExports().catch(reportPollingError); },2000);
+setInterval(() => { if (connected && selected && meetingTab === 'playback' && meetingPlayback?.status === 'preparing') ensureMeetingPlayback(false).catch(reportPollingError); },1000);
 window.addEventListener('compositionstart', () => { composingText = true; });
 window.addEventListener('resize', () => { if (view === 'meeting' && meetingTab === 'notes') sizeNotes(); });
 window.addEventListener('compositionend', () => { composingText = false; });
