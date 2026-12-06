@@ -36,7 +36,7 @@ function desktopSnapshot() {
     activeRecording:active ? { id:active.id, title:active.title || 'Active recording', status:active.status,
       micEnabled:!!active.capture?.micEnabled,
       microphoneSelected:!!(active.capture?.micAuthorized ?? active.selection?.microphone),
-      warning:active.status === 'recording' && active.capture?.videoAvailable === false ? captureVideoWarning(active) : '' } : null,
+      warning:recordingHealthWarning(active) } : null,
     archivePath:archiveRoot, freeBytes:Number.isFinite(desktopStatus?.freeBytes) ? desktopStatus.freeBytes : null,
     notesDirty, message:$('message').hidden ? '' : $('message').textContent,
     settings:{ checking:!!permissionTask, error:desktopSettingsError,
@@ -217,10 +217,20 @@ function audioMeterText(capture, source, label, enabled) {
   if (state && state.state !== 'live') return `${label} ${audioStateText[state.state] || state.state}`;
   return `${label} ${(capture?.levels?.[source] || 0).toFixed(2)}`;
 }
-function captureVideoWarning(manifest) {
-  if (manifest.capture?.videoWarning) return manifest.capture.videoWarning;
-  const enabled = manifest.selection?.systemAudio || (manifest.selection?.microphone && manifest.capture?.micEnabled);
-  return 'Video is unavailable from the selected source.' + (enabled ? ' Check the enabled audio sources separately.' : ' No audio source is recording.');
+// One line naming each failing source of a running recording. Paused sources
+// and sources the user turned off are choices, not faults.
+function recordingHealthWarning(manifest) {
+  if (manifest?.status !== 'recording') return '';
+  const capture = manifest.capture || {}, issues = [];
+  const audio = [['Microphone', 'microphone', manifest.selection?.microphone && capture.micEnabled], ['System audio', 'system', manifest.selection?.systemAudio]].filter(([, , enabled]) => enabled);
+  if (capture.videoAvailable === false) issues.push('Picture missing');
+  for (const [label, source] of audio) {
+    const state = capture.audioSources?.[source];
+    if (state?.state === 'stalled') issues.push(`${label}: no audio for ${Math.floor(state.lastWriteAgeSeconds)} s`);
+    else if (['restarting', 'unavailable'].includes(state?.state)) issues.push(`${label}: ${audioStateText[state.state]}`);
+  }
+  if (capture.videoAvailable === false && !audio.length) issues.push('No audio source is recording');
+  return issues.join(' · ');
 }
 function setStart() {
   const kind = captureKind();
@@ -609,7 +619,7 @@ function renderMeeting(value, initial) {
   $('meeting-duration').textContent = seconds(m.durationSeconds);
   $('project-quick').textContent = project?.name || '＋ Add to project';
   document.querySelector('.capture-bar').classList.toggle('live', live);
-  const unavailable = m.capture?.videoAvailable === false && m.status === 'recording';
+  const unavailable = m.capture?.videoAvailable === false && m.status === 'recording', health = recordingHealthWarning(m);
   const coverage = live || m.status === 'starting' ? [] : sourceCoverage(m), total = m.durationSeconds;
   $('coverage').hidden = !coverage.length;
   $('coverage').textContent = coverage.map((c, i) => `${c.label} ${clockText(c.seconds)}${i ? '' : ` of ${clockText(total)}`}`).join(' · ');
@@ -619,10 +629,10 @@ function renderMeeting(value, initial) {
   const gapsDetected = m.interruptedTail?.length || m.gaps?.some(e => e.event === 'error') || (coverage.length
     ? coverage.some(c => total - c.seconds >= 1)
     : m.gaps?.some(e => e.event === 'gap' || (e.event === 'frame-state' && e.usable === false)));
-  $('capture-warning').textContent = unavailable ? captureVideoWarning(m)
+  $('capture-warning').textContent = health ? health
     : low.length ? `${low.map(c => `${c.label} was recorded for ${clockText(c.seconds)} of ${clockText(total)} (${Math.round(100 * c.seconds / total)}%).`).join(' ')} See playback for details.`
     : 'Recording gaps detected. See playback for details.';
-  $('capture-warning').hidden = !unavailable && !low.length && !gapsDetected;
+  $('capture-warning').hidden = !health && !low.length && !gapsDetected;
   const sourceLabel = m.selection.display ? `Entire display · ${m.selection.display.name || 'Display'}` : `${m.selection.window?.app || 'Window'} · ${m.selection.window?.title || 'Untitled window'}`;
   $('target').textContent = `${sourceLabel} · ${m.preset.fps} fps · ${m.audioScope === 'all-system' ? 'All system audio' : 'System audio off'}`;
   $('stop').hidden = !active; $('pause').hidden = !active; $('pause').textContent = m.status === 'paused' ? 'Resume' : 'Pause';
@@ -635,7 +645,7 @@ function renderMeeting(value, initial) {
   $('level-system').textContent = active ? audioMeterText(m.capture, 'system', 'System audio', m.selection.systemAudio) : '';
   const last = m.capture?.lastWrittenPTS?.video?.seconds;
   const elapsed = m.capture?.clockPTS?.seconds - last;
-  $('write-health').textContent = m.status === 'paused' ? 'Recording paused' : unavailable ? 'No current video from the selected source' : (active && Number.isFinite(elapsed) ? `Last video write ${elapsed.toFixed(1)} seconds ago` : 'Original media saved');
+  $('write-health').textContent = m.status === 'paused' ? 'Recording paused' : unavailable ? m.capture?.videoWarning || 'No current video from the selected source' : (active && Number.isFinite(elapsed) ? `Last video write ${elapsed.toFixed(1)} seconds ago` : 'Original media saved');
   $('timeline').max = Math.max(1, m.durationSeconds || 1);
   $('manifest').href = `/api/meetings/${selected}/manifest`;
   if (initial) { rawPlaying = false; rawPosition = 0; playbackGroup = 'raw'; videoLoadError = null; resetPictures(); resetMeetingAudio(); notesMeetingId = m.id; $('notes').value = value.notes; sizeNotes(); notesDirty = false; notesRevision++; $('notes-state').textContent = value.notes ? 'Saved' : ''; $('meeting-project').value = value.projectId || ''; }

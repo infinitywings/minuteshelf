@@ -1593,3 +1593,36 @@ test('a preparation waiting behind another job says so and can still be cancelle
   ui.run(`artifactState = { entries:[], exports:[] }; renderExports([{ id:'job-4', status:'queued', createdAt:'2026-10-04T12:00:00Z' }])`);
   assert.match(ui.get('export-state').textContent, /Waiting for another job to finish/);
 });
+
+function liveMeeting({ microphone = true, systemAudio = true, micEnabled = true, videoAvailable = true, sources = {} } = {}) {
+  const value = meeting('live'); value.manifest.status = 'recording';
+  value.manifest.selection = { ...value.manifest.selection, microphone, systemAudio };
+  value.manifest.capture = { videoAvailable, micEnabled, micAuthorized:microphone,
+    audioSources:{ microphone:{ state:'live', lastWriteAgeSeconds:0 }, system:{ state:'live', lastWriteAgeSeconds:0 }, ...sources } };
+  return value;
+}
+function recordingHealthOf(value) {
+  const ui = harness(); ui.load(value); ui.run('desktopStatus={active:[current.manifest]};');
+  return { warning:ui.window.MeetingArchiveDesktop.snapshot().activeRecording.warning, line:ui.get('capture-warning') };
+}
+
+test('a stalled, reconnecting or unavailable audio source is a visible recording warning that names the source', () => {
+  const stalled = recordingHealthOf(liveMeeting({ sources:{ system:{ state:'stalled', lastWriteAgeSeconds:42.7 } } }));
+  assert.equal(stalled.warning, 'System audio: no audio for 42 s');
+  assert.equal(stalled.line.hidden, false); assert.equal(stalled.line.textContent, stalled.warning);
+  const both = recordingHealthOf(liveMeeting({ sources:{ microphone:{ state:'restarting', lastWriteAgeSeconds:3 }, system:{ state:'unavailable', lastWriteAgeSeconds:9 } } }));
+  assert.equal(both.warning, 'Microphone: reconnecting · System audio: unavailable');
+  const picture = recordingHealthOf(liveMeeting({ videoAvailable:false, sources:{ microphone:{ state:'stalled', lastWriteAgeSeconds:12 } } }));
+  assert.equal(picture.warning, 'Picture missing · Microphone: no audio for 12 s');
+  assert.equal(picture.line.textContent, picture.warning);
+});
+
+test('healthy, paused and deliberately off sources are not recording warnings', () => {
+  const healthy = recordingHealthOf(liveMeeting());
+  assert.equal(healthy.warning, ''); assert.equal(healthy.line.hidden, true);
+  const off = recordingHealthOf(liveMeeting({ micEnabled:false, systemAudio:false, sources:{ microphone:{ state:'off' }, system:{ state:'stalled', lastWriteAgeSeconds:30 } } }));
+  assert.equal(off.warning, '', 'a microphone turned off and system audio not selected are choices, not faults');
+  assert.equal(recordingHealthOf(liveMeeting({ sources:{ system:{ state:'waiting' } } })).warning, '');
+  const paused = liveMeeting({ sources:{ microphone:{ state:'paused' }, system:{ state:'paused' } } }); paused.manifest.status = 'paused';
+  assert.equal(recordingHealthOf(paused).warning, '');
+});
