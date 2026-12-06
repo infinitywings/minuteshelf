@@ -352,59 +352,66 @@ private func transcribe(requestFile: URL) throws {
         "Speech at a window boundary may be incomplete; verify against the original recording.",
         "Recognition is limited to Chinese and English; speech in other languages is not transcribed faithfully."]
     var stats: [String: Int] = ["windows": 0, "silentWindows": 0, "emptyWindows": 0, "tokenLimitHits": 0, "headerCorrections": 0, "failedWindows": 0, "reviewSegments": 0]
-    var audioSeconds = 0.0, completed = 0, consecutiveFailures = 0, lastProgress = 0.0
+    var audioSeconds = 0.0, completed = 0, consecutiveFailures = 0, lastProgress = 0.0, chunksRead = 0
     let progressFile = root.appendingPathComponent("asr-progress.json")
+    func decode(_ window: SpeechWindow) throws {
+        try throwIfStopped()
+        let chunk = request.audio[window.chunkIndex]
+        stats["windows", default: 0] += 1
+        var record: [String: Any] = ["chunk": chunk.path, "source": chunk.source, "startFrame": window.startFrame,
+                                     "endChunk": request.audio[window.endChunkIndex].path, "endFrame": window.endFrame,
+                                     "startMs": round3(window.startMs), "endMs": round3(window.endMs), "tokenLimit": window.tokenLimit]
+        if window.samples.allSatisfy({ $0 == 0 }) {
+            stats["silentWindows", default: 0] += 1; record["exactDigitalSilence"] = true; raw.append(record); completed += 1; return
+        }
+        let started = nowSeconds()
+        do {
+            let result = try engine.transcribe(window.samples.map { Float($0) / 32768 }[...], limit: window.tokenLimit)
+            consecutiveFailures = 0
+            record.merge(["rawText": result.rawText, "language": result.language ?? NSNull(), "tokens": result.tokens, "hitTokenLimit": result.hitTokenLimit,
+                          "headerCorrected": result.headerCorrected, "rejectedHeaderToken": result.rejectedHeaderToken ?? NSNull(),
+                          "elapsedSeconds": round3(nowSeconds() - started)]) { $1 }
+            if result.hitTokenLimit {
+                stats["tokenLimitHits", default: 0] += 1
+                uncertainties.append("ASR reached its token limit for \(chunk.path) at \(clock(window.startMs)); transcription may be truncated.")
+            }
+            if result.headerCorrected { stats["headerCorrections", default: 0] += 1 }
+            if result.text.isEmpty { stats["emptyWindows", default: 0] += 1 }
+            else {
+                var segment: [String: Any] = ["id": String(format: "asr_%06d", segments.count), "source": chunk.source, "startMs": round3(window.startMs), "endMs": round3(window.endMs),
+                                              "text": result.text, "language": result.language ?? NSNull(), "model": request.model, "modelRevision": request.revision ?? NSNull(),
+                                              "speaker": NSNull(), "timing": "chunk-boundary", "audioPath": chunk.path]
+                if let reason = speechReviewReason(hitTokenLimit: result.hitTokenLimit, headerCorrected: result.headerCorrected, language: result.language, text: result.text) {
+                    segment["reviewRequired"] = true; segment["reviewReason"] = reason; stats["reviewSegments", default: 0] += 1
+                }
+                segments.append(segment)
+            }
+        } catch is Stopped { throw Stopped() }
+        catch {
+            consecutiveFailures += 1; stats["failedWindows", default: 0] += 1
+            record["error"] = String(String(describing: error).prefix(500))
+            uncertainties.append("Speech recognition failed for \(chunk.source) audio \(clock(window.startMs))-\(clock(window.endMs)); review the original recording.")
+            if consecutiveFailures >= 3 { throw SpeechFailure("Speech recognition failed on three consecutive windows: \(error)") }
+        }
+        raw.append(record); completed += 1
+        if nowSeconds() - lastProgress >= 1 {
+            lastProgress = nowSeconds()
+            try saveJSON(["currentAudioChunk": chunksRead, "totalAudioChunks": request.audio.count, "completedWindows": completed, "segments": segments], to: progressFile)
+        }
+    }
+    // One planner per source: its windows may span that source's consecutive chunks.
+    var planners: [String: SpeechWindowPlanner] = [:]
     for (index, chunk) in request.audio.enumerated() {
         try throwIfStopped()
         let samples = try speechReadWave(Data(contentsOf: files[index]))
         guard samples.count <= 31 * Speech.sampleRate, abs((chunk.endMs - chunk.startMs) - Double(samples.count) / 16) <= 1 else {
             throw SpeechFailure("ASR chunk length does not match its session timeline")
         }
-        audioSeconds += Double(samples.count) / Double(Speech.sampleRate)
-        let pcm = samples.map { Float($0) / 32768 }
-        for window in speechWindows(chunk: chunk, index: index, samples: samples) {
-            try throwIfStopped()
-            stats["windows", default: 0] += 1
-            var record: [String: Any] = ["chunk": chunk.path, "source": chunk.source, "startFrame": window.frames.lowerBound, "endFrame": window.frames.upperBound,
-                                         "startMs": round3(window.startMs), "endMs": round3(window.endMs), "tokenLimit": window.tokenLimit]
-            if samples[window.frames].allSatisfy({ $0 == 0 }) {
-                stats["silentWindows", default: 0] += 1; record["exactDigitalSilence"] = true; raw.append(record); completed += 1; continue
-            }
-            let started = nowSeconds()
-            do {
-                let result = try engine.transcribe(pcm[window.frames], limit: window.tokenLimit)
-                consecutiveFailures = 0
-                record.merge(["rawText": result.rawText, "language": result.language ?? NSNull(), "tokens": result.tokens, "hitTokenLimit": result.hitTokenLimit,
-                              "headerCorrected": result.headerCorrected, "rejectedHeaderToken": result.rejectedHeaderToken ?? NSNull(),
-                              "elapsedSeconds": round3(nowSeconds() - started)]) { $1 }
-                if result.hitTokenLimit {
-                    stats["tokenLimitHits", default: 0] += 1
-                    uncertainties.append("ASR reached its token limit for \(chunk.path) at \(clock(window.startMs)); transcription may be truncated.")
-                }
-                if result.headerCorrected { stats["headerCorrections", default: 0] += 1 }
-                if result.text.isEmpty { stats["emptyWindows", default: 0] += 1 }
-                else {
-                    var segment: [String: Any] = ["id": String(format: "asr_%06d", segments.count), "source": chunk.source, "startMs": round3(window.startMs), "endMs": round3(window.endMs),
-                                                  "text": result.text, "language": result.language ?? NSNull(), "model": request.model, "modelRevision": request.revision ?? NSNull(),
-                                                  "speaker": NSNull(), "timing": "chunk-boundary", "audioPath": chunk.path]
-                    if let reason = speechReviewReason(hitTokenLimit: result.hitTokenLimit, headerCorrected: result.headerCorrected, language: result.language, text: result.text) {
-                        segment["reviewRequired"] = true; segment["reviewReason"] = reason; stats["reviewSegments", default: 0] += 1
-                    }
-                    segments.append(segment)
-                }
-            } catch is Stopped { throw Stopped() }
-            catch {
-                consecutiveFailures += 1; stats["failedWindows", default: 0] += 1
-                record["error"] = String(String(describing: error).prefix(500))
-                uncertainties.append("Speech recognition failed for \(chunk.source) audio \(clock(window.startMs))-\(clock(window.endMs)); review the original recording.")
-                if consecutiveFailures >= 3 { throw SpeechFailure("Speech recognition failed on three consecutive windows: \(error)") }
-            }
-            raw.append(record); completed += 1
-            if nowSeconds() - lastProgress >= 1 {
-                lastProgress = nowSeconds()
-                try saveJSON(["currentAudioChunk": index + 1, "totalAudioChunks": request.audio.count, "completedWindows": completed, "segments": segments], to: progressFile)
-            }
-        }
+        audioSeconds += Double(samples.count) / Double(Speech.sampleRate); chunksRead = index + 1
+        for window in planners[chunk.source, default: SpeechWindowPlanner()].append(index: index, chunk: chunk, samples: samples) { try decode(window) }
+    }
+    for source in planners.keys.sorted() {
+        for window in planners[source, default: SpeechWindowPlanner()].finish() { try decode(window) }
     }
     try throwIfStopped()
     let wall = nowSeconds() - wall0, cpu = cpuSeconds() - cpu0

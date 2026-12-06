@@ -25,6 +25,84 @@ import Foundation
         windows.first?.lowerBound == 0 && windows.last?.upperBound == count && zip(windows, windows.dropFirst()).allSatisfy { $0.upperBound == $1.lowerBound }
     }
 
+    /// Speech-like audio: a 220 Hz tone whose loudness moves at a syllable rate (4 Hz) without ever falling to a pause.
+    /// Each dip lowers it to amplitude 400 for 0.1 s: quieter than any syllable, still louder than the pause threshold.
+    static func speech(_ seconds: Double, dips: [Double] = []) -> [Int16] {
+        (0..<Int((seconds * 16000).rounded())).map { i in
+            let t = Double(i) / 16000
+            let level = dips.contains { t >= $0 && t < $0 + 0.1 } ? 400 : 3000 * (0.6 + 0.4 * sin(2 * Double.pi * 4 * t))
+            return Int16((level * sin(2 * Double.pi * 220 * t)).rounded())
+        }
+    }
+    static func pause(_ seconds: Double) -> [Int16] { [Int16](repeating: 0, count: Int((seconds * 16000).rounded())) }
+    static func microphone(_ index: Int, startMs: Double, frames: Int) -> SpeechChunk {
+        SpeechChunk(path: "audio/microphone-\(index).wav", source: "microphone", startMs: startMs, endMs: startMs + Double(frames) / 16, timeline: nil)
+    }
+    /// Cuts `stream` into the media step's 30 s chunks from `startMs`, as AnalysisMedia does, and plans them in order.
+    static func plan(_ stream: [Int16], startMs: Double) -> [SpeechWindow] {
+        var planner = SpeechWindowPlanner(), windows: [SpeechWindow] = [], offset = 0, index = 0
+        while offset < stream.count {
+            let count = min(30 * 16000, stream.count - offset)
+            windows += planner.append(index: index, chunk: microphone(index, startMs: startMs + Double(offset) / 16, frames: count), samples: Array(stream[offset..<offset + count]))
+            offset += count; index += 1
+        }
+        return windows + planner.finish()
+    }
+
+    static func crossChunkWindows() throws {
+        let startMs = 144.625
+        var stream: [Int16] = [], spoken: [(Double, Double)] = [], dips: [(Double, Double)] = []
+        func say(_ seconds: Double, dipsAt: [Double] = []) {
+            let at = Double(stream.count) / 16000
+            spoken.append((at, at + seconds)); dips += dipsAt.map { (at + $0, at + $0 + 0.1) }
+            stream += speech(seconds, dips: dipsAt)
+        }
+        func silence(_ seconds: Double) { stream += pause(seconds) }
+        /// Boundaries between windows, in seconds from the stream start.
+        func cuts(_ windows: [SpeechWindow]) -> [Double] { windows.dropFirst().map { ($0.startMs - startMs) / 1000 } }
+        func inside(_ at: Double, _ spans: [(Double, Double)]) -> Bool { spans.contains { at > $0.0 + 0.001 && at < $0.1 - 0.001 } }
+        func wellFormed(_ windows: [SpeechWindow], _ what: String) throws {
+            try check(windows.flatMap(\.samples) == stream, "\(what): windows keep every sample once, in order")
+            try check(windows.allSatisfy { $0.samples.count <= 16 * 16000 }, "\(what): no window exceeds 16 s")
+            try check(windows.first?.startMs == startMs && abs((windows.last?.endMs ?? 0) - (startMs + Double(stream.count) / 16)) < 0.001, "\(what): windows cover the recording")
+            try check(zip(windows, windows.dropFirst()).allSatisfy { abs($0.endMs - $1.startMs) < 0.001 } && windows.allSatisfy { abs($0.endMs - $0.startMs - Double($0.samples.count) / 16) < 0.001 },
+                      "\(what): window times stay on the meeting clock")
+            try check(windows.allSatisfy { abs($0.startMs - startMs - Double($0.chunkIndex * 480000 + $0.startFrame) / 16) < 0.001 && abs($0.endMs - startMs - Double($0.endChunkIndex * 480000 + $0.endFrame) / 16) < 0.001 },
+                      "\(what): windows locate their first and last sample in the chunks")
+        }
+
+        // A sentence runs across the 30 s chunk join; pauses fall elsewhere. The join is not a pause, so no window ends there.
+        say(5); silence(0.6); say(5.4); silence(0.6); say(5.4); silence(0.6); say(5.8); silence(0.6)
+        say(13); silence(0.6); say(6.4); silence(0.6); say(7.4); silence(0.6); say(7.4)
+        try check(stream.count == 60 * 16000, "pause fixture is two chunks long")
+        let paused = plan(stream, startMs: startMs)
+        try wellFormed(paused, "pauses")
+        try check(!cuts(paused).contains { inside($0, spoken) }, "windows end only in pauses, never at the chunk join inside speech: cuts \(cuts(paused))")
+
+        // Speech without a pause for 34 s, across the join: the 16 s cap cuts at the quietest moments near it, not at the join.
+        stream = []; spoken = []; dips = []
+        say(9.4); silence(0.6); say(9.4); silence(0.6); say(34, dipsAt: [13, 26]); silence(0.6); say(5.4)
+        try check(stream.count == 60 * 16000, "cap fixture is two chunks long")
+        let capped = plan(stream, startMs: startMs)
+        try wellFormed(capped, "cap")
+        try check(cuts(capped).allSatisfy { cut in !inside(cut, spoken) || dips.contains { cut >= $0.0 && cut < $0.1 } }, "long speech is cut only at its quietest moments: cuts \(cuts(capped))")
+        try check(dips.allSatisfy { d in cuts(capped).contains { $0 >= d.0 && $0 < d.1 } }, "both quiet moments are used: cuts \(cuts(capped))")
+
+        // A real gap in the recording ends a stream: no window spans it, and each side keeps its own clock.
+        var gapped = SpeechWindowPlanner(), aSpeech = speech(10), bSpeech = speech(10)
+        let a = microphone(0, startMs: 1000, frames: aSpeech.count), b = microphone(1, startMs: 16000, frames: bSpeech.count)
+        let across = gapped.append(index: 0, chunk: a, samples: aSpeech) + gapped.append(index: 1, chunk: b, samples: bSpeech) + gapped.finish()
+        try check(across.map(\.startMs) == [1000, 16000] && across.map(\.endMs) == [11000, 26000] && across.map(\.chunkIndex) == [0, 1], "a recording gap splits windows and keeps both clocks")
+        // The media step starts a new chunk after a gap above 2 ms; within that tolerance the chunks continue each other.
+        for (gap, expected) in [(1.0, 1), (3.0, 2)] {
+            var planner = SpeechWindowPlanner()
+            aSpeech = speech(6); bSpeech = speech(6)
+            let first = microphone(0, startMs: 0, frames: aSpeech.count), second = microphone(1, startMs: 6000 + gap, frames: bSpeech.count)
+            let windows = planner.append(index: 0, chunk: first, samples: aSpeech) + planner.append(index: 1, chunk: second, samples: bSpeech) + planner.finish()
+            try check(windows.count == expected, "a \(gap) ms gap gives \(expected) window(s)")
+        }
+    }
+
     static func main() {
         do { try run(); print("LocalSpeechCoreTests: \(checks) checks passed") }
         catch { FileHandle.standardError.write(Data("\(error)\n".utf8)); exit(1) }
@@ -93,8 +171,11 @@ import Foundation
         try check(mapped.sessionMs(frame: 160000) == 11000.5 && mapped.sessionMs(frame: 176000) == 12000.5, "a later entry carries its own offset")
         try check(mapped.sessionMs(frame: 10_000_000) == 21000.5, "times never pass the chunk end")
         let plain = SpeechChunk(path: "a.wav", source: "microphone", startMs: 5000, endMs: 35000, timeline: nil)
-        let windows = speechWindows(chunk: plain, index: 2, samples: quiet)
+        var single = SpeechWindowPlanner()
+        let windows = single.append(index: 2, chunk: plain, samples: quiet) + single.finish()
         try check(windows.map(\.startMs) == [5000, 20000] && windows.map(\.endMs) == [20000, 35000] && windows.allSatisfy { $0.chunkIndex == 2 && $0.tokenLimit == 136 }, "windows carry session times and token limits")
+
+        try crossChunkWindows()
 
         // WAVE reading.
         func wave(rate: Int, channels: Int, samples: [Int16], extra: Bool) -> Data {

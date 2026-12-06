@@ -168,19 +168,50 @@ struct SpeechRequest: Decodable {
     }
 }
 
-/// A pause window of one chunk, with its session-clock range and token budget.
+/// A pause window on the session clock with its samples. `chunkIndex`/`startFrame` locate its first sample in the
+/// request's chunks; `endChunkIndex`/`endFrame` its end (exclusive).
 struct SpeechWindow: Equatable {
     let chunkIndex: Int
-    let frames: Range<Int>
+    let startFrame: Int
+    let endChunkIndex: Int
+    let endFrame: Int
     let startMs: Double
     let endMs: Double
     let tokenLimit: Int
+    let samples: [Int16]
 }
 
-func speechWindows(chunk: SpeechChunk, index: Int, samples: [Int16]) -> [SpeechWindow] {
-    speechPauseWindows(samples).map {
-        SpeechWindow(chunkIndex: index, frames: $0, startMs: chunk.sessionMs(frame: $0.lowerBound), endMs: chunk.sessionMs(frame: $0.upperBound),
-                     tokenLimit: speechTokenLimit(samples: $0.count))
+/// Plans the pause windows of one audio source, chunk by chunk.
+struct SpeechWindowPlanner {
+    private var pending: [Int16] = []
+    /// Chunks holding `pending`; `start` is the chunk's frame 0 in `pending` coordinates (negative once its head is released).
+    private var parts: [(index: Int, chunk: SpeechChunk, start: Int, count: Int)] = []
+
+    mutating func append(index: Int, chunk: SpeechChunk, samples: [Int16]) -> [SpeechWindow] {
+        let released = finish()
+        parts = [(index, chunk, 0, samples.count)]; pending = samples
+        return released + finish()
+    }
+    /// Releases every window still held; the next chunk starts a new stream.
+    mutating func finish() -> [SpeechWindow] {
+        let windows = release(keeping: 0)
+        pending = []; parts = []
+        return windows
+    }
+    /// Releases the leading windows that end at least `margin` samples before the audio received so far.
+    private mutating func release(keeping margin: Int) -> [SpeechWindow] {
+        let ranges = speechPauseWindows(pending).filter { $0.upperBound <= pending.count - margin }
+        guard let end = ranges.last?.upperBound else { return [] }
+        let windows = ranges.map(window)
+        pending.removeFirst(end)
+        parts = parts.compactMap { $0.start + $0.count > end ? ($0.index, $0.chunk, $0.start - end, $0.count) : nil }
+        return windows
+    }
+    private func window(_ range: Range<Int>) -> SpeechWindow {
+        let first = parts.last { $0.start <= range.lowerBound }!, last = parts.last { $0.start < range.upperBound }!
+        return SpeechWindow(chunkIndex: first.index, startFrame: range.lowerBound - first.start, endChunkIndex: last.index, endFrame: range.upperBound - last.start,
+                            startMs: first.chunk.sessionMs(frame: range.lowerBound - first.start), endMs: last.chunk.sessionMs(frame: range.upperBound - last.start),
+                            tokenLimit: speechTokenLimit(samples: range.count), samples: Array(pending[range]))
     }
 }
 
