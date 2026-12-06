@@ -132,7 +132,7 @@ async function setupLocalASR({ config, dataDirectory, signal, onProgress, speech
   }
   return localASRStatus({ config, dataDirectory });
 }
-async function transcribeLocal({ config, audio, runDirectory, signal, dataDirectory, speechHelper }) {
+async function transcribeLocal({ config, audio, runDirectory, signal, dataDirectory, speechHelper, glossary = [] }) {
   const output = fs.realpathSync(runDirectory), root = runtimeRoot(dataDirectory);
   for (const chunk of audio) {
     inside(output, chunk.path);
@@ -140,7 +140,7 @@ async function transcribeLocal({ config, audio, runDirectory, signal, dataDirect
   }
   if (!audio.length) return { segments: [], uncertainties: ['No audio was recorded.'], model: config.model };
   if (config.provider === localSpeech.PROVIDER) return localSpeech.transcribe({ config, audio, runDirectory: output, signal, dataDirectory, run,
-    environment: environment(localSpeech.speechRoot(dataDirectory)), binary: speechHelper });
+    environment: environment(localSpeech.speechRoot(dataDirectory)), binary: speechHelper, glossary });
   if (!localASRStatus({ config, dataDirectory }).ready) throw error('The local STT runtime or selected model is not installed. Use Install Local STT in Analysis settings, then retry.');
   const location = modelLocation(config, root), requestFile = path.join(output, 'asr-request.json');
   atomicWrite(requestFile, JSON.stringify({ provider: config.provider, model: location.model, modelPath: location.path, revision: location.revision, runDirectory: output, audio, attemptID: crypto.randomUUID() }));
