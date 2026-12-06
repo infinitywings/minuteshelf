@@ -929,6 +929,34 @@ video {
 .meeting-project-row button {
   font-size: 12px;
 }
+/* Meeting context: agent text is shown as plain, wrapped text. */
+.context-brief, .context-preview p {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: 13px;
+  color: var(--text-secondary);
+  max-height: 16em;
+  overflow-y: auto;
+  margin: 10px 0 0;
+}
+.context-sources {
+  font-size: 12px;
+  margin: 10px 0 0;
+  padding-left: 18px;
+  overflow-wrap: anywhere;
+}
+.context-card textarea {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+  min-height: 8em;
+}
+.context-preview {
+  font-size: 12px;
+  margin-top: 8px;
+  padding: 10px 12px;
+  border: 1px dashed var(--border);
+  border-radius: 8px;
+}
 .document-import {
   padding: 5px 0 0;
   margin-top: 16px;

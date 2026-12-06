@@ -41,6 +41,7 @@
       <section class="card"><h2>What to record</h2>
         <label>Meeting title<input id="title" placeholder="e.g. Research discussion · Weekly meeting" maxlength="300"></label>
         <label>Project (optional)<select id="setup-project"><option value="">No project</option></select></label>
+        <div id="upcoming-row" hidden><div class="label-row"><label for="upcoming">Prepared meeting</label><button id="upcoming-dismiss" class="quiet" type="button" hidden>Dismiss</button></div><select id="upcoming"><option value="">None</option></select><div id="upcoming-preview" class="context-preview" role="status" hidden></div></div>
         <label>Capture mode<select id="capture-kind"><option value="window">Window</option><option value="display">Entire display</option></select></label>
         <p id="capture-scope" class="hint">Records only the selected window. When presenting in Zoom, select the actual shared content window; the original Zoom window may stop providing a picture.</p>
         <div class="label-row"><label id="source-label" for="window">Window</label><button id="sources" class="quiet">Refresh list</button></div>
@@ -107,6 +108,13 @@
     <section id="panel-artifacts" role="tabpanel" aria-labelledby="tab-artifacts" hidden>
       <section class="folder-banner"><div class="folder-mark" aria-hidden="true">▱</div><div><h2>Meeting files</h2><p>Audio, picture, context, and generated content in one place.</p></div><button id="open-folder">Open in Finder ↗</button></section>
       <div class="meeting-project-row"><label for="meeting-project">Project</label><select id="meeting-project"><option value="">No project</option></select><button id="assign-project">Save assignment</button><button id="open-project" hidden>View project</button></div>
+      <section class="card context-card" aria-labelledby="context-heading"><div class="label-row"><h2 id="context-heading">Meeting context</h2><span id="context-origin" class="hint"></span></div>
+        <p id="context-empty" class="hint">An agent can prepare this through MinuteShelf, or you can type terms here. Terms help the local transcriber spell names and jargon; to apply changed terms to an existing transcript, run Review &amp; analyze again.</p>
+        <div id="context-brief" class="context-brief" hidden></div><ul id="context-sources" class="context-sources" hidden></ul>
+        <label for="context-glossary">Glossary</label><textarea id="context-glossary" rows="6" spellcheck="false" aria-describedby="context-glossary-hint" placeholder="Kubernetes | 5&#10;SINDy&#10;NSF"></textarea>
+        <p id="context-glossary-hint" class="hint">One term per line, spelled as it should appear in the transcript. Add | 1 to 5 after a term to set its importance (5 highest, 3 if omitted).</p>
+        <div class="label-row"><span id="context-state" class="hint" role="status"></span><div class="actions"><button id="context-remove" class="quiet" type="button" hidden>Remove context</button><button id="context-save" class="secondary" type="button">Save context</button></div></div>
+      </section>
       <section class="card document-card"><div class="label-row"><h2>Context documents</h2><span class="hint">Original files are copied</span></div><div id="document-list"></div>
         <div class="document-import"><label for="document-files">Add papers, slides, or other documents</label><input id="document-files" type="file" multiple><div class="label-row"><span id="document-state" class="hint" role="status">Up to 100 MB per file</span><button id="documents-import" class="secondary">Import documents</button></div></div>
       </section>

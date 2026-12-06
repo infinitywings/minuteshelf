@@ -60,7 +60,7 @@ function meeting(id, notes = `Notes ${id}`, title = id) {
     selection:{ window:{ app:'Test', title:'Test' }, systemAudio:false }, preset:{ fps:15 }, capture:{}, timeline:{ originPTS:{ seconds:0 } },
     segments:[], recovered:[], gaps:[], interruptedTail:[], bookmarks:[] } };
 }
-function harness(handler = () => { throw new Error('Unexpected request'); }, { native = false, trash = () => [], playback = () => ({ status:'ready',path:'exports/prepared/recording.m4a' }), agentAccess = () => ({ read:true, updatedAt:null }) } = {}) {
+function harness(handler = () => { throw new Error('Unexpected request'); }, { native = false, trash = () => [], playback = () => ({ status:'ready',path:'exports/prepared/recording.m4a' }), agentAccess = () => ({ read:true, updatedAt:null }), contextPack = () => null, upcoming = () => [] } = {}) {
   const elements = new Map(), timers = new Map(), listeners = new Map(); let timerId = 0, clock = 0;
   const document = {};
   document.body = new Element('body', document); document.activeElement = document.body;
@@ -80,7 +80,11 @@ function harness(handler = () => { throw new Error('Unexpected request'); }, { n
       else if (url.endsWith('/artifacts')) data = { folder:'/test', documents:[], entries:[], exports:[], generatedContentAvailable:false };
       else if (url.endsWith('/playback')) data = await playback(url, options);
       else if (url.endsWith('/agent-access') && !options.method) data = await agentAccess(url);
+      else if (url.endsWith('/context-pack') && !options.method) data = await contextPack(url);
+      else if (url === '/api/upcoming') data = await upcoming();
       else data = await handler(url, options);
+      // A fixture returns { httpStatus } to stand for an HTTP error response.
+      if (data?.httpStatus) return { ok:false, status:data.httpStatus, json:async () => ({ error:data.error }) };
       return { ok:true, json:async () => data };
     }
   });
@@ -1805,4 +1809,112 @@ test('the agent access switch states what it does not control', () => {
   const card = /<section class="card agent-access-card">[\s\S]*?<\/section>/.exec(html)?.[0] || '';
   assert.match(card, /<input id="agent-access" type="checkbox" checked disabled> Claude Code and Codex can read this meeting through MinuteShelf<\/label>/);
   assert.match(card, /It cannot stop an agent you allow to read files on this Mac from opening the meeting folder directly\./);
+});
+
+const agentPack = () => ({ schemaVersion:1, glossary:[{ term:'SINDy', aliases:['sindy','cindy'], kind:'term', weight:5 }, { term:'Kubernetes', aliases:[], kind:'term', weight:3 }],
+  brief:'Purpose: review the model.\n<img src=x onerror="alert(1)">', sources:[{ title:'Agenda', url:'https://example.com/agenda', retrievedAt:'2026-12-05T10:00:00Z' }, { title:'Local note', url:'javascript:alert(1)', retrievedAt:'2026-12-05T10:00:00Z' }],
+  origin:{ by:'agent', agent:'claude-code', proposalId:'p1', upcomingId:null }, updatedAt:'2026-12-05T10:05:00Z' });
+
+test('the Files tab shows an agent context pack as text, links only web sources, and saves an edited glossary', async () => {
+  const puts = [], deletes = [];
+  const ui = harness((url, options) => {
+    if (url === '/api/meetings/A') return meeting('A');
+    if (url === '/api/meetings/A/context-pack' && options.method === 'PUT') { const body = JSON.parse(options.body); puts.push(body); return { ...agentPack(), ...body, origin:{ by:'operator', agent:null, proposalId:null, upcomingId:null } }; }
+    if (url === '/api/meetings/A/context-pack' && options.method === 'DELETE') { deletes.push(url); return { removed:true }; }
+    throw new Error(url);
+  }, { contextPack:agentPack });
+  await ui.run("openMeeting('A')");
+  assert.match(ui.get('context-origin').textContent, /^Prepared by Claude Code · /);
+  assert.equal(ui.get('context-brief').textContent, agentPack().brief, 'the brief is text, never markup');
+  assert.equal(ui.get('context-brief').children.length, 0);
+  const [web, local] = ui.get('context-sources').children.map(item => item.children[0]);
+  assert.equal(web.href, 'https://example.com/agenda'); assert.equal(web.target, '_blank'); assert.equal(web.rel, 'noopener noreferrer');
+  assert.equal(local.href, undefined, 'a non-web source is shown as text'); assert.match(local.textContent, /javascript:alert/);
+  assert.equal(ui.get('context-glossary').value, 'SINDy | 5\nKubernetes');
+  assert.equal(ui.get('context-empty').hidden, true); assert.equal(ui.get('context-remove').hidden, false);
+
+  ui.get('context-glossary').value = 'SINDy | 4\nKubernetes\n\nNSF\nNSF';
+  await ui.get('context-save').click();
+  assert.deepEqual(puts, [{ glossary:[{ term:'SINDy', aliases:['sindy','cindy'], kind:'term', weight:4 }, { term:'Kubernetes', aliases:[], kind:'term', weight:3 },
+    { term:'NSF', aliases:[], kind:'term', weight:3 }], brief:agentPack().brief }]);
+  assert.match(ui.get('context-origin').textContent, /^Edited by you/);
+  assert.equal(ui.get('message').textContent, 'Meeting context saved. Run Review & analyze again to apply the terms to the transcript.');
+  assert.equal(ui.get('message-bar').dataset.kind, 'info');
+
+  await ui.get('context-remove').click();
+  assert.deepEqual(deletes, ['/api/meetings/A/context-pack']);
+  assert.equal(ui.get('context-empty').hidden, false); assert.equal(ui.get('context-remove').hidden, true);
+  assert.equal(ui.get('context-glossary').value, ''); assert.equal(ui.get('message').textContent, 'Meeting context removed.');
+});
+
+test('a meeting without context explains the glossary, and an invalid term is refused before saving', async () => {
+  const puts = [];
+  const ui = harness((url, options) => {
+    if (url === '/api/meetings/A') return meeting('A');
+    if (options.method === 'PUT') { puts.push(url); return agentPack(); }
+    throw new Error(url);
+  }, { contextPack:() => ({ httpStatus:404, error:'No context pack' }) });
+  await ui.run("openMeeting('A')");
+  assert.equal(ui.get('message').textContent, '', 'a missing pack is not an error');
+  assert.equal(ui.get('context-empty').hidden, false); assert.equal(ui.get('context-remove').hidden, true);
+  const html = fs.readFileSync(path.join(__dirname, '../web/recorder.html'), 'utf8');
+  assert.match(/<p id="context-empty"[^>]*>([^<]*)/.exec(html)[1], /^An agent can prepare this through MinuteShelf, or you can type terms here\. Terms help the local transcriber spell names and jargon; to apply changed terms to an existing transcript, run Review &amp; analyze again\.$/);
+  ui.get('context-glossary').value = 'Kubernetes\n' + 'x'.repeat(49);
+  await ui.get('context-save').click();
+  assert.equal(puts.length, 0); assert.match(ui.get('message').textContent, /Glossary line 2/);
+  ui.get('context-glossary').value = 'Kubernetes | 9';
+  await ui.get('context-save').click();
+  assert.equal(puts.length, 0); assert.match(ui.get('message').textContent, /importance is a number from 1 to 5/);
+});
+
+function upcomingHarness(starts, upcoming, dismissals = []) {
+  const ui = harness((url, options) => {
+    if (url === '/api/record/start') { starts.push(JSON.parse(options.body)); throw new Error('stop after start'); }
+    if (url.startsWith('/api/upcoming/') && url.endsWith('/dismiss')) { dismissals.push(url); return { state:'dismissed' }; }
+    throw new Error(url);
+  }, { upcoming });
+  ui.run("localProjects = [{ id:'P', name:'Project P', meetingCount:0 }]; fillProjects($('setup-project'), 'No project'); view = 'setup';");
+  ui.run("permissionState={screenRecording:'granted',microphone:'granted'}; previewID='preview'; $('window').value='7'; $('confirmed').checked=true; $('system').checked=true; setStart();");
+  return ui;
+}
+
+test('New meeting offers open prepared meetings, previews the one chosen and sends it when recording starts', async () => {
+  const starts = [], dismissals = [];
+  const ui = upcomingHarness(starts, () => [
+    { id:'u1', title:'Group meeting', startsAt:'2026-12-06T15:00:00Z', projectId:'P', participants:[], state:'open', pack:agentPack() },
+    { id:'u2', title:'Already recorded', startsAt:null, projectId:null, participants:[], state:'used', pack:null },
+    { id:'u3', title:'Planning', startsAt:null, projectId:null, participants:[], state:'open', pack:null }], dismissals);
+  await ui.run('loadUpcoming()');
+  assert.equal(ui.get('upcoming-row').hidden, false);
+  assert.deepEqual(ui.get('upcoming').children.map(option => option.value), ['', 'u1', 'u3'], 'only open prepared meetings are offered');
+  assert.match(ui.get('upcoming').children[1].textContent, /^Group meeting · .+ · 2 terms$/);
+  assert.equal(ui.get('upcoming').value, ''); assert.equal(ui.get('upcoming-preview').hidden, true);
+
+  ui.get('upcoming').value = 'u1'; ui.get('upcoming').onchange();
+  assert.equal(ui.get('title').value, 'Group meeting'); assert.equal(ui.get('setup-project').value, 'P');
+  assert.match(ui.get('upcoming-preview').textContent, /^2 terms · Prepared by Claude Code/);
+  assert.match(ui.get('upcoming-preview').textContent, /Purpose: review the model\./);
+  await ui.get('start').click();
+  assert.equal(starts.at(-1).upcomingId, 'u1');
+
+  ui.get('upcoming').value = ''; ui.get('upcoming').onchange();
+  assert.equal(ui.get('upcoming-preview').hidden, true); assert.equal(ui.get('title').value, 'Group meeting', 'None detaches without clearing the form');
+  await ui.get('start').click();
+  assert.equal('upcomingId' in starts.at(-1), false);
+
+  ui.get('upcoming').value = 'u3'; ui.get('upcoming').onchange();
+  assert.match(ui.get('upcoming-preview').textContent, /No context attached/);
+  await ui.get('upcoming-dismiss').click();
+  assert.deepEqual(dismissals, ['/api/upcoming/u3/dismiss']);
+  assert.deepEqual(ui.get('upcoming').children.map(option => option.value), ['', 'u1']); assert.equal(ui.get('upcoming').value, '');
+  assert.equal(ui.get('message').textContent, 'Prepared meeting dismissed.');
+});
+
+test('when prepared meetings cannot be listed, New meeting works as before', async () => {
+  const starts = [];
+  const ui = upcomingHarness(starts, () => { throw new Error('Not found'); });
+  await ui.run('loadUpcoming()');
+  assert.equal(ui.get('upcoming-row').hidden, true); assert.equal(ui.get('message').textContent, '');
+  await ui.get('start').click();
+  assert.equal(starts.length, 1); assert.equal('upcomingId' in starts[0], false);
 });

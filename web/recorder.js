@@ -201,7 +201,7 @@ async function api(url, options = {}) {
   const data = await response.json();
   if (!response.ok) {
     if (response.status === 401) { connected = false; $('auth').hidden = false; $('connection').textContent = 'Not connected'; }
-    throw new Error(data.error || `HTTP ${response.status}`);
+    throw Object.assign(new Error(data.error || `HTTP ${response.status}`), { status:response.status });
   }
   return data;
 }
@@ -395,10 +395,53 @@ async function openLibrary(focusSearch = false) {
   }
   await refresh();
 }
+// Prepared meetings are optional. If they cannot be listed, the form stays
+// exactly as it was without them; starting a recording never waits on them.
+let upcomingMeetings = [];
+function upcomingLabel(item) {
+  const when = item.startsAt ? shortTime(item.startsAt) : '', terms = packOf(item.pack)?.glossary.length || 0;
+  return [item.title || 'Untitled meeting', when, countLabel(terms, 'term')].filter(Boolean).join(' · ');
+}
+function renderUpcoming(list, value = $('upcoming').value) {
+  upcomingMeetings = list;
+  $('upcoming').replaceChildren(new Option('None', ''), ...list.map(item => new Option(upcomingLabel(item), item.id)));
+  $('upcoming').value = list.some(item => item.id === value) ? value : '';
+  $('upcoming-row').hidden = !list.length; renderUpcomingPreview();
+}
+function renderUpcomingPreview() {
+  const item = upcomingMeetings.find(entry => entry.id === $('upcoming').value), pack = packOf(item?.pack);
+  $('upcoming-dismiss').hidden = !item; $('upcoming-preview').hidden = !item;
+  if (!item) { $('upcoming-preview').replaceChildren(); return; }
+  const summary = document.createElement('strong'), brief = document.createElement('p');
+  summary.textContent = pack ? `${countLabel(pack.glossary.length, 'term')} · ${packOrigin(pack)}` : 'No context attached';
+  brief.textContent = (pack?.brief || '').split('\n').map(line => line.trim()).filter(Boolean).slice(0, 3).join('\n');
+  $('upcoming-preview').replaceChildren(summary, ...(brief.textContent ? [brief] : []));
+}
+async function loadUpcoming(revision = meetingLoadRevision) {
+  let list = [];
+  try { const data = await api('/api/upcoming'); list = (Array.isArray(data) ? data : data?.upcoming || []).filter(item => item && typeof item.id === 'string' && item.state === 'open'); }
+  catch { list = []; }
+  if (view === 'setup' && revision === meetingLoadRevision) renderUpcoming(list);
+}
+$('upcoming').onchange = () => {
+  const item = upcomingMeetings.find(entry => entry.id === $('upcoming').value);
+  if (item) {
+    if (item.title) $('title').value = item.title;
+    if (item.projectId && localProjects.some(p => p.id === item.projectId)) $('setup-project').value = item.projectId;
+  }
+  renderUpcomingPreview();
+};
+$('upcoming-dismiss').onclick = run(async () => {
+  const id = $('upcoming').value; if (!id) return;
+  await post(`/api/upcoming/${encodeURIComponent(id)}/dismiss`);
+  renderUpcoming(upcomingMeetings.filter(item => item.id !== id), '');
+  showMessage('Prepared meeting dismissed.', 'info');
+});
 async function newMeeting() {
   if (notesDirty) await flushNotes();
   clearPlayback(); const revision = meetingLoadRevision;
   showView('setup'); resetPreview(); $('title').value = ''; $('setup-project').value = lastProjectId || ''; $('heading').textContent = 'New meeting'; $('title').focus(); window.scrollTo(0, 0);
+  renderUpcoming([], ''); void loadUpcoming(revision);
   await refresh();
   if (view === 'setup' && revision === meetingLoadRevision) await loadSources();
 }
@@ -530,7 +573,8 @@ async function openMeeting(id) {
     $('document-files').value = ''; $('agent-access').disabled = true;
     renderMeeting(value, true); setMeetingLoading(false); focusHeading(); window.scrollTo(0, 0);
     window.meetingAnalysis?.open(id);
-    await loadArtifacts(id, revision).catch(error => { if (revision === meetingLoadRevision) showMessage(error.message); });
+    renderContextPack(null);
+    await Promise.all([loadArtifacts(id, revision), loadContextPack(id, revision)].map(task => task.catch(error => { if (revision === meetingLoadRevision) showMessage(error.message); })));
   } catch (error) {
     if (revision === meetingLoadRevision) throw error;
   } finally {
@@ -1090,6 +1134,73 @@ $('agent-access').onchange = run(async () => {
   } catch (error) { if (selected === id) box.checked = !read; throw error; }
   finally { if (agentAccessSaving === id) agentAccessSaving = null; if (selected === id) box.disabled = false; }
 });
+// The meeting context pack: a glossary of terms for the local transcriber and
+// a brief with sources. Everything in it may come from an agent, so it is
+// written as text, never as HTML, and only http(s) sources become links.
+const agentNames = { 'claude-code':'Claude Code', codex:'Codex' };
+const glossaryLimits = { entries:200, length:48, defaultWeight:3 };
+let contextPack = null, contextSaving = null;
+function packOf(value) { const pack = value?.pack !== undefined ? value.pack : value; return pack && Array.isArray(pack.glossary) ? pack : null; }
+function shortTime(iso) { const date = new Date(iso); return Number.isNaN(date.getTime()) ? '' : date.toLocaleString('en-US', { month:'short', day:'numeric', hour:'numeric', minute:'2-digit' }); }
+function packOrigin(pack) {
+  const when = shortTime(pack.updatedAt), by = pack.origin?.by === 'operator' ? 'Edited by you' : `Prepared by ${agentNames[pack.origin?.agent] || 'an agent'}`;
+  return when ? `${by} · ${when}` : by;
+}
+function formatGlossary(glossary) { return glossary.map(entry => entry.weight && entry.weight !== glossaryLimits.defaultWeight ? `${entry.term} | ${entry.weight}` : entry.term).join('\n'); }
+// One term per line, optionally "term | weight". Aliases and kinds an agent
+// supplied stay with a term the operator kept; new terms are plain terms.
+function parseGlossary(text, previous = []) {
+  const known = new Map(previous.map(entry => [entry.term, entry])), entries = [], seen = new Set();
+  for (const [index, line] of text.split('\n').entries()) {
+    if (!line.trim()) continue;
+    const match = /^(.*?)\s*\|\s*(\d+)\s*$/.exec(line), term = (match ? match[1] : line).trim(), weight = match ? Number(match[2]) : known.get(term)?.weight || glossaryLimits.defaultWeight;
+    if (!term || [...term].length > glossaryLimits.length || /[\u0000-\u001f\u007f]/.test(term)) throw new Error(`Glossary line ${index + 1}: a term is 1 to ${glossaryLimits.length} characters.`);
+    if (!Number.isInteger(weight) || weight < 1 || weight > 5) throw new Error(`Glossary line ${index + 1}: importance is a number from 1 to 5.`);
+    if (seen.has(term)) continue;
+    seen.add(term); entries.push({ term, aliases:known.get(term)?.aliases || [], kind:known.get(term)?.kind || 'term', weight });
+  }
+  if (entries.length > glossaryLimits.entries) throw new Error(`The glossary holds at most ${glossaryLimits.entries} terms.`);
+  return entries;
+}
+function renderContextPack(pack) {
+  contextPack = pack;
+  $('context-empty').hidden = !!pack; $('context-remove').hidden = !pack;
+  $('context-origin').textContent = pack ? packOrigin(pack) : '';
+  $('context-brief').textContent = pack?.brief || ''; $('context-brief').hidden = !pack?.brief;
+  const sources = pack?.sources || [];
+  $('context-sources').replaceChildren(...sources.map(source => {
+    const item = document.createElement('li'), url = String(source.url || ''), title = String(source.title || url || 'Source');
+    let node = document.createTextNode(url && url !== title ? `${title} (${url})` : title);
+    if (/^https?:\/\//i.test(url)) { node = document.createElement('a'); node.href = url; node.target = '_blank'; node.rel = 'noopener noreferrer'; node.textContent = title; }
+    const retrieved = shortTime(source.retrievedAt), note = document.createElement('small');
+    item.append(node); if (retrieved) { note.textContent = ` · retrieved ${retrieved}`; item.append(note); }
+    return item;
+  }));
+  $('context-sources').hidden = !sources.length;
+  $('context-glossary').value = pack ? formatGlossary(pack.glossary) : '';
+  $('context-state').textContent = pack ? countLabel(pack.glossary.length, 'term') : '';
+}
+async function loadContextPack(id = selected, revision = meetingLoadRevision) {
+  let pack = null;
+  try { pack = packOf(await api(`/api/meetings/${id}/context-pack`)); }
+  catch (error) { if (error.status !== 404) throw error; }
+  if (selected === id && revision === meetingLoadRevision && contextSaving !== id) renderContextPack(pack);
+}
+async function contextAction(work) {
+  const id = selected; contextSaving = id;
+  $('context-save').disabled = $('context-remove').disabled = true;
+  try { const pack = await work(id); if (selected === id) renderContextPack(pack); return selected === id; }
+  finally { if (contextSaving === id) contextSaving = null; $('context-save').disabled = $('context-remove').disabled = false; }
+}
+$('context-save').onclick = run(async () => {
+  const glossary = parseGlossary($('context-glossary').value, contextPack?.glossary);
+  if (await contextAction(async id => packOf(await api(`/api/meetings/${id}/context-pack`, { method:'PUT', body:JSON.stringify({ glossary, brief:contextPack?.brief || '' }) }))))
+    showMessage('Meeting context saved. Run Review & analyze again to apply the terms to the transcript.', 'info');
+});
+$('context-remove').onclick = run(async () => {
+  if (await contextAction(async id => { await api(`/api/meetings/${id}/context-pack`, { method:'DELETE' }); return null; }))
+    showMessage('Meeting context removed.', 'info');
+});
 $('documents-import').onclick = run(async () => {
   const id = selected, files = [...$('document-files').files];
   if (!files.length) throw new Error('Choose documents to import first');
@@ -1222,8 +1333,8 @@ $('start').onclick = run(async () => {
   $('start').disabled = true;
   try { if (noAudioSelected() && !await confirmPictureOnly()) return;
     $('start-status').textContent = 'Starting recording…';
-    const projectId = $('setup-project').value; const m = await post('/api/record/start', { title:$('title').value, target:selectedCaptureTarget(), previewID, confirmed:$('confirmed').checked,
-    microphone:$('mic').checked, microphoneID:$('mic-device').value, systemAudio:$('system').checked, fps:Number($('fps').value) });
+    const projectId = $('setup-project').value, upcomingId = $('upcoming').value; const m = await post('/api/record/start', { title:$('title').value, target:selectedCaptureTarget(), previewID, confirmed:$('confirmed').checked,
+    microphone:$('mic').checked, microphoneID:$('mic-device').value, systemAudio:$('system').checked, fps:Number($('fps').value), ...(upcomingId ? { upcomingId } : {}) });
     if (projectId) { try { await api(`/api/meetings/${m.id}/project`, { method:'PUT', body:JSON.stringify({ projectId }) }); } catch (error) { showMessage(`Recording started, but the project assignment could not be saved: ${error.message}`); } }
     await openMeeting(m.id); await refresh(); }
   finally { setStart(); }
