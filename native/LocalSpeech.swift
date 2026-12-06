@@ -380,7 +380,7 @@ private func transcribe(requestFile: URL) throws {
             else {
                 var segment: [String: Any] = ["id": String(format: "asr_%06d", segments.count), "source": chunk.source, "startMs": round3(window.startMs), "endMs": round3(window.endMs),
                                               "text": result.text, "language": result.language ?? NSNull(), "model": request.model, "modelRevision": request.revision ?? NSNull(),
-                                              "speaker": NSNull(), "timing": "chunk-boundary", "audioPath": chunk.path]
+                                              "speaker": NSNull(), "timing": "pause-window", "audioPath": chunk.path]
                 if let reason = speechReviewReason(hitTokenLimit: result.hitTokenLimit, headerCorrected: result.headerCorrected, language: result.language, text: result.text) {
                     segment["reviewRequired"] = true; segment["reviewReason"] = reason; stats["reviewSegments", default: 0] += 1
                 }

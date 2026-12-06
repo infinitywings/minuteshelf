@@ -181,16 +181,20 @@ struct SpeechWindow: Equatable {
     let samples: [Int16]
 }
 
-/// Plans the pause windows of one audio source, chunk by chunk.
+/// Plans the pause windows of one audio source across its chunks. The media step cuts audio into 30 s chunks for the
+/// cloud API's file limit; those cuts are not pauses. Chunks that continue each other (the next starts within 2 ms of the
+/// previous end, the media step's own gap tolerance) form one stream, so a window can span a join. A recording gap ends the
+/// stream. A window is released once at least the cap plus 1 s of audio follows it: later audio can no longer move its cut.
 struct SpeechWindowPlanner {
     private var pending: [Int16] = []
     /// Chunks holding `pending`; `start` is the chunk's frame 0 in `pending` coordinates (negative once its head is released).
     private var parts: [(index: Int, chunk: SpeechChunk, start: Int, count: Int)] = []
 
     mutating func append(index: Int, chunk: SpeechChunk, samples: [Int16]) -> [SpeechWindow] {
-        let released = finish()
-        parts = [(index, chunk, 0, samples.count)]; pending = samples
-        return released + finish()
+        var released: [SpeechWindow] = []
+        if let last = parts.last, abs(chunk.startMs - last.chunk.endMs) > 2 { released = finish() }
+        parts.append((index, chunk, pending.count, samples.count)); pending += samples
+        return released + release(keeping: 17 * Speech.sampleRate)
     }
     /// Releases every window still held; the next chunk starts a new stream.
     mutating func finish() -> [SpeechWindow] {
