@@ -111,7 +111,7 @@ test('first playback preparation is deduplicated, visibly pending, and never aut
   sessionPlaybackMeeting(ui, { videoRanges:[] });
   await Promise.all([ui.run('ensureMeetingPlayback(true)'),ui.run('ensureMeetingPlayback(true)')]);
   assert.deepEqual(calls,['GET','POST']); assert.equal(ui.get('play-session').disabled,true);
-  assert.match(ui.get('playback-state').textContent,/Preparing continuous meeting audio/);
+  assert.match(ui.get('playback-state').textContent,/Preparing combined audio/);
   state = 'ready'; await ui.run('ensureMeetingPlayback(false)');
   assert.equal(ui.get('play-session').disabled,false); assert.equal(ui.get('meeting-audio').playCount,0);
 });
@@ -987,7 +987,7 @@ function savedMeeting({ duration = 4546, video = [[0, 267]], microphone = [[0, 4
 test('a saved meeting summarizes picture and audio coverage and names low coverage instead of a generic banner', () => {
   const ui = harness(); ui.load(savedMeeting({ video:[[0, 200], [150, 267]] }));
   assert.equal(ui.get('coverage').hidden, false);
-  assert.equal(ui.get('coverage').textContent, 'Picture 4:27 of 75:46 · Microphone 75:46 · Meeting audio 75:46');
+  assert.equal(ui.get('coverage').textContent, 'Picture 4:27 of 75:46 · Microphone 75:46 · System audio 75:46');
   assert.equal(ui.get('capture-warning').hidden, false);
   assert.match(ui.get('capture-warning').textContent, /Picture was recorded for 4:27 of 75:46 \(6%\)/);
   assert.doesNotMatch(ui.get('capture-warning').textContent, /Recording gaps detected/);
@@ -1001,7 +1001,7 @@ test('audio coverage below 95% is named; brief gaps under one second do not rais
   brief.load(savedMeeting({ video:[[0, 2000], [2000.4, 4546]], gaps:[{ event:'gap', source:'video', reason:'frame-unavailable', pts:{ seconds:2100 } },
     { event:'frame-state', usable:false, pts:{ seconds:2100 } }, { event:'gap-end', source:'video', pts:{ seconds:2100.4 } }] }));
   assert.equal(brief.get('capture-warning').hidden, true, 'a 0.4 s picture gap is not a recording problem');
-  assert.equal(brief.get('coverage').textContent, 'Picture 75:46 of 75:46 · Microphone 75:46 · Meeting audio 75:46');
+  assert.equal(brief.get('coverage').textContent, 'Picture 75:46 of 75:46 · Microphone 75:46 · System audio 75:46');
   const longer = harness(); longer.load(savedMeeting({ video:[[0, 2000], [2030, 4546]] }));
   assert.equal(longer.get('capture-warning').hidden, false, 'a 30 s gap above 95% coverage still shows the gaps banner');
   assert.match(longer.get('capture-warning').textContent, /Recording gaps detected/);
@@ -1084,7 +1084,7 @@ test('while the audio waits for data the picture pauses, and both resume togethe
   const seeks = countSeeks(video);
   audio.stalled = true; audio.onwaiting();
   assert.equal(video.paused, true, 'the picture stops with the audio clock');
-  assert.match(ui.get('playback-state').textContent, /Buffering meeting audio/);
+  assert.match(ui.get('playback-state').textContent, /Buffering combined audio/);
   for (let i = 0; i < 10; i++) { ui.advance(150); await ui.run('updateSessionPlayback()'); }
   assert.equal(video.paused, true, 'polling does not restart the picture while audio waits');
   assert.equal(seeks.length, 0, 'the picture is not pulled back while audio waits');
@@ -1357,7 +1357,7 @@ test('rejected session audio play pauses with an actionable error and clears onl
   audio.play = () => ++attempts === 1 ? Promise.reject(new Error('User gesture required')) : originalPlay();
   await ui.get('play-session').click(); await tick();
   assert.equal(ui.run('rawPlaying'), false); assert.equal(ui.get('play-session').textContent, 'Play');
-  assert.match(ui.get('message').textContent, /Meeting audio could not start: User gesture required.*Press Play to retry/);
+  assert.match(ui.get('message').textContent, /Combined audio could not start: User gesture required.*Press Play to retry/);
   await ui.get('play-session').click(); await tick();
   assert.equal(ui.run('rawPlaying'), true); assert.equal(audio.paused, false); assert.equal(ui.get('message').hidden, true);
 });
@@ -1527,7 +1527,7 @@ test('live audio meters report per-source liveness instead of a stale level', ()
   assert.equal(ui.get('level-system').textContent, 'System audio unavailable');
   const rows = ui.get('gaps').children.map(row => row.textContent);
   assert.match(rows[1], /Audio restored/);
-  assert.match(rows[2], /Video restored/);
+  assert.match(rows[2], /Picture restored/);
 });
 
 test('while meeting audio prepares or fails, the picture plays without audio and Retry and Cancel are offered', async () => {
@@ -1664,4 +1664,27 @@ test('Start with an audio source on records without a confirmation', async () =>
   ui.get('system').checked = true; ui.run('setStart()');
   await ui.get('start').click();
   assert.equal(ui.get('no-audio-dialog').open, false); assert.equal(starts.length, 1); assert.equal(starts[0].systemAudio, true);
+});
+
+test('web text uses the shared names for audio, picture, the microphone control and export', () => {
+  const html = fs.readFileSync(path.join(__dirname, '../web/recorder.html'), 'utf8'), js = fs.readFileSync(path.join(__dirname, '../web/recorder.js'), 'utf8');
+  for (const source of [html, js]) assert.doesNotMatch(source, /[Mm]eeting audio|All system audio|merged export|Video unavailable|Stop recording microphone/);
+  assert.match(html, /Record system audio<\/label>/);
+  assert.match(html, /<button id="export-media">Export recording<\/button>/);
+  const ui = harness(), value = liveMeeting();
+  ui.load(value);
+  assert.equal(ui.get('mic-toggle').textContent, 'Stop Recording Microphone');
+  assert.equal(ui.get('mic-toggle').getAttribute('aria-label'), null, 'the visible title is the accessible name');
+  value.manifest.capture.micEnabled = false; ui.load(value);
+  assert.equal(ui.get('mic-toggle').textContent, 'Record Microphone');
+  ui.run(`artifactState = { entries:[], exports:[] }; renderExports([])`);
+  assert.equal(ui.get('export-state').textContent, 'No export yet');
+});
+
+test('Playback never describes a combined audio track for a meeting without audio', () => {
+  const silent = harness(); silent.load(meeting('silent'));
+  assert.equal(silent.get('playback-state').textContent, 'No audio was recorded for this meeting.');
+  assert.equal(silent.get('playback-audio-note').hidden, true);
+  const audible = harness(); sessionPlaybackMeeting(audible);
+  assert.equal(audible.get('playback-audio-note').hidden, false);
 });

@@ -42,19 +42,19 @@
         <label>Meeting title<input id="title" placeholder="e.g. Research discussion · Weekly meeting" maxlength="300"></label>
         <label>Project (optional)<select id="setup-project"><option value="">No project</option></select></label>
         <label>Capture mode<select id="capture-kind"><option value="window">Window</option><option value="display">Entire display</option></select></label>
-        <p id="capture-scope" class="hint">Records only the selected window. When presenting in Zoom, select the actual shared content window; the original Zoom window may stop providing video.</p>
+        <p id="capture-scope" class="hint">Records only the selected window. When presenting in Zoom, select the actual shared content window; the original Zoom window may stop providing a picture.</p>
         <div class="label-row"><label id="source-label" for="window">Window</label><button id="sources" class="quiet">Refresh list</button></div>
         <select id="window"><option value="">Refresh the window list first</option></select>
         <button id="preview" class="secondary">Preview window</button>
         <div class="preview"><img id="preview-image" alt="Recording preview of the selected window" hidden><div id="preview-placeholder">The selected window will appear here</div></div>
         <label class="check"><input id="confirmed" type="checkbox" disabled> <span id="confirmed-label">This is the window I want to record</span></label>
-        <details class="soft-details"><summary>What happens when sources change?</summary><p class="hint">Window mode follows only that window, including its active browser tab. It does not follow Zoom's shared source. Display mode includes everything visible on the selected display, including other apps and notifications. To change the capture target, stop and select it again. Missing video is reported as a gap; the recorder never switches targets automatically.</p></details>
+        <details class="soft-details"><summary>What happens when sources change?</summary><p class="hint">Window mode follows only that window, including its active browser tab. It does not follow Zoom's shared source. Display mode includes everything visible on the selected display, including other apps and notifications. To change the capture target, stop and select it again. A missing picture is reported as a gap; the recorder never switches targets automatically.</p></details>
       </section>
       <section class="card"><h2>Audio</h2>
         <label class="check"><input id="mic" type="checkbox"> Record microphone</label>
         <select id="mic-device" aria-label="Microphone device"><option value="">Refresh the list, then choose a device</option></select>
         <p class="hint">Muting your meeting app does not mute this recorder. You can turn microphone recording off here or in the menu bar.</p>
-        <label class="check"><input id="system" type="checkbox" checked> Record all system audio</label>
+        <label class="check"><input id="system" type="checkbox" checked> Record system audio</label>
         <p class="hint">Includes sound from other apps, browser tabs, and notifications.</p>
         <details class="soft-details"><summary>Video quality</summary><label>Frame rate<select id="fps"><option value="15">15 fps · Discussions, slides, papers</option><option value="30">30 fps · Live demos</option></select></label><p class="hint">H.264 · Up to 2560 pixels on the longest edge · No upscaling<br>Microphone and system audio are archived separately.</p></details>
         <div class="start-area"><p class="hint">Inform participants before recording and follow your meeting policy.</p><p id="start-status" class="hint" role="status">Choose a window and preview it before starting.</p><button id="start" class="primary wide" aria-describedby="start-status" disabled>Start recording</button></div>
@@ -95,22 +95,22 @@
       <section class="card media-card"><div class="label-row"><h2>Meeting recording</h2><button id="playback-export-link" class="quiet">Export recording ↗</button></div>
         <p id="playback-state" class="hint" role="status"></p><button id="playback-prepare" class="secondary" hidden>Prepare playback</button><button id="playback-cancel" class="secondary" hidden>Cancel</button>
         <div class="picture"><video id="video" preload="metadata" playsinline muted aria-label="Meeting picture"></video><video id="video-next" class="picture-back" preload="auto" playsinline muted aria-label="Meeting picture" aria-hidden="true" hidden></video></div>
-        <div id="video-gap" class="video-gap" role="status" hidden>Video unavailable at this time. Available audio continues during playback.</div>
-        <p id="video-empty" class="hint">No video has been saved. You can play available audio on the meeting timeline.</p>
+        <div id="video-gap" class="video-gap" role="status" hidden>No picture at this time. Combined audio continues during playback.</div>
+        <p id="video-empty" class="hint">No picture has been saved. You can play available audio on the meeting timeline.</p>
         <label>Meeting timeline<input type="range" id="timeline" min="0" max="1" step="0.1" value="0"></label>
         <div class="label-row"><div class="session-controls"><button id="play-session" aria-label="Play meeting recording">Play</button><span class="session-time"><span id="position">00:00</span> / <span id="playback-duration">00:00</span></span></div><label class="playback-volume">Volume<input id="playback-volume" type="range" min="0" max="1" step="0.05" value="1" aria-label="Meeting volume"></label></div>
-        <p class="hint">One continuous meeting audio track. Sound continues when a picture is unavailable.</p>
-        <audio id="meeting-audio" preload="auto" aria-label="Combined meeting audio"></audio>
+        <p id="playback-audio-note" class="hint">Combined audio (microphone and system audio). Sound continues when a picture is unavailable.</p>
+        <audio id="meeting-audio" preload="auto" aria-label="Combined audio"></audio>
       </section>
       <details class="card recording-details"><summary>Recording details &amp; known gaps</summary><p id="target" class="hint"></p><div class="health"><span id="clock"></span><span id="size"></span><span id="level-mic"></span><span id="level-system"></span><span id="write-health"></span></div><div id="gaps"></div><a id="manifest">Download manifest</a></details>
     </section>
     <section id="panel-artifacts" role="tabpanel" aria-labelledby="tab-artifacts" hidden>
-      <section class="folder-banner"><div class="folder-mark" aria-hidden="true">▱</div><div><h2>Meeting files</h2><p>Audio, video, context, and generated content in one place.</p></div><button id="open-folder">Open in Finder ↗</button></section>
+      <section class="folder-banner"><div class="folder-mark" aria-hidden="true">▱</div><div><h2>Meeting files</h2><p>Audio, picture, context, and generated content in one place.</p></div><button id="open-folder">Open in Finder ↗</button></section>
       <div class="meeting-project-row"><label for="meeting-project">Project</label><select id="meeting-project"><option value="">No project</option></select><button id="assign-project">Save assignment</button><button id="open-project" hidden>View project</button></div>
       <section class="card document-card"><div class="label-row"><h2>Context documents</h2><span class="hint">Original files are copied</span></div><div id="document-list"></div>
         <div class="document-import"><label for="document-files">Add papers, slides, or other documents</label><input id="document-files" type="file" multiple><div class="label-row"><span id="document-state" class="hint" role="status">Up to 100 MB per file</span><button id="documents-import" class="secondary">Import documents</button></div></div>
       </section>
-      <section class="card export-card"><h2>Export recording</h2><p class="hint">Save the meeting as an MP4 and an M4A with all recorded audio combined. Originals are preserved.</p><div class="label-row export-action"><span id="export-state" class="hint" role="status"></span><button id="export-cancel" class="secondary" hidden>Cancel</button><button id="export-media">Create combined files</button></div><div id="export-files"></div></section>
+      <section class="card export-card"><h2>Export recording</h2><p class="hint">Saves the meeting as an MP4 and an M4A with combined audio. Originals are preserved.</p><div class="label-row export-action"><span id="export-state" class="hint" role="status"></span><button id="export-cancel" class="secondary" hidden>Cancel</button><button id="export-media">Export recording</button></div><div id="export-files"></div></section>
       <details class="card artifact-details"><summary>Folder &amp; all files</summary><p id="archive-path" class="hint"></p><button id="artifacts-refresh" class="quiet">Refresh files</button><div id="artifact-list"></div></details>
     </section>
   </section>
@@ -142,7 +142,7 @@
       <li><span>Save meeting notes</span><kbd>⌘S</kbd></li>
       <li><span>Open Settings</span><kbd>⌘,</kbd></li>
       <li><span>Close Settings</span><kbd>Esc</kbd></li>
-      <li><span>Toggle microphone recording (with a meeting open)</span><kbd>⌥⇧M</kbd></li>
+      <li><span>Record Microphone or Stop Recording Microphone (while recording)</span><kbd>⌥⇧M</kbd></li>
     </ul>
     <p class="hint">Shortcuts apply while this app window is active.</p>
   </section>

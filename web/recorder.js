@@ -199,7 +199,7 @@ function renderCaptureTargets() {
   $('preview-image').alt = `Recording preview of the selected ${kind}`;
   $('preview-placeholder').textContent = `The selected ${kind} will appear here`;
   $('confirmed-label').textContent = display ? 'Record this entire display, including other visible apps and notifications' : 'This is the window I want to record';
-  $('capture-scope').textContent = display ? 'Records everything visible on this display, including other apps and notifications. Use this for presenting across windows. Protected content may still be unavailable.' : 'Records only the selected window. When presenting in Zoom, select the actual shared content window; the original Zoom window may stop providing video.';
+  $('capture-scope').textContent = display ? 'Records everything visible on this display, including other apps and notifications. Use this for presenting across windows. Protected content may still be unavailable.' : 'Records only the selected window. When presenting in Zoom, select the actual shared content window; the original Zoom window may stop providing a picture.';
   $('window').replaceChildren(new Option(`Choose a ${kind}`, ''));
   for (const source of display ? captureSources.displays : captureSources.windows) {
     const label = display ? `${source.name || 'Display'} · ${source.widthPixels} × ${source.heightPixels}` : `${source.app} · ${source.title || 'Untitled window'}`;
@@ -538,7 +538,7 @@ function clipIndex(manifest = current?.manifest) {
 function videoClips() { return clipIndex().video; }
 const playbackNow = () => typeof performance !== 'undefined' ? performance.now() : Date.now();
 function sessionDuration() { return Math.max(0, Number(current?.manifest.durationSeconds) || 0); }
-// The picture plays on the session clock while meeting audio is preparing,
+// The picture plays on the session clock while combined audio is preparing,
 // failed or cancelled; audio joins only once its prepared file is ready.
 function canPlayMeeting() {
   const state = meetingPlayback?.status;
@@ -616,7 +616,7 @@ function sourceCoverage(m) {
     for (const [start, end] of spans) if (end > reached) { total += end - Math.max(start, reached); reached = end; }
     return total;
   };
-  return [['Picture', 'video', true], ['Microphone', 'microphone', m.selection?.microphone], ['Meeting audio', 'system', m.selection?.systemAudio]]
+  return [['Picture', 'video', true], ['Microphone', 'microphone', m.selection?.microphone], ['System audio', 'system', m.selection?.systemAudio]]
     .filter(([, , selected]) => selected).map(([label, kind]) => ({ label, seconds:covered(kind) }));
 }
 function renderMeeting(value, initial) {
@@ -648,9 +648,9 @@ function renderMeeting(value, initial) {
     : 'Recording gaps detected. See playback for details.';
   $('capture-warning').hidden = !health && !low.length && !gapsDetected;
   const sourceLabel = m.selection.display ? `Entire display · ${m.selection.display.name || 'Display'}` : `${m.selection.window?.app || 'Window'} · ${m.selection.window?.title || 'Untitled window'}`;
-  $('target').textContent = `${sourceLabel} · ${m.preset.fps} fps · ${m.audioScope === 'all-system' ? 'All system audio' : 'System audio off'}`;
+  $('target').textContent = `${sourceLabel} · ${m.preset.fps} fps · ${m.audioScope === 'all-system' ? 'System audio: on' : 'System audio: off'}`;
   $('stop').hidden = !active; $('pause').hidden = !active; $('pause').textContent = m.status === 'paused' ? 'Resume' : 'Pause';
-  $('mic-toggle').hidden = !active || !m.capture?.micAuthorized; $('mic-toggle').textContent = m.capture?.micEnabled ? 'Stop recording microphone' : 'Record microphone';
+  $('mic-toggle').hidden = !active || !m.capture?.micAuthorized; $('mic-toggle').textContent = m.capture?.micEnabled ? 'Stop Recording Microphone' : 'Record Microphone';
   $('recover').hidden = live || !m.interruptedTail?.length;
   $('bookmark').disabled = !active;
   $('clock').textContent = `Duration ${seconds(m.durationSeconds)}`;
@@ -659,7 +659,7 @@ function renderMeeting(value, initial) {
   $('level-system').textContent = active ? audioMeterText(m.capture, 'system', 'System audio', m.selection.systemAudio) : '';
   const last = m.capture?.lastWrittenPTS?.video?.seconds;
   const elapsed = m.capture?.clockPTS?.seconds - last;
-  $('write-health').textContent = m.status === 'paused' ? 'Recording paused' : unavailable ? m.capture?.videoWarning || 'No current video from the selected source' : (active && Number.isFinite(elapsed) ? `Last video write ${elapsed.toFixed(1)} seconds ago` : 'Original media saved');
+  $('write-health').textContent = m.status === 'paused' ? 'Recording paused' : unavailable ? m.capture?.videoWarning || 'No current picture from the selected source' : (active && Number.isFinite(elapsed) ? `Last picture write ${elapsed.toFixed(1)} seconds ago` : 'Original media saved');
   $('timeline').max = Math.max(1, m.durationSeconds || 1);
   $('manifest').href = `/api/meetings/${selected}/manifest`;
   if (initial) { rawPlaying = false; rawPosition = 0; playbackGroup = 'raw'; videoLoadError = null; resetPictures(); resetMeetingAudio(); notesMeetingId = m.id; $('notes').value = value.notes; sizeNotes(); notesDirty = false; notesRevision++; $('notes-state').textContent = value.notes ? 'Saved' : ''; $('meeting-project').value = value.projectId || ''; }
@@ -668,7 +668,7 @@ function renderMeeting(value, initial) {
   root.replaceChildren();
   for (const e of m.gaps || []) {
     const row = document.createElement('div'); row.className = 'event';
-    const labels = { mic:'Microphone recording changed', pause:'Recording paused', resume:'Recording resumed', error:'Recording error', gap:'Media gap', 'gap-end':'Video restored', warning:'Warning', 'frame-state':'Video unavailable' };
+    const labels = { mic:'Microphone recording changed', pause:'Recording paused', resume:'Recording resumed', error:'Recording error', gap:'Media gap', 'gap-end':'Picture restored', warning:'Warning', 'frame-state':'Picture unavailable' };
     const label = e.event === 'gap-end' && ['microphone', 'system'].includes(e.source) ? 'Audio restored' : labels[e.event] || e.event;
     row.textContent = `${Number.isFinite(e.pts?.seconds) && e.pts.seconds >= origin() ? seconds(e.pts.seconds - origin()) : 'Time unknown'} · ${label} ${e.enabled === undefined ? '' : (e.enabled ? 'On' : 'Off')} ${e.reason || e.detail || ''}`;
     root.append(row);
@@ -702,8 +702,8 @@ function renderPlaybackState() {
   const state = meetingPlayback?.status;
   const labels = {
     recording:'Playback is available after the recording is saved.',
-    preparing:'Preparing continuous meeting audio…',
-    ready:'Meeting audio is ready.',
+    preparing:'Preparing combined audio…',
+    ready:'Combined audio is ready.',
     'video-only':'No audio was recorded for this meeting.',
     missing:'Prepare this meeting for continuous playback.',
     failed:'Playback preparation failed.',
@@ -719,8 +719,9 @@ function renderPlaybackState() {
   $('playback-prepare').hidden = !['missing','failed','interrupted','cancelled','blocked','preparing'].includes(state);
   $('playback-prepare').textContent = state === 'missing' ? 'Prepare playback' : 'Retry preparation';
   $('playback-cancel').hidden = state !== 'preparing' || !meetingPlayback?.jobId;
+  $('playback-audio-note').hidden = !hasMeetingAudio();
   $('play-session').disabled = !canPlayMeeting();
-  if (state === 'ready' && audioReady && !audioReady.loaded) $('playback-state').textContent = 'Loading meeting audio…';
+  if (state === 'ready' && audioReady && !audioReady.loaded) $('playback-state').textContent = 'Loading combined audio…';
 }
 function applyPlaybackState(state) {
   // Picture-only playback ran on the wall clock. Stop it where it is, so the
@@ -748,7 +749,7 @@ function applyPlaybackState(state) {
       };
       audio.onerror = () => {
         if (!valid()) return;
-        const error = new Error('Meeting audio could not load. Retry preparation.');
+        const error = new Error('Combined audio could not load. Retry preparation.');
         ready.reject(error); pauseRawPlayback();
         meetingPlayback = { status:'failed', error:error.message }; renderPlaybackState();
       };
@@ -845,7 +846,7 @@ function playPicture(picture) {
   const id = selected, generation = picture.generation, epoch = playbackRevision;
   picture.element.play().catch(error => {
     if (id === selected && generation === picture.generation && epoch === playbackRevision && playbackGroup === 'raw' && rawPlaying && picture === frontPicture()) {
-      videoLoadError = picture.clip?.file; showMessage(`The picture could not play. Meeting audio continues. ${error.message}`);
+      videoLoadError = picture.clip?.file; showMessage(`The picture could not play. Combined audio continues. ${error.message}`);
     }
   });
 }
@@ -887,14 +888,14 @@ function updateSessionVideo() {
   const index = clips.findIndex(value => value.startPTS.seconds <= global && value.endPTS.seconds > global), clip = clips[index];
   if (clip && clip.file === videoLoadError) {
     pausePictures(); showPictures(false); placeholder.hidden = false;
-    placeholder.textContent = 'The original video could not be loaded. Press Play to retry.'; return;
+    placeholder.textContent = 'The original picture could not be loaded. Press Play to retry.'; return;
   }
   if (!clip) {
     // A gap shows the placeholder, never the last picture before it.
     pausePictures(); showPictures(false); placeholder.hidden = false;
     const next = clips.find(value => value.startPTS.seconds > global);
-    placeholder.textContent = (next ? `Video unavailable at this time. The next saved picture starts at ${seconds(next.startPTS.seconds - origin())}.` : 'Video unavailable at this time.')
-      + (hasMeetingAudio() ? ' Available audio continues during playback.' : ' No audio was saved for this recording.');
+    placeholder.textContent = (next ? `No picture at this time. The next saved picture starts at ${seconds(next.startPTS.seconds - origin())}.` : 'No picture at this time.')
+      + (hasMeetingAudio() ? ' Combined audio continues during playback.' : ' No audio was saved for this recording.');
     preloadPicture(next, global);
     scheduleBoundary(next ? next.startPTS.seconds - global : Infinity);
     return;
@@ -945,7 +946,7 @@ async function seek(relative, play) {
     rawPlaying = true; rawStartedAt = playbackNow(); rawStartedPosition = rawPosition;
     if (meetingAudioActive()) {
       try { await $('meeting-audio').play(); }
-      catch (error) { if (id === selected && revision === playbackRevision) { pauseRawPlayback(); meetingPlayError = `Meeting audio could not start: ${error.message}. Press Play to retry.`; throw new Error(meetingPlayError); } }
+      catch (error) { if (id === selected && revision === playbackRevision) { pauseRawPlayback(); meetingPlayError = `Combined audio could not start: ${error.message}. Press Play to retry.`; throw new Error(meetingPlayError); } }
       if (id !== selected || revision !== playbackRevision) { if (!rawPlaying) pauseAudio(); return; }
       if (meetingPlayError && $('message').textContent === meetingPlayError) showMessage('');
       meetingPlayError = null;
@@ -1035,14 +1036,14 @@ function renderExports(jobs) {
   if (artifactState) artifactState.exports = jobs;
   exportSignature = JSON.stringify(jobs.map(j => [j.id, j.status, j.files?.length]));
   const latest = userJobs[0];
-  const labels = { queued:latest?.pid ? 'Starting export' : 'Waiting for another job to finish', processing:'Merging', ready:'Saved', failed:'Export failed', interrupted:'Export interrupted. Try again.', cancelled:'Export cancelled' };
-  $('export-state').textContent = latest ? `${labels[latest.status] || latest.status}${latest.status === 'processing' ? ` · ${Math.round((latest.progress || 0) * 100)}%` : ''}${latest.error ? ` · ${latest.error}` : ''}` : 'No merged export yet';
+  const labels = { queued:latest?.pid ? 'Starting export' : 'Waiting for another job to finish', processing:'Exporting', ready:'Saved', failed:'Export failed', interrupted:'Export interrupted. Try again.', cancelled:'Export cancelled' };
+  $('export-state').textContent = latest ? `${labels[latest.status] || latest.status}${latest.status === 'processing' ? ` · ${Math.round((latest.progress || 0) * 100)}%` : ''}${latest.error ? ` · ${latest.error}` : ''}` : 'No export yet';
   const running = userJobs.find(job => ['queued','processing'].includes(job.status));
   $('export-cancel').hidden = !running; $('export-cancel').dataset.job = running?.id || '';
   const exportedFiles = jobs.flatMap(job => (job.files || []).filter(item => artifactState?.entries.some(e => e.path === item.path)).map(item => [item.path, job.createdAt]));
   updateList('export-files', [selected, exportedFiles], root => {
     root.replaceChildren();
-    for (const [file, createdAt] of exportedFiles) root.append(artifactLink(selected, file, `${file.endsWith('.mp4') ? 'Meeting video with audio' : 'Full meeting audio'} · ${new Date(createdAt).toLocaleTimeString('en-US')}`));
+    for (const [file, createdAt] of exportedFiles) root.append(artifactLink(selected, file, `${file.endsWith('.mp4') ? 'Picture and combined audio (MP4)' : 'Combined audio (M4A)'} · ${new Date(createdAt).toLocaleTimeString('en-US')}`));
   }, 'export-media');
 
 }
@@ -1247,7 +1248,7 @@ $('playback-volume').oninput = () => { $('meeting-audio').volume = Math.max(0, M
 $('meeting-audio').onended = () => { if (meetingPlayback?.status === 'ready') { pauseRawPlayback(); rawPosition = sessionDuration(); renderSessionPosition(); updateSessionVideo(); } };
 // The audio is the clock: while it waits for data the picture waits too, and
 // both continue from the same position when the audio plays again.
-$('meeting-audio').onwaiting = () => { if (!rawPlaying || !meetingAudioActive()) return; audioWaiting = true; $('playback-state').textContent = 'Buffering meeting audio…'; updateSessionVideo(); };
+$('meeting-audio').onwaiting = () => { if (!rawPlaying || !meetingAudioActive()) return; audioWaiting = true; $('playback-state').textContent = 'Buffering combined audio…'; updateSessionVideo(); };
 $('meeting-audio').onplaying = () => { audioWaiting = false; if (!rawPlaying) pauseAudio(); else { renderPlaybackState(); updateSessionVideo(); } };
 $('meeting-audio').ontimeupdate = () => { if (rawPlaying) { renderSessionPosition(); updateSessionVideo(); } };
 // Only the front picture plays, and only while the meeting plays; a late play
