@@ -6,7 +6,7 @@ import crypto from 'node:crypto';
 import { builtinModules } from 'node:module';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { appIdentity, webFiles, validateBundleContents, validateBundlePlist, validateAppSignature } from './bundle-policy.mjs';
+import { appIdentity, mcpFiles, webFiles, validateBundleContents, validateBundlePlist, validateAppSignature } from './bundle-policy.mjs';
 
 const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const build = path.join(root, '.build');
@@ -46,7 +46,7 @@ function runtimeModules(entry) {
   function visit(file) {
     if (seen.has(file)) return;
     const relative = path.relative(root, file);
-    if (!(relative.startsWith('server/') || relative === 'tools/desktop-server.js')) throw new Error(`Unexpected runtime module: ${relative}`);
+    if (!(relative.startsWith('server/') || relative.startsWith('mcp/') || relative === 'tools/desktop-server.js')) throw new Error(`Unexpected runtime module: ${relative}`);
     assertRegular(file); seen.add(file);
     const source = fs.readFileSync(file, 'utf8');
     for (const match of source.matchAll(/\brequire\(\s*(['"])([^'"]+)\1\s*\)/g)) {
@@ -132,6 +132,10 @@ try {
   fs.mkdirSync(path.join(contents, 'MacOS'), { recursive: true });
   const modules = runtimeModules(path.join(root, 'tools', 'desktop-server.js'));
   for (const source of modules) copyFile(source, path.join(runtime, path.relative(root, source)));
+  // The MCP server and its local modules, with no npm dependencies, beside the app's own runtime.
+  const mcpModules = runtimeModules(path.join(root, 'mcp', 'minuteshelf-mcp.js')).map(file => path.relative(root, file));
+  if (JSON.stringify(mcpModules) !== JSON.stringify([...mcpFiles].sort())) throw new Error(`MCP modules differ from the shipping policy: ${mcpModules.join(', ')}`);
+  for (const file of mcpFiles) copyFile(path.join(root, file), path.join(runtime, file));
   for (const file of webFiles) copyFile(path.join(root, file), path.join(runtime, file));
   copyFile(path.join(root, 'LICENSE'), path.join(resources, 'LICENSE'));
   copyFile(path.join(vendor, 'LICENSE'), path.join(resources, 'Licenses', 'Node-LICENSE.txt'));

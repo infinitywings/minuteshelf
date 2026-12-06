@@ -23,6 +23,8 @@ export const runtimeModules = Object.freeze([
   'server/meeting-lifecycle.js', 'server/project-store.js',
   'tools/desktop-server.js'
 ]);
+// The read-only MCP server agents start with the bundled Node. Node built-ins only.
+export const mcpFiles = Object.freeze(['mcp/minuteshelf-mcp.js']);
 export const webFiles = Object.freeze([
   'web/recorder.html', 'web/recorder.js', 'web/recorder.css', 'web/analysis.js',
   'web/brand/meeting-archive-mark.png'
@@ -41,7 +43,7 @@ export function shippedFiles({ signed = true } = {}) {
     ...['Node-LICENSE.txt', 'Node-runtime.lock.json', 'Codex-LICENSE.txt', 'Codex-NOTICE.txt', 'Codex-runtime.lock.json']
       .map(name => `Contents/Resources/Licenses/${name}`),
     ...binaryFiles,
-    ...[...runtimeModules, ...webFiles, 'tools/local-asr.py', 'tools/local-speech-model.lock.json'].map(name => `Contents/Resources/runtime/${name}`),
+    ...[...runtimeModules, ...mcpFiles, ...webFiles, 'tools/local-asr.py', 'tools/local-speech-model.lock.json'].map(name => `Contents/Resources/runtime/${name}`),
     ...(signed ? ['Contents/_CodeSignature/CodeResources'] : [])
   ].sort();
 }

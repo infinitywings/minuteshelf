@@ -411,3 +411,15 @@ test('the desktop service writes the agent contract atomically, only when it cha
   assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), written);
   assert.deepEqual(fs.readdirSync(real), ['agent-contract.json'], 'no temporary file is left behind');
 });
+
+test('the app bundle ships the MCP server at the fixed launch path, with Node built-ins only', async () => {
+  const { shippedFiles, mcpFiles } = await import('../tools/bundle-policy.mjs');
+  assert.ok(shippedFiles().includes('Contents/Resources/runtime/mcp/minuteshelf-mcp.js'));
+  const { builtinModules } = require('node:module');
+  for (const file of mcpFiles) {
+    const source = fs.readFileSync(path.join(__dirname, '..', file), 'utf8');
+    for (const [, specifier] of source.matchAll(/\brequire\(\s*['"]([^'"]+)['"]\s*\)/g)) {
+      assert.ok(builtinModules.includes(specifier.replace(/^node:/, '')), `${file} requires ${specifier}`);
+    }
+  }
+});
