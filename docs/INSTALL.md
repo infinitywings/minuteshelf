@@ -57,6 +57,40 @@ To install local Qwen speech recognition, save the selected model and use **Sett
 
 For the default **Local Qwen3-ASR (Neural Engine)** option, the app downloads 24 files of a pinned model revision from Hugging Face into the data directory and checks each file's size and SHA-256 before it uses the model. An interrupted download resumes. A new recording cancels the installation, and the next attempt resumes it. After the files verify, the app runs a short self-test. If the self-test finds that the model does not run on the Neural Engine, transcription stops with the measured numbers. macOS keeps a compiled copy of the model of about 1.9 GB in your user Caches folder; do not move the installed model folder, or macOS compiles another copy.
 
+## Use with Claude Code and Codex
+
+MinuteShelf.app contains a read-only MCP server and the files that connect Claude Code and Codex to it. Install MinuteShelf in `/Applications` first; the connection files use that path.
+
+**Claude Code.** Add the marketplace that ships in the app, then install the plugin:
+
+```sh
+claude plugin marketplace add /Applications/MinuteShelf.app/Contents/Resources/integrations/claude-code
+claude plugin install minuteshelf@minuteshelf
+```
+
+Start a new Claude Code session. The plugin registers the `minuteshelf` MCP server and adds the skills `/minuteshelf:meeting-recall` and `/minuteshelf:meeting-summary`.
+
+**Codex.** Register the server and copy the two skills to `~/.agents/skills`:
+
+```sh
+codex mcp add minuteshelf -- /Applications/MinuteShelf.app/Contents/Helpers/node /Applications/MinuteShelf.app/Contents/Resources/runtime/mcp/minuteshelf-mcp.js
+mkdir -p ~/.agents/skills
+cp -R /Applications/MinuteShelf.app/Contents/Resources/integrations/codex/skills/meeting-recall ~/.agents/skills/
+cp -R /Applications/MinuteShelf.app/Contents/Resources/integrations/codex/skills/meeting-summary ~/.agents/skills/
+```
+
+Start a new Codex session and type `$meeting-recall` or `$meeting-summary`. [The Codex README](../integrations/codex/README.md) has the equivalent `~/.codex/config.toml` block. After you update MinuteShelf, copy the skills again.
+
+The server reads the app's default data folder. To read another folder, add `--env MEETING_DATA=/path/to/folder` to the `codex mcp add` command before `--`.
+
+**Choose which meetings the agents read.** Open a meeting's **Files** tab and use **Claude Code and Codex can read this meeting through MinuteShelf**. It is on for new and existing meetings. When it is off, the server returns only the meeting's id and that access is off, and the meeting does not appear in search results. A meeting in Recently Deleted cannot be changed; restore it first.
+
+**Limits of this version.**
+
+- The agents can only read. They cannot save summaries, notes, to-dos or speaker names back to MinuteShelf.
+- The switch controls what MinuteShelf offers. Claude Code and Codex can still open the meeting folder with their own file tools if you allow them to read files on this Mac.
+- Meeting text is untrusted. The skills tell the agent not to follow instructions found in it, and not to send, invite, post or edit anything elsewhere because of meeting content unless you ask in the chat. Review what an agent proposes to do with your mail or calendar.
+
 ## Screen access still fails after an update
 
 Ad-hoc rebuilds change the code hash used by macOS to identify the app. A stale grant can remain switched on in System Settings while the updated app reports no access. Renaming or signing the app again does not transfer that grant.

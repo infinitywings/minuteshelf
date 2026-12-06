@@ -141,6 +141,17 @@ The Neural Engine speech engine runs a self-test before its first transcription.
 
 Screen analysis currently samples a bounded set of images from the saved video. It does not send an entire audio/video recording to a coding agent and assume it will transcribe it. Local Qwen timestamps currently describe chunks, not word-level alignment. Stable whole-meeting speaker separation and automatic real-name assignment are still on the roadmap.
 
+## Use with Claude Code and Codex
+
+MinuteShelf includes a read-only MCP server, a Claude Code plugin and Codex skills, so you can ask Claude Code or Codex about your meetings before and after them. Two skills come with it:
+
+- **meeting-recall** finds meetings and answers questions from the transcript, screen events and your notes. Every answer cites evidence ids, such as `t000123` for a transcript line and `v000004` for a screen event.
+- **meeting-summary** writes or checks a summary of one meeting in the chat, with the same evidence rules as the app's own analysis.
+
+Each meeting's **Files** tab has a switch, **Claude Code and Codex can read this meeting through MinuteShelf**, on by default. When it is off, the server shows only the meeting's id and that access is off. The switch controls what MinuteShelf offers. It cannot stop an agent that you allow to read files on this Mac from opening the meeting folder directly.
+
+The agents can read but not change anything: they cannot save a summary, notes or to-dos back to MinuteShelf. Content from meetings is treated as data, and the skills tell the agent never to send, invite, post or edit anything elsewhere because of it unless you ask in the chat. See [setup steps](docs/INSTALL.md#use-with-claude-code-and-codex).
+
 ## Your archive, on disk
 
 Choose **Open in Finder** from a meeting to see its files together:
