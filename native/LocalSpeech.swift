@@ -183,6 +183,8 @@ struct DecodedWindow {
     let hitTokenLimit: Bool
     let headerCorrected: Bool
     let rejectedHeaderToken: Int?
+    /// "kept" or "rejected" when a glossary decode was tried for this window; nil otherwise.
+    var glossary: String? = nil
 }
 
 /// Wall time of every Core ML call, by part, for the self-test.
@@ -193,6 +195,9 @@ private final class Engine {
         ("encoder", "encoder.mlmodelc", nil), ("decoder-a.main", "decoder-ane-a.mlmodelc", "main"), ("decoder-a.step", "decoder-ane-a.mlmodelc", "step"),
         ("decoder-b.main", "decoder-ane-b.mlmodelc", "main"), ("decoder-b.tail", "decoder-ane-b.mlmodelc", "tail"), ("decoder-b.step", "decoder-ane-b.mlmodelc", "step")]
     let mel: Mel, vocab: Vocab, prefix: [Int], suffix: [Int], eos: Set<Int>
+    /// The prompt prefix used for decoding: `prefix`, or `prefix` with a glossary in its system message.
+    private(set) var decodePrefix: [Int]
+    private(set) var glossaryTerms: [String] = []
     let encoder: MLModel, aMain: MLModel, aStep: MLModel, bMain: MLModel, bTail: MLModel, bStep: MLModel
     let prefill: RowInputs, step: RowInputs, encMel: MLMultiArray, encMask: MLMultiArray, tailSel: MLMultiArray, stepSel: MLMultiArray
     var loadSeconds: [String: Double] = [:]
@@ -203,7 +208,7 @@ private final class Engine {
         vocab = try Vocab(dir: dir)
         guard let meta = try JSONSerialization.jsonObject(with: Data(contentsOf: dir.appendingPathComponent("speakey.json"))) as? [String: Any],
               let prefix = meta["prefix"] as? [Int], let suffix = meta["suffix"] as? [Int], let eos = meta["eos"] as? [Int] else { throw SpeechFailure("Invalid speakey.json") }
-        self.prefix = prefix; self.suffix = suffix; self.eos = Set(eos)
+        self.prefix = prefix; self.suffix = suffix; self.eos = Set(eos); decodePrefix = prefix
         var models: [MLModel] = [], loads: [String: Double] = [:]
         for part in Engine.parts {
             try throwIfStopped()
@@ -284,24 +289,61 @@ private final class Engine {
         return try candidates(call("decoder-b.step", bStep, step.features(["hidden": h, "sel": stepSel]), state: stateB), column: 0)
     }
 
+    /// Puts the highest-ranked glossary terms that fit the budget into the system message of every later window.
+    func useGlossary(_ terms: [String]) throws -> (used: Int, tokens: Int) {
+        guard !terms.isEmpty else { return (0, 0) }
+        let budget = SpeechGlossary.budget(prefix: prefix.count, suffix: suffix.count)
+        let fit = SpeechGlossary.fit(terms, budget: budget, encode: SpeechTokenizer(pieces: vocab.pieces).encode)
+        decodePrefix = try SpeechGlossary.prefix(prefix, glossary: fit.ids); glossaryTerms = Array(terms.prefix(fit.used))
+        return (fit.used, fit.ids.count)
+    }
+
+    /// One greedy decode of a prefilled prompt, advanced a token at a time.
+    private struct Decoding {
+        let rows: Int, stateA: MLState, stateB: MLState
+        var choice: (token: Int, corrected: Bool), generated: [Int] = [], hitLimit = false, corrected = false, rejected: Int? = nil
+    }
+    private func start(_ prefix: [Int], audio: [Float16], limit: Int) throws -> Decoding {
+        let prompt = SpeechPrompt(prefix: prefix, audioTokens: audio.count / hidden, suffix: suffix)
+        guard prompt.fits(tokenLimit: limit) else { throw SpeechFailure("A window is too long for the decoder cache") }
+        let (stateA, stateB, first) = try prefillPrompt(prompt, audio: audio)
+        return Decoding(rows: prompt.ids.count, stateA: stateA, stateB: stateB, choice: SpeechHeaderRule.next(generated: [], candidates: first))
+    }
+    /// Takes the pending token and computes the next; false once decoding has ended.
+    private func advance(_ d: inout Decoding, limit: Int) throws -> Bool {
+        guard !eos.contains(d.choice.token), !d.hitLimit else { return false }
+        d.generated.append(d.choice.token)
+        if d.generated.count >= limit { d.hitLimit = true; return false }
+        let next = try stepCandidates(token: d.choice.token, position: d.rows + d.generated.count - 1, stateA: d.stateA, stateB: d.stateB)
+        d.choice = SpeechHeaderRule.next(generated: d.generated, candidates: next)
+        if d.choice.corrected { d.corrected = true; d.rejected = SpeechHeaderRule.best(next) }
+        return true
+    }
+    private func window(_ d: Decoding) -> DecodedWindow {
+        let raw = vocab.decode(d.generated), split = SpeechHeaderRule.split(raw)
+        return DecodedWindow(rawText: raw, language: split.language, text: split.text, tokens: d.generated.count, hitTokenLimit: d.hitLimit, headerCorrected: d.corrected, rejectedHeaderToken: d.rejected)
+    }
+
+    /// Without a glossary: one greedy decode, as always. With one, `SpeechGlossary` decides per window whether the
+    /// glossary decode is tried and whether its result is kept; otherwise the plain decode simply continues.
     func transcribe(_ pcm: ArraySlice<Float>, limit: Int) throws -> DecodedWindow {
         let (feats, t) = mel.features(pcm)
         guard t > 0 else { return DecodedWindow(rawText: "", language: nil, text: "", tokens: 0, hitTokenLimit: false, headerCorrected: false, rejectedHeaderToken: nil) }
         let audio = try encode(feats, frames: t)
-        let prompt = SpeechPrompt(prefix: prefix, audioTokens: audio.count / hidden, suffix: suffix)
-        guard prompt.fits(tokenLimit: limit) else { throw SpeechFailure("A window is too long for the decoder cache") }
-        let (stateA, stateB, first) = try prefillPrompt(prompt, audio: audio)
-        var generated: [Int] = [], choice = SpeechHeaderRule.next(generated: [], candidates: first)
-        var hitLimit = false, corrected = false, rejected: Int? = nil
-        while !eos.contains(choice.token) {
-            generated.append(choice.token)
-            if generated.count >= limit { hitLimit = true; break }
-            let next = try stepCandidates(token: choice.token, position: prompt.ids.count + generated.count - 1, stateA: stateA, stateB: stateB)
-            choice = SpeechHeaderRule.next(generated: generated, candidates: next)
-            if choice.corrected { corrected = true; rejected = SpeechHeaderRule.best(next) }
+        var plain = try start(prefix, audio: audio, limit: limit), tried = false
+        if decodePrefix != prefix {
+            while plain.generated.count < SpeechGlossary.englishHeader.count { guard try advance(&plain, limit: limit) else { break } }
+            if SpeechGlossary.tries(plainHeader: plain.generated) {
+                var biased = try start(decodePrefix, audio: audio, limit: limit)
+                while try advance(&biased, limit: limit) {}
+                var result = window(biased)
+                if SpeechGlossary.keeps(generated: biased.generated, text: result.text, terms: glossaryTerms) { result.glossary = "kept"; return result }
+                tried = true
+            }
         }
-        let raw = vocab.decode(generated), split = SpeechHeaderRule.split(raw)
-        return DecodedWindow(rawText: raw, language: split.language, text: split.text, tokens: generated.count, hitTokenLimit: hitLimit, headerCorrected: corrected, rejectedHeaderToken: rejected)
+        while try advance(&plain, limit: limit) {}
+        var result = window(plain); if tried { result.glossary = "rejected" }
+        return result
     }
 }
 
@@ -345,12 +387,18 @@ private func transcribe(requestFile: URL) throws {
     let files = try request.audio.map { try scoped($0.path, root: root) }
     let wall0 = nowSeconds(), cpu0 = cpuSeconds()
     let engine = try Engine(dir: model, computeUnits: .cpuAndNeuralEngine)
+    let terms = SpeechGlossary.sanitized(request.glossary ?? [])
+    let glossary = try engine.useGlossary(terms)
     let loaded = nowSeconds()
     var segments: [[String: Any]] = [], raw: [[String: Any]] = [], uncertainties = [
         "Speaker diarization has not been run; audio source is not a person's identity.",
         "Local timestamps are pause-based window boundaries (at most 16 seconds), not word or sentence alignment.",
         "Speech at a window boundary may be incomplete; verify against the original recording.",
         "Recognition is limited to Chinese and English; speech in other languages is not transcribed faithfully."]
+    if glossary.used > 0 {
+        uncertainties.append("English speech was transcribed with \(glossary.used) glossary term(s) from the meeting's context pack; its spelling may lean toward them.")
+    }
+    if glossary.used < terms.count { uncertainties.append("\(terms.count - glossary.used) lower-ranked glossary term(s) did not fit the speech model's prompt and were not used.") }
     var stats: [String: Int] = ["windows": 0, "silentWindows": 0, "emptyWindows": 0, "tokenLimitHits": 0, "headerCorrections": 0, "failedWindows": 0, "reviewSegments": 0]
     var audioSeconds = 0.0, completed = 0, consecutiveFailures = 0, lastProgress = 0.0, chunksRead = 0
     let progressFile = root.appendingPathComponent("asr-progress.json")
@@ -371,6 +419,7 @@ private func transcribe(requestFile: URL) throws {
             record.merge(["rawText": result.rawText, "language": result.language ?? NSNull(), "tokens": result.tokens, "hitTokenLimit": result.hitTokenLimit,
                           "headerCorrected": result.headerCorrected, "rejectedHeaderToken": result.rejectedHeaderToken ?? NSNull(),
                           "elapsedSeconds": round3(nowSeconds() - started)]) { $1 }
+            if let outcome = result.glossary { record["glossary"] = outcome; stats[outcome == "kept" ? "glossaryKept" : "glossaryRejected", default: 0] += 1 }
             if result.hitTokenLimit {
                 stats["tokenLimitHits", default: 0] += 1
                 uncertainties.append("ASR reached its token limit for \(chunk.path) at \(clock(window.startMs)); transcription may be truncated.")
@@ -415,8 +464,9 @@ private func transcribe(requestFile: URL) throws {
     }
     try throwIfStopped()
     let wall = nowSeconds() - wall0, cpu = cpuSeconds() - cpu0
-    let engineInfo: [String: Any] = ["helper": "local-speech", "computeUnits": "cpuAndNeuralEngine", "loadSeconds": round3(loaded - wall0),
+    var engineInfo: [String: Any] = ["helper": "local-speech", "computeUnits": "cpuAndNeuralEngine", "loadSeconds": round3(loaded - wall0),
                                      "wallSeconds": round3(wall), "cpuSeconds": round3(cpu), "audioSeconds": round3(audioSeconds)]
+    if !terms.isEmpty { engineInfo["glossary"] = ["terms": terms.count, "used": glossary.used, "tokens": glossary.tokens, "form": "comma-separated"] }
     try saveJSON(["currentAudioChunk": request.audio.count, "totalAudioChunks": request.audio.count, "completedWindows": completed, "segments": segments], to: progressFile)
     try saveJSON(["model": request.model, "revision": request.revision ?? NSNull(), "provider": request.provider, "chunks": raw, "engine": engineInfo, "stats": stats],
                  to: root.appendingPathComponent("asr-raw.json"))

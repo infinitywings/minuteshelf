@@ -101,6 +101,7 @@
     "test/capture-test-markers.test.js",
     "test/context.test.js",
     "test/desktop.test.js",
+    "test/local-speech-bpe.json",
     "test/local-speech-install.test.js",
     "test/local-speech.test.js",
     "test/local_asr_test.py",

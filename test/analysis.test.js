@@ -107,6 +107,32 @@ test('retry after a visual connection failure preserves local transcription and 
   assert.equal(f.manager.result(f.meeting.id,first.id).job.status,'ready');assert.equal(transcribes,1);assert.equal(prepares,1);
   assert.deepEqual(fs.readFileSync(file),before);assert.equal(fs.readFileSync(f.original,'utf8'),'original media sentinel');
 });
+test('the context pack glossary reaches the Neural Engine transcriber as ordered terms and is part of the run fingerprint', async t => {
+  const seen = [];
+  const f = fixture(t, {
+    prepareMedia: async () => ({ audio: [{ path: 'audio.wav', source: 'system' }], frames: [], uncertainties: [] }),
+    transcribeLocal: async ({ glossary }) => { seen.push(glossary); return { segments: JSON.parse(transcript), uncertainties: [] }; }
+  });
+  const settings = preferences(); settings.networkPolicy = 'local-only'; settings.tasks.summary = { ...disabled };
+  settings.tasks.transcription = { provider: 'local-qwen-ane', model: 'raymondchins/qwen3-asr-1.7b-coreml-ane', endpoint: '', authentication: 'none' }; f.setSettings(settings);
+  const pack = path.join(f.store.dir(f.meeting.id), 'context', 'pack.json'); fs.mkdirSync(path.dirname(pack), { recursive: true });
+  const write = glossary => fs.writeFileSync(pack, JSON.stringify({ schemaVersion: 1, glossary, brief: 'Never sent to the transcriber.', sources: [], origin: { by: 'operator', agent: null, proposalId: null, upcomingId: null }, updatedAt: '2026-12-05T00:00:00Z' }));
+  write([{ term: 'Kalman filter', aliases: ['common filter'], kind: 'term', weight: 2 }, { term: 'PyTorch', aliases: ['gecko'], kind: 'acronym', weight: 5 },
+    { term: 'Lyapunov', aliases: [], kind: 'person', weight: 2 }, { term: 'line\nbreak', aliases: [], kind: 'term', weight: 5 }]);
+  const first = start(f); await idle(f.manager);
+  assert.equal(f.manager.result(f.meeting.id, first.id).job.status, 'ready');
+  assert.deepEqual(seen, [['PyTorch', 'Kalman filter', 'Lyapunov']], 'terms only, highest weight first, ties in list order, invalid terms dropped');
+  const inputs = JSON.parse(fs.readFileSync(path.join(f.store.dir(f.meeting.id), 'outputs', first.id, 'inputs.json'), 'utf8'));
+  assert.deepEqual(inputs.glossary, ['PyTorch', 'Kalman filter', 'Lyapunov'], 'the run records which terms were sent');
+  write([{ term: 'PyTorch', aliases: [], kind: 'acronym', weight: 5 }]);
+  assert.throws(() => start(f, { retryRunId: first.id }), /changed/, 'an edited glossary cannot reuse the old transcript');
+  const second = start(f); await idle(f.manager);
+  assert.notEqual(second.fingerprint, first.fingerprint); assert.deepEqual(seen[1], ['PyTorch']);
+  fs.rmSync(pack); const third = start(f); await idle(f.manager);
+  assert.deepEqual(seen[2], []); assert.equal('glossary' in JSON.parse(fs.readFileSync(path.join(f.store.dir(f.meeting.id), 'outputs', third.id, 'inputs.json'), 'utf8')), false, 'no pack, no glossary field');
+  settings.tasks.transcription = { provider: 'local-qwen', model: 'synthetic-stt', endpoint: '', authentication: 'none' }; f.setSettings(settings); write([{ term: 'PyTorch', aliases: [], kind: 'acronym', weight: 5 }]);
+  start(f); await idle(f.manager); assert.deepEqual(seen[3], [], 'other transcribers get no glossary');
+});
 test('changed transcript refuses checkpoint reuse instead of mixing evidence runs', async t => {
   const f = fixture(t); const job = start(f); await idle(f.manager);
   assert.throws(() => start(f, { retryRunId: job.id, transcript: 'Changed imported transcript.' }), /changed/);

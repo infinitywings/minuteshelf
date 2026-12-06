@@ -122,6 +122,7 @@
 !/test/capture-test-markers.test.js
 !/test/context.test.js
 !/test/desktop.test.js
+!/test/local-speech-bpe.json
 !/test/local_asr_test.py
 !/test/mcp.test.js
 !/test/meeting-lifecycle.test.js

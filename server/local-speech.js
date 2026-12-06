@@ -72,9 +72,36 @@ async function runSelfTest({ dataDirectory, signal, run, environment, binary = H
   return record;
 }
 
+// MARK: glossary
+
+const MAX_GLOSSARY = 200;
+function glossaryTerm(value) {
+  const term = typeof value === 'string' ? value.trim() : '';
+  const length = [...term].length;
+  return length >= 1 && length <= 48 && !/[\p{Cc}\u2028\u2029]/u.test(term) ? term : null;
+}
+// The terms of a context pack's glossary for the transcriber: terms only (never aliases, kinds or the brief), highest weight
+// first, ties in list order. Entries that break the pack's term rule are skipped, as are repeats.
+function glossaryTerms(pack) {
+  if (pack?.schemaVersion !== 1 || !Array.isArray(pack.glossary)) return [];
+  const entries = pack.glossary.slice(0, MAX_GLOSSARY).map((entry, index) => ({ term: glossaryTerm(entry?.term), weight: entry?.weight, index }))
+    .filter(entry => entry.term && Number.isInteger(entry.weight) && entry.weight >= 1 && entry.weight <= 5)
+    .sort((a, b) => b.weight - a.weight || a.index - b.index);
+  return [...new Set(entries.map(entry => entry.term))];
+}
+// A meeting's `context/pack.json` glossary. A missing, oversized, linked or unreadable pack gives no glossary.
+function meetingGlossary(meetingDirectory) {
+  const file = path.join(meetingDirectory, 'context', 'pack.json');
+  try {
+    const stat = fs.lstatSync(file);
+    if (!stat.isFile() || stat.size > 4 * 1024 * 1024) return [];
+  } catch { return []; }
+  return glossaryTerms(readJSON(file));
+}
+
 // MARK: transcription
 
-async function transcribe({ config, audio, runDirectory, signal, dataDirectory, run, environment, binary = HELPER, lock = readLock() }) {
+async function transcribe({ config, audio, runDirectory, signal, dataDirectory, run, environment, binary = HELPER, lock = readLock(), glossary = [] }) {
   if (!modelInstalled(dataDirectory, lock)) throw failure('The local speech model is not installed. Use Install Local STT in Analysis settings, then retry.');
   if (!fs.existsSync(binary)) throw failure('The local speech helper is missing. Reinstall the app.');
   const record = currentSelfTest(dataDirectory, lock) || await runSelfTest({ dataDirectory, signal, run, environment, binary, lock });
@@ -84,7 +111,7 @@ async function transcribe({ config, audio, runDirectory, signal, dataDirectory, 
   }
   const requestFile = path.join(runDirectory, 'asr-request.json');
   atomicWrite(requestFile, JSON.stringify({ provider: PROVIDER, model: lock.repository, modelPath: modelPath(dataDirectory, lock), revision: lock.revision,
-    runDirectory, audio, attemptID: crypto.randomUUID() }));
+    runDirectory, audio, attemptID: crypto.randomUUID(), ...(glossary.length ? { glossary } : {}) }));
   fs.rmSync(path.join(runDirectory, 'local-transcript.json'), { force: true });
   await run('/usr/bin/sandbox-exec', ['-p', SANDBOX, binary, 'transcribe', '--request', requestFile],
     { signal, cwd: runDirectory, env: environment, timeout: 24 * 60 * 60 * 1000 });
@@ -96,4 +123,4 @@ async function transcribe({ config, audio, runDirectory, signal, dataDirectory, 
   return { ...result, selfTest: { verdict: record.result.verdict, measuredAt: record.measuredAt } };
 }
 
-module.exports = { PROVIDER, readLock, speechRoot, modelPath, modelInstalled, privateDirectory, size, failure, localSpeechStatus, runSelfTest, transcribe };
+module.exports = { PROVIDER, readLock, speechRoot, modelPath, modelInstalled, privateDirectory, size, failure, localSpeechStatus, runSelfTest, transcribe, glossaryTerms, meetingGlossary };

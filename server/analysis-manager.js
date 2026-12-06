@@ -9,6 +9,7 @@ const settingsAPI = require('./analysis-settings');
 const providerAPI = require('./analysis-providers');
 const mediaAPI = require('./analysis-media');
 const packs = require('./context-pack');
+const { meetingGlossary } = require('./local-speech');
 const fail = (message, statusCode = 400) => Object.assign(new Error(message), { statusCode });
 const stamp = () => new Date().toISOString();
 const save = (file, value) => atomicWrite(file, JSON.stringify(value, null, 2) + '\n');
@@ -155,7 +156,10 @@ class AnalysisManager {
     const imported = settings.tasks.transcription.provider === 'imported-transcript' ? cleanText(options.transcript, 800000) : null;
     if (settings.tasks.transcription.provider === 'imported-transcript' && !imported?.trim()) throw fail('Paste a transcript before starting analysis.');
     const media = [...plan.audio, ...plan.video].map(s => { const stat = fs.statSync(relativeFile(this.store.dir(id), s.path)); return { path: s.path, bytes: stat.size, modifiedMs: stat.mtimeMs }; });
-    return { settings, plan, media, notes, context, imported, title: this.store.manifest(id).title };
+    // The context pack's glossary terms go to the Neural Engine transcriber only. Recorded here, they are part of the run's
+    // fingerprint: editing the glossary makes a new analysis. Absent when empty, so runs without one keep their fingerprint.
+    const glossary = settings.tasks.transcription.provider === 'local-qwen-ane' ? meetingGlossary(this.store.dir(id)) : [];
+    return { settings, plan, media, notes, context, imported, title: this.store.manifest(id).title, ...(glossary.length ? { glossary } : {}) };
   }
   // The meeting's context-pack brief for the summary: prepared background,
   // usually from an agent, and untrusted. The glossary is the transcriber's.
@@ -235,7 +239,7 @@ class AnalysisManager {
       settingsAPI.authorize(config, settings, ['audio']);
       const transcribe = config.provider === 'stt-api' ? this.dependencies.transcribeAPI : this.dependencies.transcribeLocal;
       if (!transcribe) throw fail('This transcription runtime is not available in this build.');
-      const result = await transcribe({ config, audio: prepared.audio, runDirectory: work.directory, dataDirectory: this.dataDirectory, signal, key: await key(config) });
+      const result = await transcribe({ config, audio: prepared.audio, runDirectory: work.directory, dataDirectory: this.dataDirectory, signal, key: await key(config), glossary: work.input.glossary || [] });
       return { ...result, segments: result.segments.length ? transcriptSegments(result.segments, work.plan.durationSeconds * 1000) : [] };
     });
     atomicWrite(path.join(work.directory, 'transcript.jsonl'), transcription.segments.map(s => JSON.stringify(s)).join('\n') + '\n');
