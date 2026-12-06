@@ -137,7 +137,7 @@ try {
       const audio = ofKind(run, source);
       for (const segment of audio) {
         assert(segment.endPTS.seconds <= gap.pts.seconds + 0.001 || segment.startPTS.seconds >= gapEnd.pts.seconds,
-          `${source}: no audio is fabricated inside the gap`);
+          `${source}: no audio is fabricated inside the gap (segment ${segment.startPTS.seconds}-${segment.endPTS.seconds}, gap ${gap.pts.seconds}-${gapEnd.pts.seconds})`);
       }
       const after = audio.filter(segment => segment.startPTS.seconds >= gapEnd.pts.seconds);
       assert(after.length > 0 && after.at(-1).endPTS.seconds > run.final.endPTS.seconds - 0.5, `${source}: audio continues to the end`);
