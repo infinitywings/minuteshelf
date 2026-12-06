@@ -1,0 +1,13 @@
+{
+  "name": "minuteshelf",
+  "displayName": "MinuteShelf",
+  "version": "0.2.1",
+  "description": "Read MinuteShelf meeting records and answer questions or write summaries with cited evidence.",
+  "author": {
+    "name": "MinuteShelf"
+  },
+  "homepage": "https://github.com/infinitywings/minuteshelf#readme",
+  "repository": "https://github.com/infinitywings/minuteshelf",
+  "license": "MIT",
+  "keywords": ["meetings", "transcripts", "mcp"]
+}

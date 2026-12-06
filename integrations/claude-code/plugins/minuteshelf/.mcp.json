@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "minuteshelf": {
+      "command": "/Applications/MinuteShelf.app/Contents/Helpers/node",
+      "args": ["/Applications/MinuteShelf.app/Contents/Resources/runtime/mcp/minuteshelf-mcp.js"]
+    }
+  }
+}
