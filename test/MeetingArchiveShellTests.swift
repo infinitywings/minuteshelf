@@ -328,6 +328,7 @@ import WebKit
         try check(installs == 0, "Tab activation and polling must only read status, never start installation")
         try await settingsApplyImmediately(shell: shell, panel: panel, tabs: tabs, analysisView: analysisView, installButton: installButton,
                                            directory: directory, installs: { installs })
+        try microphoneControlName(shell: shell, window: window)
         print("Settings lifecycle: \(checks) checks passed (recording/export/install recovery, isolated preferences, no model downloads).")
     }
 
@@ -380,6 +381,20 @@ import WebKit
         confirm.performClick(nil)
         try await eventually("Confirming starts installation") { installs() == 1 }
         try check(FileManager.default.fileExists(atPath: store.file.path), "Install saves the speech choice before it starts")
+    }
+
+    // The recording bar's microphone button has one name, shown and spoken alike.
+    @MainActor static func microphoneControlName(shell: MeetingArchiveShell, window: NSWindow) throws {
+        func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
+        for (enabled, expected) in [(true, "Stop Recording Microphone"), (false, "Record Microphone")] {
+            shell.apply(ArchiveShellSnapshot(["version": 1, "view": "meeting", "connected": true, "busy": false, "projects": [], "meetings": [],
+                "activeRecording": ["id": "m1", "title": "Weekly sync", "status": "recording", "micEnabled": enabled, "microphoneSelected": true, "warning": ""]])!)
+            let buttons = descendants(window.contentView!).compactMap { $0 as? NSButton }
+            let mic = buttons.first { $0.title == expected }
+            try check(mic != nil && mic?.isHidden == false, "The microphone button reads “\(expected)”")
+            try check(mic?.accessibilityLabel() == expected, "VoiceOver hears the visible title “\(expected)”")
+            try check(!buttons.contains { ["Mute Mic", "Enable Mic", "Mic Off"].contains($0.title) }, "No other microphone label remains")
+        }
     }
 
     static func failure(_ message: String) -> NSError {

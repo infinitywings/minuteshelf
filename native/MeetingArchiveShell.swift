@@ -149,6 +149,11 @@ protocol RecordingNotifier: AnyObject {
                 sentence(off, " is off.", " are off.")].compactMap { $0 }.joined(separator: " ")
     }
 }
+// One name for the microphone control in the bar, the app menu and VoiceOver.
+// The menu-bar recorder (ArchiveCapture.swift) uses the same two strings.
+enum MicrophoneControl {
+    static func title(recording: Bool) -> String { recording ? "Stop Recording Microphone" : "Record Microphone" }
+}
 enum RecordingBarStyle {
     static let fill = NSColor.controlBackgroundColor
     // System orange is about 2.2:1 on the light bar; a darker orange keeps the
@@ -385,7 +390,7 @@ private final class ArchiveProjectDisclosure: NSButton { var projectId = "" }
     private let recordingHeight: NSLayoutConstraint
     private let pauseButton = NSButton(title: "Pause", target: nil, action: nil)
     private let stopButton = NSButton(title: "Stop & Save", target: nil, action: nil)
-    private let micButton = NSButton(title: "Mic Off", target: nil, action: nil)
+    private let micButton = NSButton(title: MicrophoneControl.title(recording: false), target: nil, action: nil)
     private let newButton = NSButton(title: "New Meeting", target: nil, action: nil)
     private let settingsButton = NSButton(title: "Settings", target: nil, action: nil)
     private let sidebarButton = NSButton(title: "Sidebar", target: nil, action: nil)
@@ -705,10 +710,10 @@ private final class ArchiveProjectDisclosure: NSButton { var projectId = "" }
         recordingStatus.stringValue = status + (active.microphoneSelected ? " · Microphone " + (active.micEnabled ? "on" : "off") : " · Microphone not recorded")
         recordingStatus.textColor = active.status == "recording" ? .systemRed : .secondaryLabelColor
         recordingWarning.stringValue = active.warning; recordingWarning.isHidden = active.warning.isEmpty; recordingWarning.toolTip = active.warning
-        micButton.title = active.micEnabled ? "Mute Mic" : "Enable Mic"; micButton.isHidden = !active.microphoneSelected
+        micButton.title = MicrophoneControl.title(recording: active.micEnabled); micButton.isHidden = !active.microphoneSelected
         micButton.image = NSImage(systemSymbolName: active.micEnabled ? "mic.fill" : "mic.slash", accessibilityDescription: nil)
         micButton.imagePosition = .imageLeading
-        micButton.setAccessibilityLabel(active.micEnabled ? "Stop recording microphone" : "Record microphone")
+        micButton.setAccessibilityLabel(micButton.title)
         pauseButton.title = active.status == "paused" ? "Resume" : "Pause"
         stopButton.title = active.status == "finalizing" ? "Saving…" : "Stop & Save"
     }
