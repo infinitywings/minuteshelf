@@ -181,7 +181,7 @@ struct AnalysisPreferencesStore {
 
     // Speech options that older versions saved and this version no longer offers.
     static let removedSpeechProviders = ["local-mimo", "local-whisper"]
-    static let removedSpeechNotice = "The speech option saved earlier (MiMo or whisper.cpp) was removed. Local Qwen3-ASR (Neural Engine) is selected instead. Save Preferences to keep this."
+    static let removedSpeechNotice = "The speech option saved earlier (MiMo or whisper.cpp) was removed. Local Qwen3-ASR (Neural Engine) is selected instead. Change any Analysis setting or install it to keep this."
 
     func load() throws -> AnalysisPreferences { try loadWithNotice().preferences }
 
@@ -460,12 +460,12 @@ struct AnalysisPreferencesStore {
         case .chatGPTPlan: status.stringValue = "Uses the Codex account connection above. Choose Analyze in a saved meeting to begin. Connecting does not upload meeting content."
         case .claudeAgentSDK: status.stringValue = "Uses the official local Claude Code runtime with its own OAuth token or an Anthropic API key. Install Claude Code first. Meeting content is sent only when you start analysis and allow the selected sources."
         case .importedTranscript: status.stringValue = "Paste transcript text or JSON segments in the saved meeting's Analysis panel before starting. Plain text uses the whole meeting as its evidence time range."
-        case .localQwenNeuralEngine: status.stringValue = "Default local option for Chinese and English transcription. Runs on this Mac's Neural Engine and needs a one-time 2.7 GB model download with Install Local STT. Saving preferences does not download models or start analysis."
-        case .localQwen: status.stringValue = "Optional local Chinese and English transcription on the GPU. Requires the local MLX runtime and model. Saving preferences does not download models or start analysis."
+        case .localQwenNeuralEngine: status.stringValue = "Default local option for Chinese and English transcription. Runs on this Mac's Neural Engine and needs a one-time 2.7 GB model download with Install Local STT. Choosing it does not download models or start analysis."
+        case .localQwen: status.stringValue = "Optional local Chinese and English transcription on the GPU. Requires the local MLX runtime and model. Choosing it does not download models or start analysis."
         default:
             status.stringValue = current.endpoint.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || current.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 ? "Add an endpoint and model before starting analysis."
-                : "Use Save Preferences to keep these choices, then choose Analyze in a saved meeting."
+                : "Choose Analyze in a saved meeting to begin."
         }
         if policy == .localOnly && current.usesRemoteEndpoint { status.stringValue += " Remote use is blocked by the local-only preference." }
     }
@@ -514,14 +514,15 @@ struct AnalysisPreferencesStore {
     private let audio = NSButton(checkboxWithTitle: "Allow selected audio", target: nil, action: nil)
     private let transcripts = NSButton(checkboxWithTitle: "Allow selected transcripts and notes", target: nil, action: nil)
     private let context = NSButton(checkboxWithTitle: "Allow selected context documents", target: nil, action: nil)
-    private let save = NSButton(title: "Save Preferences", target: nil, action: nil)
     private let message = analysisLabel("Choose providers, save credentials, and start analysis from a saved meeting.", secondary: true)
     private var loadFailed = false
+    // Why the shown settings differ from the saved file, while they do.
+    private(set) var unsavedReason: String?
     private var interactionEnabled = true
     var settingsFile: URL { store.file }
     var localSTTRequest: ((Bool) async throws -> [String: Any])?
     private let installLocalSTT = NSButton(title: "Install / Update Local STT…", target: nil, action: nil)
-    private let speechSetupStatus = analysisLabel("Install the saved speech model separately from meeting analysis.", secondary: true)
+    private let speechSetupStatus = analysisLabel("Install the selected speech model separately from meeting analysis.", secondary: true)
     private let speechSetupRow = NSStackView()
     private var speechSetupBusy = false
     private var speechSetupBlocked = false
@@ -556,7 +557,7 @@ struct AnalysisPreferencesStore {
             NSLayoutConstraint.activate([heading.widthAnchor.constraint(equalTo: group.widthAnchor), content.widthAnchor.constraint(equalTo: group.widthAnchor)])
             return group
         }
-        let intro = analysisLabel("Connect your Codex account and choose a provider for each task. Saving preferences does not start analysis or upload meeting content.")
+        let intro = analysisLabel("Connect your Codex account and choose a provider for each task. Changes are saved as you make them and do not start analysis or upload meeting content.")
         add(intro)
         add(section("Codex Account", content: buildCodexConnection()))
         for task in AnalysisTask.allCases {
@@ -597,16 +598,14 @@ struct AnalysisPreferencesStore {
         add(section("Privacy and scheduling", content: privacy))
         add(analysisLabel("API keys and Claude Code OAuth tokens are stored in macOS Keychain. Each task, provider, authentication method, and endpoint has its own credential. Codex uses a separate ChatGPT account connection.", secondary: true))
         let location = analysisLabel("Saved on this Mac: \(store.file.path)", secondary: true); location.isSelectable = true; add(location)
-        let footer = NSStackView(views: [message, save]); footer.orientation = .horizontal; footer.spacing = 16; footer.alignment = .centerY
-        message.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        save.target = self; save.action = #selector(savePreferences)
+        let footer = message
         view.addSubview(scroll); view.addSubview(footer)
         scroll.translatesAutoresizingMaskIntoConstraints = false; footer.translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([scroll.topAnchor.constraint(equalTo: view.topAnchor), scroll.leadingAnchor.constraint(equalTo: view.leadingAnchor), scroll.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             scroll.bottomAnchor.constraint(equalTo: footer.topAnchor, constant: -10), footer.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 18),
             footer.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -18), footer.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -14)])
         do { let loaded = try store.loadWithNotice(); apply(loaded.preferences); if let notice = loaded.notice { message.stringValue = notice } }
-        catch { loadFailed = true; apply(AnalysisPreferences()); save.isEnabled = false; message.stringValue = "Could not read saved preferences. Existing file preserved. \(error.localizedDescription)" }
+        catch { loadFailed = true; apply(AnalysisPreferences()); message.stringValue = "Could not read saved preferences. Existing file preserved. \(error.localizedDescription)" }
         for source in ["codex", "claude"] {
             if let snapshot = try? catalogStore.load(source) {
                 catalogs[source] = snapshot
@@ -626,13 +625,40 @@ struct AnalysisPreferencesStore {
     private var selectedPolicy: AnalysisNetworkPolicy { policy.indexOfSelectedItem == 0 ? .localOnly : .selectedRemoteAllowed }
     private func updateStatus() {
         for editor in editors.values { editor.updateStatus(policy: selectedPolicy); editor.setInteractionEnabled(interactionEnabled) }
-        policy.isEnabled = interactionEnabled; save.isEnabled = interactionEnabled && !loadFailed
+        policy.isEnabled = interactionEnabled
         for button in [images, audio, transcripts, context] { button.isEnabled = interactionEnabled && selectedPolicy == .selectedRemoteAllowed }
         updateCodexConnection()
         updateSpeechSetupControls()
     }
     func setInteractionEnabled(_ enabled: Bool) { interactionEnabled = enabled; if isViewLoaded { updateStatus() } }
-    private func changed() { updateStatus(); if !loadFailed { message.stringValue = "Unsaved preferences. Saving does not start meeting analysis." } }
+    // Settings apply as they change, as macOS settings do. Saving only
+    // validates and writes the local file: no Keychain, network or analysis.
+    private func changed() { updateStatus(); persist() }
+    @discardableResult private func persist() -> Bool {
+        guard !loadFailed else {
+            unsavedReason = "The saved settings file could not be read, so changes are not saved."
+            return false
+        }
+        var value = AnalysisPreferences()
+        for task in AnalysisTask.allCases { if let editor = editors[task] { value.tasks[task] = editor.value } }
+        value.networkPolicy = selectedPolicy
+        value.uploads = .init(images: images.state == .on, audio: audio.state == .on, transcriptsAndNotes: transcripts.state == .on, contextDocuments: context.state == .on)
+        do {
+            try store.save(value); unsavedReason = nil
+            message.stringValue = "Saved on this Mac. No meeting analysis has started."
+            return true
+        } catch {
+            unsavedReason = error.localizedDescription
+            message.stringValue = "Not saved: \(error.localizedDescription)"
+            return false
+        }
+    }
+    // Shows the saved settings again, dropping a change that could not be saved.
+    func discardUnsavedChanges() {
+        unsavedReason = nil
+        apply((try? store.load()) ?? AnalysisPreferences())
+        if !loadFailed { message.stringValue = "Showing the saved settings." }
+    }
     private func catalogDate(_ date: Date) -> String {
         DateFormatter.localizedString(from: date, dateStyle: .short, timeStyle: .short)
     }
@@ -718,24 +744,10 @@ struct AnalysisPreferencesStore {
         renderCatalog(source)
     }
     @objc private func preferenceChanged() { changed() }
-    @objc private func savePreferences() {
-        guard !loadFailed, interactionEnabled else { return }
-        var value = AnalysisPreferences()
-        for task in AnalysisTask.allCases { if let editor = editors[task] { value.tasks[task] = editor.value } }
-        value.networkPolicy = selectedPolicy
-        value.uploads = .init(images: images.state == .on, audio: audio.state == .on, transcriptsAndNotes: transcripts.state == .on, contextDocuments: context.state == .on)
-        do { apply(try store.save(value)); message.stringValue = "Saved on this Mac. No meeting analysis has started." }
-        catch { message.stringValue = "Not saved: \(error.localizedDescription)" }
-    }
-    private var speechPreferencesSaved: Bool {
-        guard FileManager.default.fileExists(atPath: store.file.path), let current = editors[.transcription]?.value, let saved = try? store.load().tasks.transcription else { return false }
-        return current.provider == saved.provider && current.model == saved.model && current.endpoint == saved.endpoint && current.authentication == saved.authentication
-    }
     private func updateSpeechSetupControls() {
         let local = editors[.transcription].map { [.localQwenNeuralEngine, .localQwen].contains($0.value.provider) } ?? false
         speechSetupRow.isHidden = !local
-        installLocalSTT.isEnabled = interactionEnabled && !loadFailed && !speechSetupBusy && !speechSetupBlocked && speechPreferencesSaved
-        if local && !speechPreferencesSaved { speechSetupStatus.stringValue = "Save Preferences before installing the selected speech model." }
+        installLocalSTT.isEnabled = interactionEnabled && !loadFailed && !speechSetupBusy && !speechSetupBlocked
     }
     private func displaySpeechSetup(_ value: [String: Any]) {
         speechSetupBlocked = value["busy"] as? Bool == true || value["recording"] as? Bool == true
@@ -744,7 +756,7 @@ struct AnalysisPreferencesStore {
         let speech = value["speech"] as? [String: Any]
         speechSetupStatus.stringValue = (state?["message"] as? String).map { String($0.prefix(1000)) }
             ?? (speech?["reason"] as? String).map { String($0.prefix(1000)) }
-            ?? (speechSetupBlocked ? "Wait for recording or analysis to finish before installing a model." : "Install or update the saved speech model. No meeting audio is uploaded.")
+            ?? (speechSetupBlocked ? "Wait for recording or analysis to finish before installing a model." : "Install or update the selected speech model. No meeting audio is uploaded.")
         updateSpeechSetupControls()
         if speechSetupBusy || speechSetupBlocked {
             speechSetupPoll?.cancel()
@@ -771,8 +783,13 @@ struct AnalysisPreferencesStore {
             : "Download the private Python/MLX runtime and \(config.model). Model files may take several GB. Python 3.11 or later is required. No meeting audio is uploaded, and installation pauses for a new recording."
         alert.addButton(withTitle: "Download & Install"); alert.addButton(withTitle: "Cancel")
         alert.beginSheetModal(for: window) { [weak self] response in
-            guard let self, response == .alertFirstButtonReturn, self.interactionEnabled, self.speechPreferencesSaved,
-                  self.editors[.transcription]?.value.model == config.model else { return }
+            guard let self, response == .alertFirstButtonReturn, self.interactionEnabled,
+                  self.editors[.transcription]?.value == config else { return }
+            // The installer reads the speech choice from the saved file.
+            guard self.persist() else {
+                self.speechSetupStatus.stringValue = "Not installed: the settings could not be saved. \(self.unsavedReason ?? "")"
+                return
+            }
             self.speechSetupBusy = true; self.updateSpeechSetupControls()
             Task {
                 do { self.displaySpeechSetup(try await request(true)) }

@@ -68,6 +68,8 @@ import WebKit
         try check(refreshed.contains(where: { $0.key == "project-note:other:note-9" }), "Reassignment must add the new child row")
         try check(refreshed.first(where: { $0.key == "project-note:project:note-0" })?.title == "Renamed note", "Polling must update child titles without changing stable IDs")
         try pictureLossNotifications()
+        try audioLossNotifications()
+        try recordingBarAppearance()
         try await quitWhileSaving()
         print("MeetingArchiveShellTests: \(checks) checks passed (no UI, permissions, or user data opened).")
     }
@@ -141,7 +143,7 @@ import WebKit
         attention.observe(active: [active(id: "meeting-2", missing: 10.5)], at: start.addingTimeInterval(11))
         try check(notifier.posted.count == 1, "About 10 seconds without picture notifies once")
         try check(notifier.posted.last?.title == "Meeting picture is not being recorded", "The notification names the problem")
-        try check(notifier.posted.last?.body.contains("Audio continues to record") == true, "The notification says audio continues")
+        try check(notifier.posted.last?.body.contains("Microphone continues to record.") == true, "The notification names the audio that continues")
         try check(notifier.posted.last?.body.contains("Weekly sync") == true, "The notification names the meeting")
         attention.observe(active: [active(id: "meeting-2", missing: 30)], at: start.addingTimeInterval(31))
         try check(notifier.posted.count == 1, "A continuing loss is not repeated")
@@ -163,6 +165,102 @@ import WebKit
         let videoOnly = FakeNotifier(), quiet = RecordingAttention(notifier: videoOnly)
         quiet.observe(active: [active(missing: 11, audio: false)], at: start)
         try check(videoOnly.posted.first?.body.contains("No audio source is recording") == true, "Video-only recordings never claim audio continues")
+    }
+
+    // Each enabled audio source is announced like the picture: once after about
+    // ten seconds of trouble, once when it returns, throttled, never for pause or off.
+    @MainActor static func audioLossNotifications() throws {
+        func active(_ status: String = "recording", mic: String? = "live", system: String? = "live", pictureMissing: Double? = nil) -> [String: Any] {
+            var sources: [String: Any] = [:]
+            if let mic { sources["microphone"] = ["state": mic, "lastWriteAgeSeconds": 0.1] }
+            if let system { sources["system"] = ["state": system, "lastWriteAgeSeconds": 0.1] }
+            var capture: [String: Any] = ["state": status, "audioSources": sources]
+            if let pictureMissing { capture["pictureMissingSeconds"] = pictureMissing }
+            return ["id": "meeting-3", "title": "Design review", "status": status, "capture": capture]
+        }
+        let start = Date(timeIntervalSince1970: 2_000_000)
+        func at(_ seconds: Double) -> Date { start.addingTimeInterval(seconds) }
+        let notifier = FakeNotifier(), attention = RecordingAttention(notifier: notifier)
+        attention.observe(active: [active()], at: at(0))
+        for (offset, state) in [(2.0, "stalled"), (4.0, "restarting"), (6.0, "unavailable"), (8.0, "stalled")] {
+            attention.observe(active: [active(system: state)], at: at(offset))
+        }
+        try check(notifier.posted.isEmpty, "Audio trouble shorter than about ten seconds does not notify")
+        attention.observe(active: [active(system: "stalled")], at: at(12))
+        try check(notifier.posted.count == 1, "About ten seconds of stalled, restarting or unavailable system audio notifies once")
+        try check(notifier.posted.last?.identifier == "system-audio-meeting-3", "System audio notices have their own identifier")
+        try check(notifier.posted.last?.title == "System audio is not being recorded", "The notification names the lost source")
+        try check(notifier.posted.last?.body.contains("Design review") == true, "The notification names the meeting")
+        try check(notifier.posted.last?.body.contains("The picture and microphone continue to record.") == true, "The notification says the picture and the other source continue")
+        attention.observe(active: [active(system: "unavailable")], at: at(40))
+        try check(notifier.posted.count == 1, "A continuing audio loss is not repeated")
+        attention.observe(active: [active("paused", mic: "paused", system: "paused")], at: at(42))
+        try check(notifier.posted.count == 1, "Pausing is not reported as audio returning")
+        attention.observe(active: [active()], at: at(44))
+        try check(notifier.posted.count == 2 && notifier.posted.last?.title == "System audio is recording again", "Returning system audio notifies")
+        try check(notifier.posted.last?.identifier == "system-audio-meeting-3", "The return notice replaces the loss notice")
+        // Flapping: a second loss within two minutes of the first notice stays quiet.
+        for offset in stride(from: 46.0, through: 60.0, by: 2) { attention.observe(active: [active(system: "stalled")], at: at(offset)) }
+        attention.observe(active: [active()], at: at(62))
+        try check(notifier.posted.count == 2, "A flapping audio source cannot spam notifications")
+        // The microphone, with the picture also missing and system audio fine.
+        for offset in stride(from: 70.0, through: 82.0, by: 2) { attention.observe(active: [active(mic: "stalled", pictureMissing: 30)], at: at(offset)) }
+        let micNotice = notifier.posted.last { $0.identifier == "microphone-meeting-3" }
+        try check(micNotice?.title == "Microphone is not being recorded", "Microphone loss notifies with its own title")
+        try check(micNotice?.body.contains("System audio continues to record.") == true, "The microphone notice says system audio continues")
+        try check(micNotice?.body.contains("The picture is also not being recorded.") == true, "The microphone notice says the picture is missing too")
+        // Paused and off never notify, however long they last.
+        let quiet = FakeNotifier(), still = RecordingAttention(notifier: quiet)
+        for offset in stride(from: 0.0, through: 60.0, by: 2) { still.observe(active: [active(mic: "off")], at: at(offset)) }
+        for offset in stride(from: 62.0, through: 120.0, by: 2) { still.observe(active: [active("paused", mic: "paused", system: "paused")], at: at(offset)) }
+        try check(quiet.posted.isEmpty, "A microphone turned off or a paused recording never notifies")
+        // Turning a lost microphone off is the user's choice, not a return.
+        for offset in stride(from: 122.0, through: 134.0, by: 2) { still.observe(active: [active(mic: "stalled")], at: at(offset)) }
+        try check(quiet.posted.count == 1, "A stalled microphone notifies")
+        still.observe(active: [active(mic: "off")], at: at(136))
+        try check(quiet.posted.count == 1, "Turning the microphone off sends no return notice")
+        // A selected source that never delivers sound after the start counts as lost.
+        let silent = FakeNotifier(), waiting = RecordingAttention(notifier: silent)
+        waiting.observe(active: [active(mic: "waiting", system: nil)], at: at(0))
+        waiting.observe(active: [active(mic: "waiting", system: nil)], at: at(4))
+        try check(silent.posted.isEmpty, "Waiting for the first sound at the start does not notify")
+        waiting.observe(active: [active(mic: "waiting", system: nil)], at: at(11))
+        try check(silent.posted.first?.title == "Microphone is not being recorded", "A microphone that never delivers sound notifies")
+        try check(silent.posted.first?.body.contains("The picture continues to record.") == true && silent.posted.first?.body.contains("System audio") == false,
+                  "A source that was not selected is not mentioned")
+    }
+
+    // The recording bar warning is readable small text in light and dark mode,
+    // and the bar fill follows a live appearance switch.
+    @MainActor static func recordingBarAppearance() throws {
+        func resolved(_ color: NSColor, _ name: NSAppearance.Name) -> NSColor {
+            var value = color
+            NSAppearance(named: name)!.performAsCurrentDrawingAppearance { value = color.usingColorSpace(.sRGB)! }
+            return value
+        }
+        func luminance(_ color: NSColor) -> Double {
+            func channel(_ value: CGFloat) -> Double { let v = Double(value); return v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4) }
+            return 0.2126 * channel(color.redComponent) + 0.7152 * channel(color.greenComponent) + 0.0722 * channel(color.blueComponent)
+        }
+        func contrast(_ text: NSColor, on fill: NSColor, _ name: NSAppearance.Name) -> Double {
+            let a = luminance(resolved(text, name)), b = luminance(resolved(fill, name))
+            return (max(a, b) + 0.05) / (min(a, b) + 0.05)
+        }
+        try check(contrast(.systemOrange, on: RecordingBarStyle.fill, .aqua) < 4.5, "Fixture: plain system orange is too faint on the light bar")
+        for name in [NSAppearance.Name.aqua, .darkAqua] {
+            try check(contrast(RecordingBarStyle.warningText, on: RecordingBarStyle.fill, name) >= 4.5, "The recording warning needs 4.5:1 contrast in \(name.rawValue)")
+        }
+        try check(RecordingBarStyle.warningFont.pointSize >= NSFont.smallSystemFontSize, "The recording warning is at least the small system size")
+        let bar = AppearanceFillView(fill: RecordingBarStyle.fill)
+        bar.appearance = NSAppearance(named: .aqua)
+        let light = bar.layer?.backgroundColor
+        bar.appearance = NSAppearance(named: .darkAqua)
+        let dark = bar.layer?.backgroundColor
+        try check(light != nil && dark != nil && light != dark, "The bar fill changes when the appearance changes")
+        for (layerColor, name) in [(light, NSAppearance.Name.aqua), (dark, .darkAqua)] {
+            let shown = layerColor.flatMap { NSColor(cgColor: $0)?.usingColorSpace(.sRGB) }
+            try check(shown.map { abs(luminance($0) - luminance(resolved(RecordingBarStyle.fill, name))) < 0.01 } == true, "The bar fill matches the \(name.rawValue) appearance")
+        }
     }
 
     @MainActor static func settingsLifecycle() async throws {
@@ -228,7 +326,75 @@ import WebKit
             try await eventually("Visible polling must restore installation after \(name)") { installButton.isEnabled }
         }
         try check(installs == 0, "Tab activation and polling must only read status, never start installation")
+        try await settingsApplyImmediately(shell: shell, panel: panel, tabs: tabs, analysisView: analysisView, installButton: installButton,
+                                           directory: directory, installs: { installs })
+        try microphoneControlName(shell: shell, window: window)
         print("Settings lifecycle: \(checks) checks passed (recording/export/install recovery, isolated preferences, no model downloads).")
+    }
+
+    // Analysis settings apply as they change, an unsavable change is not
+    // dropped silently on close, Install saves first, and the web entry point
+    // opens the Analysis tab while ⌘, keeps the last tab.
+    @MainActor static func settingsApplyImmediately(shell: MeetingArchiveShell, panel: NSWindow, tabs: NSTabView, analysisView: NSView,
+                                                    installButton: NSButton, directory: URL, installs: () -> Int) async throws {
+        func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
+        let store = AnalysisPreferencesStore(dataDirectory: directory)
+        tabs.selectTabViewItem(withIdentifier: "analysis")
+        try check(!descendants(analysisView).contains { ($0 as? NSButton)?.title == "Save Preferences" }, "Analysis settings have no separate Save step")
+        guard let policy = descendants(analysisView).compactMap({ $0 as? NSPopUpButton }).first(where: { $0.itemTitles.contains("Allow selected remote providers") }),
+              let model = descendants(analysisView).compactMap({ $0 as? NSComboBox }).first else { throw failure("Analysis controls were not found") }
+        policy.selectItem(withTitle: "Allow selected remote providers"); _ = policy.sendAction(policy.action, to: policy.target)
+        let savedPolicy = try store.load().networkPolicy
+        try check(savedPolicy == .selectedRemoteAllowed, "A changed setting is saved without a Save button")
+
+        // A change that cannot be saved asks before the window closes.
+        let savedModel = try store.load().tasks.transcription.model
+        model.stringValue = "bad\u{7}model"
+        NotificationCenter.default.post(name: NSControl.textDidChangeNotification, object: model)
+        let modelAfterInvalid = try store.load().tasks.transcription.model
+        try check(modelAfterInvalid == savedModel, "An invalid value is not written")
+        panel.performClose(nil)
+        try await eventually("Closing with an unsaved change must ask first") { panel.attachedSheet != nil }
+        try check(panel.isVisible, "The settings window stays open while asking")
+        guard let sheet = panel.attachedSheet, let discard = descendants(sheet.contentView!).compactMap({ $0 as? NSButton }).first(where: { $0.title == "Discard Change" }) else {
+            throw failure("The close prompt offers no Discard Change button")
+        }
+        discard.performClick(nil)
+        try await eventually("Discard Change closes the window") { !panel.isVisible }
+        try check(model.stringValue == savedModel, "Discarding restores the saved value")
+
+        // ⌘, reopens the last tab; the web "Analysis settings…" entry selects Analysis.
+        tabs.selectTabViewItem(withIdentifier: "general")
+        shell.showSettings(refresh: false)
+        try check(tabs.selectedTabViewItem?.identifier as? String == "general", "Settings reopens the tab last used")
+        shell.showSettings(tab: "analysis", refresh: false)
+        try check(tabs.selectedTabViewItem?.identifier as? String == "analysis", "The Analysis entry point selects the Analysis tab")
+
+        // Install on a fresh setup saves the speech choice itself.
+        try FileManager.default.removeItem(at: store.file)
+        try await eventually("Install is available before any save") { installButton.isEnabled }
+        installButton.performClick(nil)
+        try await eventually("Install asks for confirmation") { panel.attachedSheet != nil }
+        guard let confirm = descendants(panel.attachedSheet!.contentView!).compactMap({ $0 as? NSButton }).first(where: { $0.title == "Download & Install" }) else {
+            throw failure("The install confirmation was not shown")
+        }
+        confirm.performClick(nil)
+        try await eventually("Confirming starts installation") { installs() == 1 }
+        try check(FileManager.default.fileExists(atPath: store.file.path), "Install saves the speech choice before it starts")
+    }
+
+    // The recording bar's microphone button has one name, shown and spoken alike.
+    @MainActor static func microphoneControlName(shell: MeetingArchiveShell, window: NSWindow) throws {
+        func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
+        for (enabled, expected) in [(true, "Stop Recording Microphone"), (false, "Record Microphone")] {
+            shell.apply(ArchiveShellSnapshot(["version": 1, "view": "meeting", "connected": true, "busy": false, "projects": [], "meetings": [],
+                "activeRecording": ["id": "m1", "title": "Weekly sync", "status": "recording", "micEnabled": enabled, "microphoneSelected": true, "warning": ""]])!)
+            let buttons = descendants(window.contentView!).compactMap { $0 as? NSButton }
+            let mic = buttons.first { $0.title == expected }
+            try check(mic != nil && mic?.isHidden == false, "The microphone button reads “\(expected)”")
+            try check(mic?.accessibilityLabel() == expected, "VoiceOver hears the visible title “\(expected)”")
+            try check(!buttons.contains { ["Mute Mic", "Enable Mic", "Mic Off"].contains($0.title) }, "No other microphone label remains")
+        }
     }
 
     static func failure(_ message: String) -> NSError {

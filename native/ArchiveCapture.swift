@@ -927,8 +927,9 @@ final class ArchiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         let audioInterrupted = audioSources.values.contains { ["restarting", "unavailable", "stalled"].contains($0["state"] as? String) }
         let title = stopping ? "◌ Saving" : (!hasStarted ? "◌ Preparing to Record" : (paused ? "Ⅱ Recording Paused" : (!hasUsableVideo ? "⚠ Recording · Video Unavailable"
             : (audioInterrupted ? "⚠ Recording · Audio Interrupted" : (micEnabled ? "● Recording · Mic On" : "● Recording · Mic Off")))))
-        let warning = videoWarning
+        let warning = videoWarning, micOn = micEnabled
         DispatchQueue.main.async {
+            self.controls?.showMicrophone(recording: micOn)
             self.controls?.item.button?.title = title
             self.controls?.item.button?.setAccessibilityLabel("MinuteShelf: " + title)
             self.controls?.item.button?.toolTip = warning.isEmpty ? "MinuteShelf recording controls" : "MinuteShelf: " + warning
@@ -1306,6 +1307,7 @@ final class ArchiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
 final class RecorderControls: NSObject {
     let item: NSStatusItem
     weak var capture: ArchiveCapture?
+    private var micItem: NSMenuItem?
     init(capture: ArchiveCapture) {
         self.capture = capture
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -1317,14 +1319,20 @@ final class RecorderControls: NSObject {
         menu.autoenablesItems = false
         let heading = NSMenuItem(title: "MinuteShelf", action: nil, keyEquivalent: "")
         heading.isEnabled = false; menu.addItem(heading); menu.addItem(.separator())
-        for (title, action, key) in [("Toggle Microphone Recording", #selector(toggleMic), "m"),
+        for (title, action, key) in [("", #selector(toggleMic), "m"),
                                      ("Pause / Resume All Recording", #selector(togglePause), "p"),
                                      ("Stop and Save", #selector(stop), "s")] {
             let entry = NSMenuItem(title: title, action: action, keyEquivalent: key)
             entry.target = self; menu.addItem(entry)
-            if action == #selector(toggleMic) && !capture.options.microphone { entry.isEnabled = false }
+            if action == #selector(toggleMic) { micItem = entry; entry.isEnabled = capture.options.microphone }
         }
         item.menu = menu
+        showMicrophone(recording: capture.micEnabled)
+    }
+    // The same names as the app's microphone control (MicrophoneControl in MeetingArchiveShell.swift).
+    func showMicrophone(recording: Bool) {
+        let title = recording ? "Stop Recording Microphone" : "Record Microphone"
+        micItem?.title = title; micItem?.setAccessibilityLabel(title)
     }
     @objc func toggleMic() { capture?.queue.async { [weak self] in try? self?.capture?.control(["command": "mic", "enabled": !(self?.capture?.micEnabled ?? false)]) } }
     @objc func togglePause() { capture?.queue.async { [weak self] in try? self?.capture?.control(["command": self?.capture?.paused == true ? "resume" : "pause"]) } }

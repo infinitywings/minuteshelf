@@ -290,7 +290,7 @@ final class UserRecordingNotifier: NSObject, RecordingNotifier, UNUserNotificati
         item(edit, "Paste", #selector(NSText.paste(_:)), "v"); item(edit, "Select All", #selector(NSText.selectAll(_:)), "a")
         edit.addItem(.separator()); item(edit, "Find Meetings", #selector(search), "f", target: self)
         let recording = menu("Recording")
-        item(recording, "Toggle Microphone Recording", #selector(toggleRecordingMic), "m", target: self).keyEquivalentModifierMask = [.option, .shift]
+        item(recording, MicrophoneControl.title(recording: false), #selector(toggleRecordingMic), "m", target: self).keyEquivalentModifierMask = [.option, .shift]
         item(recording, "Pause or Resume Recording", #selector(toggleRecordingPause), target: self)
         item(recording, "Stop and Save Recording", #selector(stopRecording), target: self)
         let windows = menu("Window"); NSApp.windowsMenu = windows
@@ -303,6 +303,9 @@ final class UserRecordingNotifier: NSObject, RecordingNotifier, UNUserNotificati
     }
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
         if menuItem.action == #selector(newMeeting) { return ready && !quitting && !closingWindow && nativeShell.snapshot?.activeRecording == nil && nativeShell.snapshot?.busy != true }
+        if menuItem.action == #selector(toggleRecordingMic) {
+            menuItem.title = MicrophoneControl.title(recording: nativeShell?.snapshot?.activeRecording?.micEnabled == true)
+        }
         if [#selector(toggleRecordingMic), #selector(toggleRecordingPause), #selector(stopRecording)].contains(menuItem.action) {
             guard ready, !quitting, !closingWindow, let snapshot = nativeShell.snapshot, snapshot.connected, !snapshot.busy,
                   let recording = snapshot.activeRecording, ["recording", "paused"].contains(recording.status) else { return false }
@@ -341,9 +344,10 @@ final class UserRecordingNotifier: NSObject, RecordingNotifier, UNUserNotificati
     }
     @objc private func search() { perform("search") }
     @objc private func save() { perform("save") }
-    @objc private func settings() {
+    @objc private func settings() { showSettings(tab: nil) }
+    private func showSettings(tab: String?) {
         guard ready, !quitting, !closingWindow else { return }
-        nativeShell.showSettings()
+        nativeShell.showSettings(tab: tab)
     }
     private func perform(_ action: String, payload: [String: Any] = [:]) {
         guard ready, !quitting, !closingWindow,
@@ -379,7 +383,8 @@ final class UserRecordingNotifier: NSObject, RecordingNotifier, UNUserNotificati
               let body = message.body as? [String: Any], body["version"] as? Int == 1 else { return }
         if body["event"] as? String == "command" {
             guard ready, !quitting, !closingWindow else { return }
-            if body["action"] as? String == "settings" { settings() }
+            // ⌘, typed in the page sends no tab; "Analysis settings…" sends "analysis".
+            if body["action"] as? String == "settings" { showSettings(tab: body["tab"] as? String == "analysis" ? "analysis" : nil) }
             else if body["action"] as? String == "search" { search() }
             return
         }
