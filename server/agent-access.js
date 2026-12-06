@@ -1,7 +1,8 @@
 // Per-meeting switch for what the MinuteShelf MCP server offers to agents.
 // The sidecar is part of the contract with mcp/minuteshelf-mcp.js:
 // <data>/meetings/<id>/agent-access.json = { schemaVersion: 1, read, updatedAt }.
-// A missing or unreadable sidecar means readable; only `read: false` turns access off.
+// A missing sidecar means readable. A sidecar that exists is readable only when it
+// parses with `read: true`; anything else (false, damaged, wrong shape) is off.
 const fs = require('node:fs');
 const path = require('node:path');
 const { atomicWrite, readJSON } = require('./archive-store');
@@ -24,8 +25,10 @@ class AgentAccess {
     return directory;
   }
   read(id) {
-    const value = readJSON(path.join(this.directory(id), FILE));
-    return { read: value?.read !== false, updatedAt: typeof value?.updatedAt === 'string' ? value.updatedAt : null };
+    const file = path.join(this.directory(id), FILE);
+    if (!fs.existsSync(file)) return { read: true, updatedAt: null };
+    const value = readJSON(file);
+    return { read: value?.read === true, updatedAt: typeof value?.updatedAt === 'string' ? value.updatedAt : null };
   }
   write(id, read) {
     if (typeof read !== 'boolean') throw fail('Send read as true or false.', 400);

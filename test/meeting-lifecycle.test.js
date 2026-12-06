@@ -149,7 +149,9 @@ test('agent access sidecar defaults to readable and is written atomically, 0600,
   assert.equal(fs.statSync(file).mode & 0o777, 0o600);
   assert.deepEqual(fs.readdirSync(f.store.dir(f.meeting.id)).filter(name => name.startsWith('agent-access')), ['agent-access.json']);
   assert.equal(access.read(f.meeting.id).read, false);
-  fs.writeFileSync(file, '{ not json'); assert.equal(access.read(f.meeting.id).read, true);
+  // A sidecar that exists but cannot be understood counts as off: fail closed.
+  fs.writeFileSync(file, '{ not json'); assert.equal(access.read(f.meeting.id).read, false);
+  fs.writeFileSync(file, JSON.stringify({ schemaVersion: 1, read: 'yes' })); assert.equal(access.read(f.meeting.id).read, false);
   fs.writeFileSync(file, JSON.stringify({ schemaVersion: 1, read: true })); assert.equal(access.read(f.meeting.id).read, true);
   for (const invalid of [undefined, 'false', 0, null]) assert.throws(() => access.write(f.meeting.id, invalid), { statusCode: 400 });
   for (const invalid of ['../elsewhere', 'a/b']) assert.throws(() => access.write(invalid, false));
