@@ -2504,3 +2504,13 @@ test('Files resets export state for each meeting and explains an export blocked 
   assert.equal(ui.get('export-media').disabled, true);
   assert.equal(ui.get('export-state').textContent, 'Export is available after the active recording is saved.');
 });
+
+// ui 39: the gap message sits on the dark media surface in every appearance.
+test('the video gap text is readable on the media surface in light, dark and increased contrast', () => {
+  const css = fs.readFileSync(path.join(__dirname, '../web/recorder.css'), 'utf8');
+  const color = /\.video-gap \{[^}]*?[^-]color: var\((--[a-z-]+)\)/.exec(css)[1];
+  const values = name => [...css.matchAll(new RegExp(`${name}: (#[0-9a-f]{6});`, 'g'))].map(m => m[1]);
+  const luminance = hex => { const [r, g, b] = [1, 3, 5].map(i => parseInt(hex.slice(i, i + 2), 16) / 255).map(c => c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4); return 0.2126 * r + 0.7152 * g + 0.0722 * b; };
+  const contrast = (a, b) => { const [x, y] = [luminance(a), luminance(b)].sort((p, q) => q - p); return (x + 0.05) / (y + 0.05); };
+  for (const text of values(color)) for (const surface of values('--media-surface')) assert.ok(contrast(text, surface) >= 7, `${text} on ${surface} is ${contrast(text, surface).toFixed(2)}:1`);
+});

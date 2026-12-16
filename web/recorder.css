@@ -36,6 +36,8 @@ body.native-shell #mic-toggle { display:none; }
   --warning-surface: #fff5df;
   --warning-border: #c1a77c;
   --media-surface: #1c2119;
+  /* Text on the media surface, which is dark in every appearance. */
+  --media-text: #edf2e7;
   --brand-mark-surface: #f8f9ef;
   --dialog-shadow: 0 18px 60px rgb(24 30 18 / 20%);
   --backdrop: rgb(24 30 18 / 42%);
@@ -812,7 +814,7 @@ h2 {
 .playback-volume { display:flex; align-items:center; gap:10px; margin:0; font-size:12px; }
 .playback-volume input { width:110px; margin:0; }
 .session-time { font-variant-numeric: tabular-nums; white-space: nowrap; }
-.video-gap { min-height: 200px; display: grid; place-items: center; padding: 32px; text-align: center; color: var(--text-secondary); background: var(--media-surface); border-radius: 8px; margin-top: 18px; }
+.video-gap { min-height: 200px; display: grid; place-items: center; padding: 32px; text-align: center; color: var(--media-text); background: var(--media-surface); border-radius: 8px; margin-top: 18px; }
 .video-gap[hidden] { display: none; }
 video {
   width: 100%;
