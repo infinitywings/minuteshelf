@@ -34,7 +34,10 @@ function segments(raw) {
 }
 // Runs one scenario for `seconds`, sampling capture-status.json, then stops it.
 async function fixture(scenario, seconds, args = ['--mic', '--system-audio']) {
-  const raw = path.join(data, scenario); fs.mkdirSync(raw);
+  // A scenario can run more than once in one suite, each in its own folder.
+  let raw = path.join(data, scenario);
+  for (let run = 2; fs.existsSync(raw); run++) raw = path.join(data, `${scenario}-${run}`);
+  fs.mkdirSync(raw);
   const child = spawn(binary, ['fixture', '--dir', raw, '--window', '1', ...args, '--max-edge', '640',
     '--segment-seconds', '5', '--fixture-scenario', scenario], { stdio: 'ignore' });
   children.push(child);
