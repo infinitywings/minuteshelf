@@ -60,7 +60,7 @@ function meeting(id, notes = `Notes ${id}`, title = id) {
     selection:{ window:{ app:'Test', title:'Test' }, systemAudio:false }, preset:{ fps:15 }, capture:{}, timeline:{ originPTS:{ seconds:0 } },
     segments:[], recovered:[], gaps:[], interruptedTail:[], bookmarks:[] } };
 }
-function harness(handler = () => { throw new Error('Unexpected request'); }, { native = false, trash = () => [], playback = () => ({ status:'ready',path:'exports/prepared/recording.m4a' }), agentAccess = () => ({ read:true, updatedAt:null }), contextPack = () => null, upcoming = () => [] } = {}) {
+function harness(handler = () => { throw new Error('Unexpected request'); }, { native = false, trash = () => [], playback = () => ({ status:'ready',path:'exports/prepared/recording.m4a' }), agentAccess = () => ({ read:true, updatedAt:null }), agentDefault = () => ({ read:true, updatedAt:null }), contextPack = () => null, upcoming = () => [] } = {}) {
   const elements = new Map(), timers = new Map(), listeners = new Map(); let timerId = 0, clock = 0;
   const document = {};
   document.body = new Element('body', document); document.activeElement = document.body;
@@ -80,6 +80,7 @@ function harness(handler = () => { throw new Error('Unexpected request'); }, { n
       else if (url.endsWith('/artifacts')) data = { folder:'/test', documents:[], entries:[], exports:[], generatedContentAvailable:false };
       else if (url.endsWith('/playback')) data = await playback(url, options);
       else if (url.endsWith('/agent-access') && !options.method) data = await agentAccess(url);
+      else if (url === '/api/settings/agent-access-default' && !options.method) data = await agentDefault(url);
       else if (url.endsWith('/context-pack') && !options.method) data = await contextPack(url);
       else if (url === '/api/upcoming') data = await upcoming();
       else data = await handler(url, options);
@@ -2272,4 +2273,43 @@ test('a prepared context that could not be attached is reported after the record
   assert.equal(ui.get('message').textContent, 'Recording started, but the prepared context could not be attached: The context pack is damaged.');
   assert.equal(ui.window.MeetingArchiveDesktop.snapshot().messageKind, 'recording');
   assert.equal(ui.run('selected'), 'M', 'the recording itself is not affected');
+});
+
+// The access default decides whether a meeting is readable from the moment it
+// exists, so New meeting offers it before Start, and Files explains it.
+test('New meeting and Files offer the access default for new meetings, and turning it off saves it before recording', async () => {
+  const saves = [];
+  const ui = harness((url, options) => {
+    if (url === '/api/settings/agent-access-default' && options.method === 'PUT') { saves.push(JSON.parse(options.body)); return { read:saves.at(-1).read, updatedAt:'2026-12-16T12:00:00Z' }; }
+    if (url === '/api/status') return statusFixture;
+    if (url === '/api/meetings' || url === '/api/projects') return [];
+    if (url === '/api/permissions') return { screenRecording:'granted', microphone:'denied' };
+    if (url === '/api/sources') return { windows:[], microphones:[] };
+    throw new Error(url);
+  });
+  const html = fs.readFileSync(path.join(__dirname, '../web/recorder.html'), 'utf8');
+  const setup = /<section id="setup"[\s\S]*?<section id="project-view"/.exec(html)[0], card = /<section class="card agent-access-card">[\s\S]*?<\/section>/.exec(html)[0];
+  for (const [part, id] of [[setup, 'setup-agent-default'], [card, 'agent-access-default']]) assert.match(part, new RegExp(`<input id="${id}" type="checkbox"[^>]*> New meetings can be read by Claude Code and Codex through MinuteShelf</label>`));
+  assert.match(card, /cannot add prepared context/, 'the card says what turning access off also blocks');
+  await ui.run('newMeeting()');
+  const box = ui.get('setup-agent-default');
+  assert.equal(box.checked, true); assert.equal(box.disabled, false);
+  box.checked = false; await box.onchange();
+  assert.deepEqual(saves, [{ read:false }]);
+  assert.equal(box.checked, false); assert.equal(ui.get('agent-access-default').checked, false, 'both places show the one setting');
+  assert.match(ui.get('message').textContent, /New meetings will not be readable by Claude Code and Codex/);
+});
+
+test('an access default that cannot be read is shown as unknown, never as on', async () => {
+  const ui = harness((url) => {
+    if (url === '/api/status') return statusFixture;
+    if (url === '/api/meetings' || url === '/api/projects') return [];
+    if (url === '/api/permissions') return { screenRecording:'granted', microphone:'denied' };
+    if (url === '/api/sources') return { windows:[], microphones:[] };
+    throw new Error(url);
+  }, { agentDefault:() => ({ httpStatus:500, error:'Disk error' }) });
+  await ui.run('newMeeting()');
+  const box = ui.get('setup-agent-default');
+  assert.equal(box.checked, false); assert.equal(box.indeterminate, true); assert.equal(box.disabled, true);
+  assert.match(ui.get('setup-agent-default-state').textContent, /Could not check this setting: Disk error/);
 });

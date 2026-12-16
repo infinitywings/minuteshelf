@@ -514,6 +514,7 @@ async function newMeeting() {
   clearPlayback(); const revision = meetingLoadRevision;
   showView('setup'); resetPreview(); sourcesLoaded = false; upcomingFilled = { title:null, projectId:null }; $('system').checked = true; $('title').value = ''; $('setup-project').value = lastProjectId || ''; $('heading').textContent = 'New meeting'; $('title').focus(); window.scrollTo(0, 0);
   renderUpcoming([], ''); void loadUpcoming(revision);
+  void loadAccessDefault();
   await refresh();
   if (view === 'setup' && revision === meetingLoadRevision) await loadSources();
 }
@@ -658,6 +659,7 @@ async function openMeeting(id) {
     renderMeeting(value, true); setMeetingLoading(false); focusHeading(); window.scrollTo(0, 0);
     window.meetingAnalysis?.open(id);
     renderContextPack(null);
+    void loadAccessDefault();
     await Promise.all([loadArtifacts(id, revision), loadContextPack(id, revision)].map(task => task.catch(error => { if (revision === meetingLoadRevision) showMessage(error.message); })));
   } catch (error) {
     if (revision === meetingLoadRevision) throw error;
@@ -1258,6 +1260,33 @@ $('agent-access').onchange = run(async () => {
   } catch (error) { if (selected === id) box.checked = !read; throw error; }
   finally { if (agentAccessSaving === id) agentAccessSaving = null; if (selected === id) box.disabled = false; }
 });
+// The data folder's access default for new meetings. A meeting takes it when
+// it is created, before anything can read it, so New meeting offers it before
+// Start; Files shows the same setting. Unknown is never shown as on.
+const accessDefaultBoxes = ['setup-agent-default', 'agent-access-default'];
+const accessDefaultHints = Object.fromEntries(accessDefaultBoxes.map(id => [id, $(`${id}-state`).textContent]));
+let accessDefault = null, accessDefaultError = '', accessDefaultRevision = 0, accessDefaultSaving = false;
+function renderAccessDefault() {
+  for (const id of accessDefaultBoxes) {
+    const box = $(id); box.checked = accessDefault?.read === true; box.indeterminate = !accessDefault;
+    box.disabled = !accessDefault || accessDefaultSaving || (id === 'setup-agent-default' && startingRecording);
+    $(`${id}-state`).textContent = accessDefaultError ? `Could not check this setting: ${accessDefaultError}` : accessDefault ? accessDefaultHints[id] : 'Checking whether new meetings can be read by agents…';
+  }
+}
+async function loadAccessDefault() {
+  const revision = ++accessDefaultRevision;
+  try { const value = await api('/api/settings/agent-access-default'); if (revision === accessDefaultRevision) { accessDefault = value; accessDefaultError = ''; } }
+  catch (error) { if (revision === accessDefaultRevision) { accessDefault = null; accessDefaultError = error.message; } }
+  renderAccessDefault();
+}
+for (const id of accessDefaultBoxes) $(id).onchange = run(async () => {
+  const read = $(id).checked, revision = ++accessDefaultRevision; accessDefaultSaving = true; renderAccessDefault();
+  try {
+    const saved = await api('/api/settings/agent-access-default', { method:'PUT', body:JSON.stringify({ read }) });
+    if (revision === accessDefaultRevision) { accessDefault = saved; accessDefaultError = ''; }
+    showMessage(saved.read ? 'New meetings can be read by Claude Code and Codex through MinuteShelf.' : 'New meetings will not be readable by Claude Code and Codex. Meetings that already exist keep their own setting.', 'info');
+  } finally { accessDefaultSaving = false; renderAccessDefault(); }
+});
 // The meeting context pack: a glossary of terms for the local transcriber and
 // a brief with sources. Everything in it may come from an agent, so it is
 // written as text, never as HTML, and only http(s) sources become links.
@@ -1459,7 +1488,7 @@ $('mic-include').onclick = run(async () => {
   if (!$('mic-device').value) $('mic-device').focus();
 });
 // Every setting sent with Start stays as sent until the start succeeds or fails.
-const startControls = ['title','setup-project','upcoming','upcoming-dismiss','capture-kind','window','sources','preview','confirmed','mic','mic-device','mic-include','system','fps'];
+const startControls = ['title','setup-project','upcoming','upcoming-dismiss','setup-agent-default','capture-kind','window','sources','preview','confirmed','mic','mic-device','mic-include','system','fps'];
 $('start').onclick = run(async () => {
   if (startingRecording) return;
   if (previewExpiresAt && Date.now() >= previewExpiresAt) { expirePreview(); return; }
