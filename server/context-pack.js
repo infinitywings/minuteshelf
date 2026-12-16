@@ -3,7 +3,9 @@
 // and operator edits alike; everything after parseContent() trusts its value.
 // <data>/meetings/<id>/context/pack.json and <data>/upcoming/<id>/pack.json:
 // { schemaVersion: 1, glossary: [{ term, aliases, kind, weight }], brief,
-//   sources: [{ title, url, retrievedAt }], origin: { by, agent, proposalId, upcomingId }, updatedAt }
+//   sources: [{ title, url, retrievedAt }], origin: { by, agent, proposalId, upcomingId }, updatedAt,
+//   briefOrigin: { by, agent, updatedAt } | null }
+// origin is who last changed the pack; briefOrigin is who wrote the brief and when (absent in older packs).
 const fs = require('node:fs');
 const path = require('node:path');
 const { atomicWrite } = require('./archive-store');
@@ -95,8 +97,16 @@ const ORIGIN_AGENTS = ['claude-code', 'codex'];
 function origin({ by, agent = null, proposalId = null, upcomingId = null }) {
   return { by, agent: ORIGIN_AGENTS.includes(agent) ? agent : null, proposalId, upcomingId };
 }
-function makePack(content, packOrigin, now = new Date()) {
-  return { schemaVersion: SCHEMA, ...content, origin: origin(packOrigin), updatedAt: now.toISOString() };
+// briefOrigin: the brief's author, kept from the pack being replaced; by default the pack's own author when it has a brief.
+function makePack(content, packOrigin, now = new Date(), briefOrigin) {
+  const made = origin(packOrigin);
+  return { schemaVersion: SCHEMA, ...content, origin: made, updatedAt: now.toISOString(),
+    briefOrigin: !content.brief ? null : briefOrigin || { by: made.by, agent: made.agent, updatedAt: now.toISOString() } };
+}
+// Who wrote a pack's brief: its briefOrigin, or for a pack from before briefOrigin, the pack's own origin and time.
+function briefAuthor(pack) {
+  if (!pack?.brief) return null;
+  return pack.briefOrigin || { by: pack.origin.by, agent: pack.origin.agent, updatedAt: pack.updatedAt };
 }
 
 // Terms for the transcriber only: no aliases, kinds, brief or sentences.
@@ -126,7 +136,10 @@ function readPack(file) {
     origin: origin({ by: value.origin.by === 'operator' ? 'operator' : 'agent', agent: value.origin.agent,
       proposalId: typeof value.origin.proposalId === 'string' ? value.origin.proposalId : null,
       upcomingId: typeof value.origin.upcomingId === 'string' ? value.origin.upcomingId : null }),
-    updatedAt: typeof value.updatedAt === 'string' ? value.updatedAt : null };
+    updatedAt: typeof value.updatedAt === 'string' ? value.updatedAt : null,
+    briefOrigin: object(value.briefOrigin) && parsed.value.brief ? { by: value.briefOrigin.by === 'operator' ? 'operator' : 'agent',
+      agent: ORIGIN_AGENTS.includes(value.briefOrigin.agent) ? value.briefOrigin.agent : null,
+      updatedAt: typeof value.briefOrigin.updatedAt === 'string' && value.briefOrigin.updatedAt.length <= 40 ? value.briefOrigin.updatedAt : null } : null };
 }
 // owner: the meeting folder (<data>/meetings/<id>, nested in context/) or the
 // upcoming folder (<data>/upcoming/<id>). The pack's path, once every folder
@@ -160,4 +173,4 @@ function deletePack(owner, { nested = true } = {}) {
   return true;
 }
 
-module.exports = { SCHEMA, KINDS, LIMITS, CONTROL, parseContent, makePack, transcriberTerms, readPack, writePack, deletePack, packFile, realDirectory, fail };
+module.exports = { SCHEMA, KINDS, LIMITS, CONTROL, parseContent, makePack, briefAuthor, transcriberTerms, readPack, writePack, deletePack, packFile, realDirectory, fail };

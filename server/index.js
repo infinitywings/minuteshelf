@@ -240,7 +240,9 @@ function createRecorderServer(options = {}) {
               const parsed = packs.parseContent({ glossary: input.glossary, brief: keepsBrief ? current?.brief : input.brief,
                 sources: input.sources === undefined ? current?.sources || [] : input.sources });
               if (parsed.reasons) return json(res, 400, { error: parsed.reasons[0], reasons: parsed.reasons });
-              return json(res, 200, { pack: packs.writePack(folder, packs.makePack(parsed.value, { by: 'operator', upcomingId: current?.origin.upcomingId || null })) });
+              // The brief keeps its author unless the operator changed its text.
+              const author = parsed.value.brief && parsed.value.brief === current?.brief ? packs.briefAuthor(current) : undefined;
+              return json(res, 200, { pack: packs.writePack(folder, packs.makePack(parsed.value, { by: 'operator', upcomingId: current?.origin.upcomingId || null }, new Date(), author)) });
             }
           }
           if (action === 'playback' && req.method === 'GET') return json(res, 200, exports.playback(id));

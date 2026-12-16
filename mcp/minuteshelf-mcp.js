@@ -313,7 +313,8 @@ function contextPack(data, parts, briefLimit = 6000) {
     brief: brief.slice(0, briefLimit), ...(brief.length > briefLimit ? { briefTruncated: true, briefCharacters: brief.length } : {}),
     sources: (Array.isArray(value.sources) ? value.sources : []).filter(object).slice(0, 50).map(s => ({ title: str(s.title, 300), url: str(s.url, 2048), retrievedAt: str(s.retrievedAt, 40) })),
     origin: object(value.origin) ? { by: str(value.origin.by, 20), agent: str(value.origin.agent, 20), proposalId: str(value.origin.proposalId, 40), upcomingId: str(value.origin.upcomingId, 40) } : null,
-    updatedAt: str(value.updatedAt, 40) };
+    updatedAt: str(value.updatedAt, 40),
+    briefOrigin: object(value.briefOrigin) ? { by: str(value.briefOrigin.by, 20), agent: str(value.briefOrigin.agent, 20), updatedAt: str(value.briefOrigin.updatedAt, 40) } : null };
 }
 function upcomingMeetings(data) {
   const index = projects(data);
@@ -614,7 +615,7 @@ const TOOLS = [
         notes: { evidenceId: 'n000001', text: text('notes', noteText, SECTION.notes) },
         contextDocuments: list('contextDocuments', parts.contextDocuments(), SECTION.contextDocuments),
         contextPack: pack && !pack.error ? { terms: list('terms', pack.terms, SECTION.terms), brief: text('brief', pack.brief, SECTION.brief),
-          sources: list('sources', pack.sources, SECTION.sources), origin: pack.origin, updatedAt: pack.updatedAt } : pack,
+          sources: list('sources', pack.sources, SECTION.sources), origin: pack.origin, updatedAt: pack.updatedAt, briefOrigin: pack.briefOrigin } : pack,
         analysis: run ? { runId: run.id, completedAt: run.completedAt, ...(run.status === 'ready' ? {} : { status: run.status, stoppedAt: run.stoppedAt,
           message: `This analysis stopped at its ${run.stoppedAt || 'next'} stage (${run.status}); its transcript is complete. There is no summary or screen description from it until it is retried in MinuteShelf.` }) } : { runId: null, message: 'This meeting has not been analysed. In MinuteShelf, open the meeting and choose Review & analyze.' },
         summary: trimmed ? { ...trimmed, ...(budget < 0 ? { truncated: true, hint: 'Use search with kinds ["summary"] for the remaining items.' } : {}) } : null,
