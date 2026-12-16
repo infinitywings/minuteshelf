@@ -28,6 +28,27 @@ function jsonLines(file) {
     try { return line ? [JSON.parse(line)] : []; } catch { return []; } // interrupted last line
   });
 }
+const JITTER_SECONDS = 0.002;
+const spanError = message => Object.assign(new Error(message), { statusCode: 400 });
+// Map sample spans to PTS. Coalesce only if accumulated drift stays below 2ms;
+// pauses/discontinuities create new spans, never disappear by concatenation.
+function audioSpans(segment, records, origin) {
+  if (!(segment.sampleRate > 0) || !Number.isSafeInteger(segment.frames) || segment.frames < 1) throw spanError('Audio format or frame count is missing.');
+  if (!records.length) throw spanError(`Audio is missing its PTS index: ${segment.file}`);
+  const spans = []; let previousFrame = 0;
+  for (const record of records) {
+    if (!Number.isFinite(record.pts?.seconds) || !Number.isSafeInteger(record.frameOffset) || !Number.isSafeInteger(record.frames)
+      || record.frames < 1 || record.frameOffset !== previousFrame || record.frameOffset + record.frames > segment.frames) throw spanError(`The audio PTS index is not contiguous: ${segment.file}`);
+    const start = record.pts.seconds - origin;
+    if (start < -JITTER_SECONDS) throw spanError('Audio PTS precedes the session origin.');
+    const last = spans.at(-1), prediction = last && last.startSeconds + last.frames / segment.sampleRate;
+    if (last && Math.abs(start - prediction) <= JITTER_SECONDS) last.frames += record.frames;
+    else spans.push({ startSeconds: Math.max(0, start), frameOffset: record.frameOffset, frames: record.frames });
+    previousFrame = record.frameOffset + record.frames;
+  }
+  if (previousFrame !== segment.frames) throw spanError(`The audio PTS index does not cover the complete file: ${segment.file}`);
+  return spans;
+}
 function isLive(status) {
   if (!status || !['starting', 'recording', 'paused', 'finalizing'].includes(status.state)) return false;
   try { process.kill(status.pid, 0); } catch { return false; }
@@ -121,7 +142,7 @@ class ArchiveStore {
     manifest.segments = metadata.flatMap(m => {
       if (m.status !== 'complete') return [];
       const stat = stats.get(m.file) || statIfPresent(path.join(raw, m.file));
-      return stat?.isFile() && stat.size > 0 ? [{ ...m, bytes: stat.size }] : [];
+      return stat?.isFile() && stat.size > 0 ? [{ ...m, bytes: stat.size, ...this.recordedSpans(m, raw, stats, cached, sidecars) }] : [];
     });
     manifest.timeline = effectiveTimeline(manifest.timeline, manifest.segments, events);
     manifest.interruptedTail = live ? [] : files.filter(f => /\.partial\.(mp4|wav)$/.test(f));
@@ -145,6 +166,21 @@ class ArchiveStore {
     // A starting manifest turns failed after 30 seconds with no file change.
     this.cache.set(id, { key: manifest.status === 'starting' ? null : key, json, sidecars });
     return manifest;
+  }
+  // An audio segment's audioSpans: [startPTS, endPTS] in seconds for each run of samples, from its PTS index, as the
+  // export planner maps them. A gap inside one segment is not recorded time. Absent when the index cannot be read.
+  recordedSpans(segment, raw, stats, cached, sidecars) {
+    if (!['microphone', 'system'].includes(segment.kind) || typeof segment.index !== 'string' || !/^(microphone|system)-\d{6}\.pts\.jsonl$/.test(segment.index)) return {};
+    const key = `index:${segment.index}`, version = `${stamp(stats.get(segment.index))}|${segment.frames}|${segment.sampleRate}`, known = cached?.sidecars.get(key);
+    let value = known?.version === version ? known.value : null;
+    if (!value) {
+      try {
+        const round = seconds => Math.round(seconds * 1e6) / 1e6;
+        value = audioSpans(segment, jsonLines(path.join(raw, segment.index)), 0).map(span => [round(span.startSeconds), round(span.startSeconds + span.frames / segment.sampleRate)]);
+      } catch { value = []; }
+    }
+    sidecars.set(key, { version, value });
+    return value.length ? { audioSpans: value } : {};
   }
   list() {
     // Any per-meeting read failure stays with that meeting; the rest still load.
@@ -211,4 +247,4 @@ function recoverWav(input, output) {
   atomicWrite(output, result);
   return { frames: completeBytes / blockAlign, truncatedBytes: bytes.length - result.length, bytes: result.length };
 }
-module.exports = { ArchiveStore, atomicWrite, readJSON, jsonLines, isLive, recoverWav };
+module.exports = { audioSpans, JITTER_SECONDS, ArchiveStore, atomicWrite, readJSON, jsonLines, isLive, recoverWav };

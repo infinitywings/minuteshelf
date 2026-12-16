@@ -47,7 +47,9 @@ function fixture(t, { contract = { schemaVersion: 1, appVersion: '0.0.0-test' } 
 
   const planning = path.join(root, 'meetings', ID.planning);
   write(path.join(planning, 'manifest.json'), manifest(ID.planning, 'Quarterly planning', '2026-11-01T10:00:00.000Z', {
-    segments: [{ kind: 'video', startPTS: { seconds: 100 }, endPTS: { seconds: 3700 } }, { kind: 'microphone', startPTS: { seconds: 100 }, endPTS: { seconds: 1900 } }],
+    segments: [{ kind: 'video', startPTS: { seconds: 100 }, endPTS: { seconds: 3700 } }, { kind: 'microphone', startPTS: { seconds: 100 }, endPTS: { seconds: 1900 } },
+      // System audio from 100 s to 200 s with 40 s missing inside the segment.
+      { kind: 'system', startPTS: { seconds: 100 }, endPTS: { seconds: 200 }, audioSpans: [[100, 130], [170, 200]] }],
     gaps: [{ event: 'gap', source: 'video', reason: 'frame-unavailable', pts: { seconds: 200 } }],
     bookmarks: [{ event: 'bookmark', id: 'bm-1', text: 'decision point', pts: { seconds: 160 } }] }));
   write(path.join(planning, 'user_notes.md'), 'Follow up on the 预算审批 with finance.');
@@ -280,7 +282,7 @@ test('get_meeting returns metadata, notes, bookmarks, coverage, gaps and the lat
   assert.deepEqual(meeting.notes, { evidenceId: 'n000001', text: 'Follow up on the 预算审批 with finance.' });
   assert.deepEqual(meeting.bookmarks, [{ id: 'bm-1', atMs: 60000, text: 'decision point' }]);
   assert.deepEqual(meeting.gaps, [{ event: 'gap', source: 'video', reason: 'frame-unavailable', detail: null, atMs: 100000 }]);
-  assert.deepEqual(meeting.coverageSeconds, { picture: 3600, microphone: 1800 });
+  assert.deepEqual(meeting.coverageSeconds, { picture: 3600, microphone: 1800, system: 60 }, 'audio counts its recorded sample spans, not the segment range');
   assert.equal(meeting.analysis.runId, RUN_NEW, 'the latest ready run, not the newer run still processing');
   assert.deepEqual(meeting.summary.decisions, [{ text: 'Launch moves to March.', evidence_refs: ['t000001'] }]);
   assert.deepEqual(meeting.contextDocuments.map(d => d.name), ['agenda.md']);

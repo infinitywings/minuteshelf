@@ -384,12 +384,16 @@ function propose(context, kind, clientRequestId, payload) {
 function originSeconds(manifest) { return num(manifest.timeline?.originPTS?.seconds); }
 const atMs = (manifest, pts) => { const origin = originSeconds(manifest), seconds = num(pts?.seconds); return origin !== null && seconds !== null ? Math.round((seconds - origin) * 1000) : null; };
 
+// Seconds recorded per source. Audio counts the runs of samples the app lists per segment (audioSpans), so a gap inside
+// a segment is not counted; a segment without them counts from its start to its end.
 function coverage(manifest) {
   const covered = {};
   for (const segment of Array.isArray(manifest.segments) ? manifest.segments : []) {
     const start = num(segment?.startPTS?.seconds), end = num(segment?.endPTS?.seconds);
     if (typeof segment?.kind !== 'string' || start === null || end === null || end < start) continue;
-    covered[segment.kind] = (covered[segment.kind] || 0) + (end - start);
+    const spans = segment.kind !== 'video' && Array.isArray(segment.audioSpans) && segment.audioSpans.every(span => Array.isArray(span) && num(span[0]) !== null && num(span[1]) !== null && span[1] >= span[0])
+      ? segment.audioSpans : [[start, end]];
+    covered[segment.kind] = (covered[segment.kind] || 0) + spans.reduce((n, [a, b]) => n + (b - a), 0);
   }
   return Object.fromEntries(Object.entries(covered).map(([kind, seconds]) => [kind === 'video' ? 'picture' : kind, Math.round(seconds * 10) / 10]));
 }

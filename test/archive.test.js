@@ -249,3 +249,18 @@ test('start runs whileStarting once the recorder is launched, before it reports 
   assert.deepEqual(seen,[['beforeManifest',false],['whileStarting',meeting.id,null]]);
   assert.equal(meeting.status==='recording'||store.status(meeting.id).state==='recording',true);
 });
+test('an audio segment lists the spans its samples cover: a gap inside the segment is not recorded time', t => {
+  const {store,manifest:m}=fixture(t), raw=store.raw(m.id);
+  atomicWrite(path.join(raw,'timeline.json'),JSON.stringify({originPTS:{seconds:100}}));
+  // Ten seconds from first to last sample, with five seconds of system audio missing in the middle.
+  atomicWrite(path.join(raw,'system-000001.json'),JSON.stringify({kind:'system',file:'system-000001.wav',index:'system-000001.pts.jsonl',status:'complete',startPTS:{seconds:100},endPTS:{seconds:110},sampleRate:48000,frames:240000}));
+  fs.writeFileSync(path.join(raw,'system-000001.wav'),'audio');
+  fs.writeFileSync(path.join(raw,'system-000001.pts.jsonl'),[{frameOffset:0,frames:48000,pts:{seconds:100}},{frameOffset:48000,frames:48000,pts:{seconds:101}},
+    {frameOffset:96000,frames:96000,pts:{seconds:107}},{frameOffset:192000,frames:48000,pts:{seconds:109}}].map(r=>JSON.stringify(r)).join('\n')+'\n');
+  m.status='recorded'; store.save(m);
+  const segment=store.refresh(m.id).segments.find(s=>s.kind==='system');
+  assert.deepEqual(segment.audioSpans,[[100,102],[107,110]],'two spans, five seconds apart');
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(store.dir(m.id),'manifest.json'),'utf8')).segments[0].audioSpans,[[100,102],[107,110]],'kept in the manifest agents read');
+  fs.writeFileSync(path.join(raw,'system-000001.pts.jsonl'),'');
+  assert.equal(store.refresh(m.id).segments[0].audioSpans,undefined,'without a readable index the spans are unknown');
+});
