@@ -518,7 +518,7 @@ $('upcoming-dismiss').onclick = run(async () => {
 async function newMeeting() {
   if (notesDirty) await flushNotes();
   clearPlayback(); const revision = meetingLoadRevision;
-  showView('setup'); resetPreview(); sourcesLoaded = false; upcomingFilled = { title:null, projectId:null }; $('system').checked = true; $('title').value = ''; $('setup-project').value = lastProjectId || ''; $('heading').textContent = 'New meeting'; $('title').focus(); window.scrollTo(0, 0);
+  showView('setup'); resetPreview(); sourcesLoaded = false; upcomingFilled = { title:null, projectId:null }; setupAgentRead = null; renderAccessDefault(); $('system').checked = true; $('title').value = ''; $('setup-project').value = lastProjectId || ''; $('heading').textContent = 'New meeting'; $('title').focus(); window.scrollTo(0, 0);
   renderUpcoming([], ''); void loadUpcoming(revision);
   void loadAccessDefault();
   await refresh();
@@ -1314,18 +1314,19 @@ $('agent-access').onchange = run(async () => {
     showMessage(saved.read ? 'Claude Code and Codex can read this meeting through MinuteShelf.' : 'Claude Code and Codex can no longer read this meeting through MinuteShelf.', 'info');
   } catch (error) { if (fresh() && request === agentAccessRevision) renderAgentAccess({ read:!read }); throw error; }
 });
-// The data folder's access default for new meetings. A meeting takes it when
-// it is created, before anything can read it, so New meeting offers it before
-// Start; Files shows the same setting. Unknown is never shown as on.
-const accessDefaultBoxes = ['setup-agent-default', 'agent-access-default'];
-const accessDefaultHints = Object.fromEntries(accessDefaultBoxes.map(id => [id, $(`${id}-state`).textContent]));
-let accessDefault = null, accessDefaultError = '', accessDefaultRevision = 0, accessDefaultSaving = false;
+// The data folder's access default for new meetings, kept on the Files card.
+// New meeting asks for this recording instead: its switch starts from the
+// default until the operator sets it, and Start sends what it shows. Unknown
+// is never shown as on, and an unknown switch leaves the choice to the server.
+let accessDefault = null, accessDefaultError = '', accessDefaultRevision = 0, accessDefaultSaving = false, setupAgentRead = null;
+const accessDefaultHint = $('agent-access-default-state').textContent, setupAgentReadHint = $('setup-agent-read-state').textContent;
 function renderAccessDefault() {
-  for (const id of accessDefaultBoxes) {
-    const box = $(id); box.checked = accessDefault?.read === true; box.indeterminate = !accessDefault;
-    box.disabled = !accessDefault || accessDefaultSaving || (id === 'setup-agent-default' && startingRecording);
-    $(`${id}-state`).textContent = accessDefaultError ? `Could not check this setting: ${accessDefaultError}` : accessDefault ? accessDefaultHints[id] : 'Checking whether new meetings can be read by agents…';
-  }
+  const box = $('agent-access-default');
+  box.checked = accessDefault?.read === true; box.indeterminate = !accessDefault; box.disabled = !accessDefault || accessDefaultSaving;
+  $('agent-access-default-state').textContent = accessDefaultError ? `Could not check this setting: ${accessDefaultError}` : accessDefault ? accessDefaultHint : 'Checking whether new meetings can be read by agents…';
+  const read = setupAgentRead ?? accessDefault?.read ?? null, setup = $('setup-agent-read');
+  setup.checked = read === true; setup.indeterminate = read === null; setup.disabled = startingRecording;
+  $('setup-agent-read-state').textContent = setupAgentRead === null && accessDefaultError ? `Could not check the default for new meetings: ${accessDefaultError.replace(/[.!?]$/, '')}. Without a choice here, the recording takes that default.` : setupAgentReadHint;
 }
 async function loadAccessDefault() {
   const revision = ++accessDefaultRevision;
@@ -1333,8 +1334,9 @@ async function loadAccessDefault() {
   catch (error) { if (revision === accessDefaultRevision) { accessDefault = null; accessDefaultError = error.message; } }
   renderAccessDefault();
 }
-for (const id of accessDefaultBoxes) $(id).onchange = run(async () => {
-  const read = $(id).checked, revision = ++accessDefaultRevision; accessDefaultSaving = true; renderAccessDefault();
+$('setup-agent-read').onchange = () => { setupAgentRead = $('setup-agent-read').checked; renderAccessDefault(); };
+$('agent-access-default').onchange = run(async () => {
+  const read = $('agent-access-default').checked, revision = ++accessDefaultRevision; accessDefaultSaving = true; renderAccessDefault();
   try {
     const saved = await api('/api/settings/agent-access-default', { method:'PUT', body:JSON.stringify({ read }) });
     if (revision === accessDefaultRevision) { accessDefault = saved; accessDefaultError = ''; }
@@ -1600,7 +1602,7 @@ $('mic-include').onclick = run(async () => {
   if (!$('mic-device').value) $('mic-device').focus();
 });
 // Every setting sent with Start stays as sent until the start succeeds or fails.
-const startControls = ['title','setup-project','upcoming','upcoming-dismiss','setup-agent-default','capture-kind','window','sources','preview','confirmed','mic','mic-device','mic-include','system','fps'];
+const startControls = ['title','setup-project','upcoming','upcoming-dismiss','setup-agent-read','capture-kind','window','sources','preview','confirmed','mic','mic-device','mic-include','system','fps'];
 $('start').onclick = run(async () => {
   if (startingRecording) return;
   if (previewExpiresAt && Date.now() >= previewExpiresAt) { expirePreview(); return; }
@@ -1610,12 +1612,14 @@ $('start').onclick = run(async () => {
   startingRecording = true; for (const [id] of frozen) $(id).disabled = true; setStart();
   let refused = '';
   try {
-    const projectId = $('setup-project').value, upcomingId = $('upcoming').value; const m = await post('/api/record/start', { title:$('title').value, target:selectedCaptureTarget(), previewID, confirmed:$('confirmed').checked,
-    microphone:$('mic').checked, microphoneID:$('mic-device').value, systemAudio:$('system').checked, fps:Number($('fps').value), ...(upcomingId ? { upcomingId } : {}) });
-    if (m.upcoming?.attached === false) showMessage(`Recording started, but the prepared context could not be attached: ${m.upcoming.error || 'no reason given'}`, 'recording');
-    // The server gives the meeting the prepared meeting's project; the
-    // project on the form, including No project, is the one that counts.
-    if (projectId || upcomingId) { try { await api(`/api/meetings/${m.id}/project`, { method:'PUT', body:JSON.stringify({ projectId:projectId || null }) }); } catch (error) { showMessage(`Recording started, but the project assignment could not be saved: ${error.message}`, 'recording'); } }
+    // The project on the form, including No project, is the final choice:
+    // the server would otherwise give the meeting the prepared meeting's.
+    const upcomingId = $('upcoming').value, agentRead = $('setup-agent-read').indeterminate ? undefined : $('setup-agent-read').checked;
+    const m = await post('/api/record/start', { title:$('title').value, target:selectedCaptureTarget(), previewID, confirmed:$('confirmed').checked,
+      microphone:$('mic').checked, microphoneID:$('mic-device').value, systemAudio:$('system').checked, fps:Number($('fps').value),
+      projectId:$('setup-project').value || null, ...(agentRead === undefined ? {} : { agentRead }), ...(upcomingId ? { upcomingId } : {}) });
+    const problems = [...(m.upcoming?.attached === false ? [`The prepared context could not be attached: ${m.upcoming.error || 'no reason given'}`] : []), ...(m.projectError ? [m.projectError] : [])];
+    if (problems.length) showMessage(`Recording started. ${problems.map(text => /[.!?]$/.test(text) ? text : `${text}.`).join(' ')}`, 'recording');
     await openMeeting(m.id); await refresh();
   } catch (error) {
     // The server refuses a preview that expired or a target that is gone;

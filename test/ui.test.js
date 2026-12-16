@@ -2226,10 +2226,10 @@ test('when prepared meetings cannot be listed, New meeting works as before', asy
 
 // The project chosen on the form is the one the meeting gets, and a
 // prepared context that could not be attached is reported.
-function preparedStartHarness(upcomingResult) {
-  const assignments = [];
+function preparedStartHarness(upcomingResult, response = {}) {
+  const assignments = [], starts = [];
   const ui = harness((url, options) => {
-    if (url === '/api/record/start') return { ...meeting('M').manifest, upcoming:upcomingResult };
+    if (url === '/api/record/start') { starts.push(JSON.parse(options.body)); return { ...meeting('M').manifest, upcoming:upcomingResult, ...response }; }
     if (url === '/api/meetings/M/project' && options.method === 'PUT') { assignments.push(JSON.parse(options.body).projectId); return {}; }
     if (url === '/api/meetings/M') return meeting('M');
     if (url === '/api/status') return statusFixture;
@@ -2241,17 +2241,29 @@ function preparedStartHarness(upcomingResult) {
     { id:'u2', title:'Planning', startsAt:null, projectId:null, participants:[], state:'open', pack:null }] });
   ui.run("localProjects = [{ id:'P', name:'Project P', meetingCount:0 }]; fillProjects($('setup-project'), 'No project'); view = 'setup'; connected = true;");
   ui.run("permissionState={screenRecording:'granted',microphone:'granted'}; previewID='preview'; previewExpiresAt=Date.now()+60000; $('window').value='7'; $('confirmed').checked=true; $('system').checked=true; setStart();");
-  return { ui, assignments };
+  return { ui, assignments, starts };
 }
 
 test('No project chosen after picking a prepared meeting with a project is sent as no project', async () => {
-  const { ui, assignments } = preparedStartHarness({ id:'u1', attached:true, contextPack:true });
+  const { ui, assignments, starts } = preparedStartHarness({ id:'u1', attached:true, contextPack:true });
   await ui.run('loadUpcoming()');
   ui.get('upcoming').value = 'u1'; ui.get('upcoming').onchange();
   assert.equal(ui.get('setup-project').value, 'P');
   ui.get('setup-project').value = '';
   await ui.get('start').click();
-  assert.deepEqual(assignments, [null], 'the server assigns the prepared project; the form must override it');
+  assert.equal(starts[0].projectId, null, 'the form, not the prepared meeting, decides the project, in the start request itself');
+  assert.deepEqual(assignments, [], 'no second request assigns the project after the recording started');
+  ui.run("view = 'setup'; previewID = 'preview'; previewExpiresAt = Date.now() + 60000; $('upcoming').value = ''; $('setup-project').value = 'P'; setStart();");
+  await ui.get('start').click();
+  assert.equal(starts[1].projectId, 'P');
+});
+
+test('a project the server could not assign is reported after the recording starts', async () => {
+  const { ui } = preparedStartHarness(undefined, { projectId:null, projectError:'The project could not be assigned: Project not found.' });
+  ui.get('setup-project').value = 'P';
+  await ui.get('start').click();
+  assert.equal(ui.get('message').textContent, 'Recording started. The project could not be assigned: Project not found.');
+  assert.equal(ui.run('selected'), 'M');
 });
 
 test('switching to a prepared meeting without a project clears the project filled in from the previous one', async () => {
@@ -2270,48 +2282,57 @@ test('a prepared context that could not be attached is reported after the record
   await ui.run('loadUpcoming()');
   ui.get('upcoming').value = 'u1'; ui.get('upcoming').onchange();
   await ui.get('start').click();
-  assert.equal(ui.get('message').textContent, 'Recording started, but the prepared context could not be attached: The context pack is damaged.');
+  assert.equal(ui.get('message').textContent, 'Recording started. The prepared context could not be attached: The context pack is damaged.');
   assert.equal(ui.window.MeetingArchiveDesktop.snapshot().messageKind, 'recording');
   assert.equal(ui.run('selected'), 'M', 'the recording itself is not affected');
 });
 
-// The access default decides whether a meeting is readable from the moment it
-// exists, so New meeting offers it before Start, and Files explains it.
-test('New meeting and Files offer the access default for new meetings, and turning it off saves it before recording', async () => {
+// A meeting is readable or not from the moment it exists, so New meeting asks
+// for this recording before Start; the data folder's default for new meetings
+// stays on the Files card and only sets where the switch starts.
+test('New meeting has a switch for this recording, started from the default and sent with Start; Files keeps the default', async () => {
+  const { ui, starts } = preparedStartHarness(undefined);
+  ui.run("view = 'setup';");
+  const html = fs.readFileSync(path.join(__dirname, '../web/recorder.html'), 'utf8');
+  const setup = /<section id="setup"[\s\S]*?<section id="project-view"/.exec(html)[0], card = /<section class="card agent-access-card">[\s\S]*?<\/section>/.exec(html)[0];
+  assert.match(setup, /<input id="setup-agent-read" type="checkbox"[^>]*> Claude Code and Codex can read this meeting through MinuteShelf<\/label>/);
+  assert.doesNotMatch(setup, /setup-agent-default|New meetings can be read/, 'the data-folder default is not on the New meeting form');
+  assert.match(card, /<input id="agent-access-default" type="checkbox"[^>]*> New meetings can be read by Claude Code and Codex through MinuteShelf<\/label>/);
+  ui.run("accessDefault = { read:false, updatedAt:null }; accessDefaultError = ''; setupAgentRead = null; renderAccessDefault();");
+  const box = ui.get('setup-agent-read');
+  assert.equal(box.checked, false, 'the switch starts from the default'); assert.equal(box.disabled, false);
+  await ui.get('start').click();
+  assert.equal(starts[0].agentRead, false);
+  ui.run("view = 'setup'; previewID = 'preview'; previewExpiresAt = Date.now() + 60000; setStart();");
+  box.checked = true; box.onchange?.();
+  ui.run("accessDefault = { read:false, updatedAt:'2026-12-16T12:00:00Z' }; renderAccessDefault();");
+  assert.equal(box.checked, true, 'a default read later does not undo the operator\'s choice');
+  await ui.get('start').click();
+  assert.equal(starts[1].agentRead, true);
+  assert.doesNotMatch(ui.get('message').textContent, /agent-access-default/, 'choosing for one recording sends nothing to the default');
+});
+
+test('with the default unknown, the switch is unknown and Start leaves the choice to the data folder', async () => {
+  const { ui, starts } = preparedStartHarness(undefined);
+  ui.run("view = 'setup'; accessDefault = null; accessDefaultError = 'Disk error'; setupAgentRead = null; renderAccessDefault();");
+  const box = ui.get('setup-agent-read');
+  assert.equal(box.indeterminate, true); assert.equal(box.checked, false, 'unknown is never shown as on');
+  assert.match(ui.get('setup-agent-read-state').textContent, /Could not check the default for new meetings: Disk error/);
+  await ui.get('start').click();
+  assert.equal('agentRead' in starts[0], false);
+});
+
+test('the default for new meetings is changed on the Files card', async () => {
   const saves = [];
   const ui = harness((url, options) => {
     if (url === '/api/settings/agent-access-default' && options.method === 'PUT') { saves.push(JSON.parse(options.body)); return { read:saves.at(-1).read, updatedAt:'2026-12-16T12:00:00Z' }; }
-    if (url === '/api/status') return statusFixture;
-    if (url === '/api/meetings' || url === '/api/projects') return [];
-    if (url === '/api/permissions') return { screenRecording:'granted', microphone:'denied' };
-    if (url === '/api/sources') return { windows:[], microphones:[] };
     throw new Error(url);
   });
-  const html = fs.readFileSync(path.join(__dirname, '../web/recorder.html'), 'utf8');
-  const setup = /<section id="setup"[\s\S]*?<section id="project-view"/.exec(html)[0], card = /<section class="card agent-access-card">[\s\S]*?<\/section>/.exec(html)[0];
-  for (const [part, id] of [[setup, 'setup-agent-default'], [card, 'agent-access-default']]) assert.match(part, new RegExp(`<input id="${id}" type="checkbox"[^>]*> New meetings can be read by Claude Code and Codex through MinuteShelf</label>`));
-  assert.match(card, /cannot add prepared context/, 'the card says what turning access off also blocks');
-  await ui.run('newMeeting()');
-  const box = ui.get('setup-agent-default');
-  assert.equal(box.checked, true); assert.equal(box.disabled, false);
-  box.checked = false; await box.onchange();
+  await ui.run('loadAccessDefault()');
+  const box = ui.get('agent-access-default');
+  assert.equal(box.checked, true); box.checked = false; await box.onchange();
   assert.deepEqual(saves, [{ read:false }]);
-  assert.equal(box.checked, false); assert.equal(ui.get('agent-access-default').checked, false, 'both places show the one setting');
   assert.match(ui.get('message').textContent, /New meetings will not be readable by Claude Code and Codex/);
-});
-
-test('an access default that cannot be read is shown as unknown, never as on', async () => {
-  const ui = harness((url) => {
-    if (url === '/api/status') return statusFixture;
-    if (url === '/api/meetings' || url === '/api/projects') return [];
-    if (url === '/api/permissions') return { screenRecording:'granted', microphone:'denied' };
-    if (url === '/api/sources') return { windows:[], microphones:[] };
-    throw new Error(url);
-  }, { agentDefault:() => ({ httpStatus:500, error:'Disk error' }) });
-  await ui.run('newMeeting()');
-  const box = ui.get('setup-agent-default');
-  assert.equal(box.checked, false); assert.equal(box.indeterminate, true); assert.equal(box.disabled, true);
-  assert.match(ui.get('setup-agent-default-state').textContent, /Could not check this setting: Disk error/);
 });
 
 test('agent access loads on its own: a failed file list does not hide it, and it is unknown until confirmed', async () => {
