@@ -262,14 +262,20 @@ struct SpeechChunk: Decodable {
     let endMs: Double
     let timeline: [SpeechTimeMap]?
 
+    /// Session time just after the last sample: the end of the last time-map entry. `endMs` is start plus duration,
+    /// which differs from it by the small offsets the media step tolerates where it joins spans.
+    var mappedEndMs: Double {
+        guard let last = timeline?.last else { return endMs }
+        return last.sessionStartMs + Double(last.frames) * 1000 / Double(Speech.sampleRate)
+    }
     /// Session time of a derived frame index. Uses the chunk's own time map when present (each entry is a
-    /// contiguous run of samples), else the chunk start. Always inside [startMs, endMs].
+    /// contiguous run of samples), else the chunk start. Always inside [startMs, mappedEndMs].
     func sessionMs(frame: Int) -> Double {
         var value = startMs + Double(frame) * 1000 / Double(Speech.sampleRate)
         if let map = timeline?.last(where: { $0.derivedStartFrame <= frame }) {
             value = map.sessionStartMs + Double(frame - map.derivedStartFrame) * 1000 / Double(Speech.sampleRate)
         }
-        return min(endMs, max(startMs, value))
+        return min(mappedEndMs, max(startMs, value))
     }
 }
 
@@ -321,7 +327,7 @@ struct SpeechWindowPlanner {
 
     mutating func append(index: Int, chunk: SpeechChunk, samples: [Int16]) -> [SpeechWindow] {
         var released: [SpeechWindow] = []
-        if let last = parts.last, abs(chunk.startMs - last.chunk.endMs) > 2 { released = finish() }
+        if let last = parts.last, abs(chunk.startMs - last.chunk.mappedEndMs) > 2 { released = finish() }
         parts.append((index, chunk, pending.count, samples.count)); pending += samples
         return released + release(keeping: 17 * Speech.sampleRate)
     }

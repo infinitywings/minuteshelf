@@ -34,6 +34,13 @@ try {
   const result = await prepareMedia({ meetingRoot: archives.dir(meeting.id), runDirectory, plan, bookmarks: [1, 4.5] });
   assert(result.frames.length >= 2, 'Expected bookmark frames');
   assert.deepEqual([...new Set(result.audio.map(item => item.source))].sort(), ['microphone', 'system'], 'Expected both audio sources');
+  // The time map has one entry per continuous run of source samples, not one per converted buffer, and covers the chunk.
+  for (const chunk of result.audio) {
+    const spans = plan.audio.filter(part => part.source === chunk.source).reduce((n, part) => n + part.spans.length, 0);
+    assert(chunk.timeline.length <= spans, `${chunk.path}: ${chunk.timeline.length} time-map entries for ${spans} source spans`);
+    assert.equal(chunk.timeline.reduce((n, entry) => n + entry.frames, 0), chunk.frames, `${chunk.path}: the time map covers every frame`);
+    assert(chunk.timeline.every((entry, i) => entry.derivedStartFrame === (i ? chunk.timeline[i - 1].derivedStartFrame + chunk.timeline[i - 1].frames : 0)), `${chunk.path}: entries are contiguous`);
+  }
   assert(result.frames.some(frame => frame.bookmark && Math.abs(frame.sourceMs - 1000) < 250));
   assert(result.frames.some(frame => frame.bookmark && Math.abs(frame.sourceMs - 4500) < 250));
   for (const frame of result.frames) {

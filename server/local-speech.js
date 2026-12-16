@@ -112,8 +112,11 @@ async function transcribe({ config, audio, runDirectory, signal, dataDirectory, 
     throw failure(`The speech model did not run on the Neural Engine on this Mac (self-test: ${Number(step.medianMs).toFixed(0)} ms per step, process CPU ${Number(step.processCPUToWall).toFixed(2)} of wall time). Choose another speech provider in Analysis settings.`);
   }
   const requestFile = path.join(runDirectory, 'asr-request.json');
+  // Only what the helper decodes (SpeechChunk, SpeechTimeMap): it refuses a request above 16 MB.
+  const chunks = audio.map(({ path: file, source, startMs, endMs, timeline }) => ({ path: file, source, startMs, endMs,
+    ...(Array.isArray(timeline) ? { timeline: timeline.map(({ derivedStartFrame, frames, sessionStartMs }) => ({ derivedStartFrame, frames, sessionStartMs })) } : {}) }));
   atomicWrite(requestFile, JSON.stringify({ provider: PROVIDER, model: lock.repository, modelPath: modelPath(dataDirectory, lock), revision: lock.revision,
-    runDirectory, audio, attemptID: crypto.randomUUID(), ...(glossary.length ? { glossary } : {}) }));
+    runDirectory, audio: chunks, attemptID: crypto.randomUUID(), ...(glossary.length ? { glossary } : {}) }));
   fs.rmSync(path.join(runDirectory, 'local-transcript.json'), { force: true });
   await run('/usr/bin/sandbox-exec', ['-p', SANDBOX, binary, 'transcribe', '--request', requestFile],
     { signal, cwd: runDirectory, env: environment, timeout: 24 * 60 * 60 * 1000 });

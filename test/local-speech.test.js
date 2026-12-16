@@ -69,7 +69,10 @@ test('transcribeLocal dispatches to the helper with the Python worker request an
   assert.deepEqual(Object.keys(request).sort(), ['attemptID', 'audio', 'model', 'modelPath', 'provider', 'revision', 'runDirectory']);
   assert.equal(request.provider, 'local-qwen-ane'); assert.equal(request.model, realLock.repository); assert.equal(request.revision, realLock.revision);
   assert.equal(request.modelPath, path.join(data, 'connections', 'local-speech', 'models', 'qwen3-asr-1.7b-coreml-ane', realLock.revision));
-  assert.equal(request.runDirectory, output); assert.deepEqual(request.audio, audio); assert.match(request.attemptID, /^[0-9a-f-]{36}$/);
+  assert.equal(request.runDirectory, output); assert.match(request.attemptID, /^[0-9a-f-]{36}$/);
+  // Only the fields the helper decodes: a long meeting's time map must stay far below its 16 MB request limit.
+  assert.deepEqual(request.audio, audio.map(({ path, source, startMs, endMs, timeline }) => ({ path, source, startMs, endMs,
+    timeline: timeline.map(({ derivedStartFrame, frames, sessionStartMs }) => ({ derivedStartFrame, frames, sessionStartMs })) })));
   assert.equal(result.segments.length, 2); assert.equal(result.segments[0].startMs, 1000); assert.equal(result.segments[1].reviewRequired, true);
   assert.equal(result.selfTest.verdict, 'neural-engine');
   const calls = helper.calls();

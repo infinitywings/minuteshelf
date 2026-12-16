@@ -101,6 +101,24 @@ import Foundation
             let windows = planner.append(index: 0, chunk: first, samples: aSpeech) + planner.append(index: 1, chunk: second, samples: bSpeech) + planner.finish()
             try check(windows.count == expected, "a \(gap) ms gap gives \(expected) window(s)")
         }
+
+        // Continuity follows the mapped clock, not the nominal duration. The media step joins spans up to 2 ms apart into one
+        // chunk, so three joins can move a chunk's last sample 3.8 ms from start + samples / 16 kHz.
+        func drifting(_ index: Int, startMs: Double, step: Double) -> SpeechChunk {
+            SpeechChunk(path: "audio/microphone-\(index).wav", source: "microphone", startMs: startMs, endMs: startMs + 6000,
+                        timeline: (0..<3).map { SpeechTimeMap(derivedStartFrame: $0 * 32000, frames: 32000, sessionStartMs: startMs + Double($0) * (2000 + step)) })
+        }
+        for (step, nextStartMs, expected, what) in [(1.9, 6003.8, 1, "continuous audio after a late-drifting chunk stays one stream"),
+                                                    (-1.9, 6000.5, 2, "a 4.3 ms gap after an early-drifting chunk ends the stream")] {
+            var planner = SpeechWindowPlanner()
+            aSpeech = speech(6); bSpeech = speech(6)
+            let first = drifting(0, startMs: 0, step: step), second = microphone(1, startMs: nextStartMs, frames: bSpeech.count)
+            let windows = planner.append(index: 0, chunk: first, samples: aSpeech) + planner.append(index: 1, chunk: second, samples: bSpeech) + planner.finish()
+            try check(windows.count == expected, "\(what): \(windows.count) window(s)")
+            if expected == 2 { try check(abs(windows[0].endMs - 5996.2) < 0.001, "the stream ends at the chunk's last mapped sample, not its nominal end: \(windows[0].endMs)") }
+        }
+        let late = drifting(0, startMs: 0, step: 1.9)
+        try check(abs(late.sessionMs(frame: 96000) - 6003.8) < 0.001, "the end of a late-drifting chunk keeps its mapped time instead of the nominal 6000 ms")
     }
 
     /// A decode that produces `tokens` then ends, as the engine's does: it fails at token index `failAt`, and stops at `limit`.
@@ -217,7 +235,7 @@ import Foundation
                                  timeline: [SpeechTimeMap(derivedStartFrame: 0, frames: 160000, sessionStartMs: 1000), SpeechTimeMap(derivedStartFrame: 160000, frames: 160008, sessionStartMs: 11000.5)])
         try check(mapped.sessionMs(frame: 16000) == 2000, "frames map from the first entry")
         try check(mapped.sessionMs(frame: 160000) == 11000.5 && mapped.sessionMs(frame: 176000) == 12000.5, "a later entry carries its own offset")
-        try check(mapped.sessionMs(frame: 10_000_000) == 21000.5, "times never pass the chunk end")
+        try check(mapped.sessionMs(frame: 10_000_000) == 21001, "times never pass the chunk's last mapped sample (11000.5 ms + 160008 frames)")
         let plain = SpeechChunk(path: "a.wav", source: "microphone", startMs: 5000, endMs: 35000, timeline: nil)
         var single = SpeechWindowPlanner()
         let windows = single.append(index: 2, chunk: plain, samples: quiet) + single.finish()
