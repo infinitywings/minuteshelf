@@ -282,7 +282,7 @@ test('evidence lead-in stops at an audio gap and refuses a missing source', asyn
   assert.equal(ui.get('meeting-audio').currentTime, 10); assert.equal(Number(ui.get('timeline').value), 10);
   await assert.rejects(ui.run("jumpToSource({source:'system',startMs:7000})"), /audio gap/);
   sourceEvidenceMeeting(ui, { microphone:false });
-  await assert.rejects(ui.run("jumpToSource({source:'microphone',startMs:11000})"), /Other sources were not substituted/);
+  await assert.rejects(ui.run("jumpToSource({source:'microphone',startMs:11000})"), /No saved microphone audio covers this time/);
   assert.equal(ui.get('meeting-audio').playCount, 0);
 });
 
@@ -2514,3 +2514,25 @@ test('the video gap text is readable on the media surface in light, dark and inc
   const contrast = (a, b) => { const [x, y] = [luminance(a), luminance(b)].sort((p, q) => q - p); return (x + 0.05) / (y + 0.05); };
   for (const text of values(color)) for (const surface of values('--media-surface')) assert.ok(contrast(text, surface) >= 7, `${text} on ${surface} is ${contrast(text, surface).toFixed(2)}:1`);
 });
+
+// ui 72: internal ids and developer caveats stay out of the page's own text.
+test('the page words recording events, files and errors for the operator, not in internal terms', async () => {
+  const html = fs.readFileSync(path.join(__dirname, '../web/recorder.html'), 'utf8');
+  const js = ['recorder.js', 'analysis.js'].map(name => fs.readFileSync(path.join(__dirname, '../web', name), 'utf8')).join('\n');
+  for (const phrase of [/Restart the local service/, /Uncommitted tail/, /tail file/, /Long-session reliability/, /No sample offset was invented/, /Other sources were not substituted/,
+    /Download manifest/, /text, startMs, endMs/, /HTTP \$\{/, /The recorder helper is missing/, /Originals preserved/])
+    assert.doesNotMatch(html + js, phrase);
+  const ui = harness(), value = meeting('A');
+  value.manifest.gaps = [{ event:'gap', source:'microphone', reason:'callback-silence', detail:'callback-silence', pts:{ seconds:1 } },
+    { event:'warning', reason:'commit-backlog', pts:{ seconds:2 } }, { event:'gap', source:'video', reason:'some-new-code', pts:{ seconds:3 } }];
+  value.manifest.interruptedTail = ['video-3.mp4.partial']; value.manifest.status = 'mystery-state';
+  ui.load(value);
+  const rows = ui.get('gaps').children.map(row => row.textContent);
+  assert.match(rows[0], /^00:01 · Media gap · Microphone · The source stopped sending audio$/);
+  assert.match(rows[1], /^00:02 · Warning · Saving fell behind$/);
+  assert.match(rows[2], /^00:03 · Media gap · Picture$/, 'an unknown code is left out, not shown raw');
+  assert.equal(rows[3], 'Unfinished recording segment: video-3.mp4.partial. Recovery keeps the original file.');
+  assert.equal(ui.get('state').textContent, 'Status unavailable');
+  ui.load(meeting('B')); assert.equal(ui.get('gaps').textContent, 'No recording issues were reported.');
+});
+

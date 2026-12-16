@@ -1,6 +1,7 @@
 'use strict';
 const $ = id => document.getElementById(id);
 const stateNames = { starting:'Starting', recording:'Recording', paused:'Paused', finalizing:'Saving', recorded:'Saved', partial:'Partially saved · Gaps detected', failed:'Recording failed', unavailable:'Archive unavailable' };
+const stateName = status => stateNames[status] || 'Status unavailable';
 let current = null, selected = null, previewID = null, connected = false, notesDirty = false;
 let captureSources = { windows:[], displays:[] }, sourceListRevision = 0, previewRequestRevision = 0, sourcesLoaded = false;
 let localProjects = [], meetingCatalog = [], deletedMeetings = [], lastProjectId = null, projectViewId = null, view = 'home', firstRefresh = true;
@@ -74,6 +75,7 @@ function publishDesktopState(force = false) {
 function enableNativeShell() {
   if (!window.webkit?.messageHandlers?.meetingArchiveState?.postMessage) return false;
   nativeShell = true; document.body.classList.toggle('native-shell', true);
+  $('auth-hint').textContent = 'MinuteShelf could not connect to its recording service. Quit and reopen MinuteShelf.';
   closeSettings(false); publishDesktopState(true); return true;
 }
 // `tab` lets a page control open a specific Settings tab; ⌘, sends none and
@@ -224,10 +226,10 @@ function updateNavigationCurrent() {
 function focusHeading() { if (!$('settings-dialog').open) $('heading').focus({ preventScroll:true }); }
 async function api(url, options = {}) {
   const response = await fetch(url, { ...options, headers: { 'Content-Type':'application/json', ...options.headers } });
-  const data = await response.json();
+  const data = await response.json().catch(() => ({}));
   if (!response.ok) {
     if (response.status === 401) { connected = false; $('auth').hidden = false; $('connection').textContent = 'Not connected'; }
-    throw Object.assign(new Error(data.error || `HTTP ${response.status}`), { status:response.status });
+    throw Object.assign(new Error(data.error || `MinuteShelf could not complete this request (error ${response.status}).`), { status:response.status });
   }
   return data;
 }
@@ -344,7 +346,7 @@ function renderPermissions() {
   for (const id of ['permissions-refresh','permission-screen-request','permission-microphone-request','permission-screen-settings','permission-microphone-settings']) $(id).disabled = !!permissionTask;
   $('permission-hint').textContent = permissionTask ? 'Checking permissions. Respond to any macOS permission dialog.'
     : permissionState && (!screenGranted || ($('mic').checked && !micGranted))
-      ? 'Access is not yet allowed. Enable it in System Settings, then check again. Restart the local service if macOS asks. Accessibility permission is not required.'
+      ? 'Access is not yet allowed. Enable it in System Settings, then check again. Restart MinuteShelf if macOS asks. Accessibility permission is not required.'
       : 'Screen and system audio access is requested when choosing a recording source. Microphone access is requested when enabled. Accessibility permission is not required.';
   renderSettingsPermissions(); setStart(); publishDesktopState();
 }
@@ -565,13 +567,13 @@ async function refresh() {
   $('connection').classList.toggle('recording', status.active.length > 0);
   $('storage').textContent = `${(status.freeBytes / 1e9).toFixed(1)} GB free`;
   $('storage').title = status.archivePath; archiveRoot = status.archivePath; $('settings-archive-path').textContent = archiveRoot;
-  if (!status.nativeBuilt) showMessage(nativeShell ? 'The recorder helper is missing. Reinstall MinuteShelf.' : 'The recorder helper is not built. Run npm run build:native in the project folder.');
+  if (!status.nativeBuilt) showMessage(nativeShell ? 'A required recording component is missing. Reinstall MinuteShelf.' : 'The recorder helper is not built. Run npm run build:native in the project folder.');
   updateList('meetings', meetings.map(m => [m.id, m.title, m.createdAt, m.status]), root => {
     root.replaceChildren();
     for (const m of meetings) {
       const button = document.createElement('button'); button.dataset.focusKey = m.id;
       const title = document.createElement('strong'); title.textContent = m.title;
-      const info = document.createElement('small'); info.textContent = `${new Date(m.createdAt).toLocaleDateString('en-US')} · ${stateNames[m.status] || m.status}`;
+      const info = document.createElement('small'); info.textContent = `${new Date(m.createdAt).toLocaleDateString('en-US')} · ${stateName(m.status)}`;
       button.append(title, info); button.onclick = run(() => openMeeting(m.id)); root.append(button);
     }
   }, 'all-meetings');
@@ -630,7 +632,7 @@ function renderLibrary() {
       const copy = document.createElement('div'); copy.className = 'library-copy';
       const title = document.createElement('strong'); title.textContent = m.title;
       const info = document.createElement('small'), project = localProjects.find(p => p.id === m.projectId);
-      info.textContent = `${new Date(m.createdAt).toLocaleDateString('en-US')} · ${seconds(m.durationSeconds)}${project ? ` · ${project.name}` : ''} · ${stateNames[m.status] || m.status}`;
+      info.textContent = `${new Date(m.createdAt).toLocaleDateString('en-US')} · ${seconds(m.durationSeconds)}${project ? ` · ${project.name}` : ''} · ${stateName(m.status)}`;
       const note = document.createElement('p'); note.textContent = m.archiveError?.message || m.notesPreview || 'Open this meeting to add notes or organize materials';
       const arrow = document.createElement('span'); arrow.className = 'library-arrow'; arrow.textContent = '↗'; arrow.setAttribute('aria-hidden','true');
       copy.append(title, info, note); button.append(glyph, copy, arrow); button.onclick = run(() => openMeeting(m.id)); root.append(button);
@@ -801,6 +803,10 @@ function sourceCoverage(m) {
   const notes = [...(pausedSeconds >= 1 ? [`Paused by you for ${clockText(pausedSeconds)}`] : []), ...(micOffSeconds >= 1 ? [`Microphone off by you for ${clockText(micOffSeconds)}`] : [])];
   return { sources, notes };
 }
+// The recorder's event codes, in words.
+const eventReasons = { 'native-interrupted':'The recorder was interrupted', 'callback-silence':'The source stopped sending audio', 'frame-unavailable':'The window stopped sending a picture',
+  'frame-available':'The picture returned', 'commit-backlog':'Saving fell behind', 'encoder-backpressure':'The video encoder fell behind', 'audio-PTS-discontinuity':'Audio gap',
+  'audio-format-epoch':'The audio format changed', 'stream-stopped':'Capture stopped', 'stream-restarted':'Capture restarted', 'stop-timeout':'Saving took too long' };
 function renderMeeting(value, initial) {
   const audioKey = manifest => JSON.stringify([manifest?.durationSeconds, manifest?.timeline?.originPTS,
     [...(manifest?.segments || []), ...(manifest?.recovered || [])].filter(s => ['system','microphone'].includes(s.kind)).map(s => [s.file,s.frames,s.startPTS,s.endPTS,s.recovered])]);
@@ -853,12 +859,17 @@ function renderMeeting(value, initial) {
   for (const e of m.gaps || []) {
     const row = document.createElement('div'); row.className = 'event';
     const labels = { mic:'Microphone recording changed', pause:'Recording paused', resume:'Recording resumed', error:'Recording error', gap:'Media gap', 'gap-end':'Picture restored', warning:'Warning', 'frame-state':'Picture unavailable' };
-    const label = e.event === 'gap-end' && ['microphone', 'system'].includes(e.source) ? 'Audio restored' : labels[e.event] || e.event;
-    row.textContent = `${Number.isFinite(e.pts?.seconds) && e.pts.seconds >= origin() ? seconds(e.pts.seconds - origin()) : 'Time unknown'} · ${label} ${e.enabled === undefined ? '' : (e.enabled ? 'On' : 'Off')} ${e.reason || e.detail || ''}`;
+    const label = e.event === 'gap-end' && ['microphone', 'system'].includes(e.source) ? 'Audio restored' : labels[e.event] || 'Recording event';
+    const source = { microphone:'Microphone', system:'System audio', video:'Picture' }[e.source];
+    // A known code becomes words; free text from the recorder is shown as
+    // it is; an unknown code is left out.
+    const cause = eventReasons[e.reason] || eventReasons[e.detail] || (e.detail && !/^[a-z]+(-[a-zA-Z]+)+$/.test(e.detail) ? e.detail : '');
+    row.textContent = [Number.isFinite(e.pts?.seconds) && e.pts.seconds >= origin() ? seconds(e.pts.seconds - origin()) : 'Time unknown', label,
+      ...(e.enabled === undefined ? [] : [e.enabled ? 'On' : 'Off']), ...(source && label !== 'Audio restored' && label !== 'Picture restored' ? [source] : []), ...(cause ? [cause] : [])].join(' · ');
     root.append(row);
   }
-  for (const file of m.interruptedTail || []) { const row = document.createElement('div'); row.className='event'; row.textContent=`Uncommitted tail: ${file}. Recovery preserves the originals.`; root.append(row); }
-  if (!m.gaps.length && !m.interruptedTail.length) root.textContent = 'No issues logged so far. Long-session reliability still requires validation.';
+  for (const file of m.interruptedTail || []) { const row = document.createElement('div'); row.className='event'; row.textContent=`Unfinished recording segment: ${file}. Recovery keeps the original file.`; root.append(row); }
+  if (!m.gaps.length && !m.interruptedTail.length) root.textContent = 'No recording issues were reported.';
   });
   updateList('bookmarks', [m.id, m.bookmarks, origin()], root => {
     root.replaceChildren();
@@ -892,7 +903,7 @@ function renderRecordingCommand() {
   const m = current?.manifest; if (!m) return;
   const pending = recordingCommandInFlight?.id === m.id ? recordingCommandInFlight.action : null;
   for (const id of ['stop', 'pause', 'mic-toggle']) $(id).disabled = !!pending;
-  $('state').textContent = pending === 'stop' && ['recording','paused'].includes(m.status) ? 'Stop requested…' : stateNames[m.status] || m.status;
+  $('state').textContent = pending === 'stop' && ['recording','paused'].includes(m.status) ? 'Stop requested…' : stateName(m.status);
 }
 function hasMeetingAudio() { return clipIndex().hasAudio; }
 function resetMeetingAudio() {
@@ -1178,7 +1189,7 @@ async function jumpToSource(evidence) {
   let time = Math.max(origin(), originalTime - 2), audioClip;
   if (source) {
     audioClip = [...current.manifest.segments, ...(current.manifest.recovered || [])].find(clip => clip.kind === source && clip.startPTS?.seconds <= originalTime && clip.endPTS?.seconds > originalTime);
-    if (!audioClip || !Number.isFinite(audioClip.sampleRate) || audioClip.sampleRate <= 0) throw new Error(`No saved ${source === 'microphone' ? 'microphone' : 'system'} audio covers this evidence time. Other sources were not substituted.`);
+    if (!audioClip || !Number.isFinite(audioClip.sampleRate) || audioClip.sampleRate <= 0) throw new Error(`No saved ${source === 'microphone' ? 'microphone' : 'system'} audio covers this time, so this passage cannot be played.`);
     const key = `${id}/${audioClip.file}`;
     if (!audioIndexes.has(key)) {
       const request = api(`/api/meetings/${id}/index/${audioClip.file}`).catch(error => { if (audioIndexes.get(key) === request) audioIndexes.delete(key); throw error; });
@@ -1193,7 +1204,7 @@ async function jumpToSource(evidence) {
     const mapped = records.filter(record => Number.isFinite(record.pts?.seconds) && Number.isSafeInteger(record.frameOffset) && record.frameOffset >= 0 && Number.isSafeInteger(record.frames) && record.frames > 0)
       .map(record => ({ ...record, end: record.pts.seconds + record.frames / audioClip.sampleRate })).sort((a, b) => a.pts.seconds - b.pts.seconds);
     const index = mapped.findIndex(record => record.pts.seconds <= originalTime && record.end > originalTime);
-    if (index < 0) throw new Error('This evidence falls in an audio gap. No sample offset was invented.');
+    if (index < 0) throw new Error('This passage falls in an audio gap. Choose another time.');
     // A lead-in may cross ordinary sample buffers, but never a time/sample gap.
     let first = index;
     while (first > 0 && mapped[first].pts.seconds > time && Math.abs(mapped[first - 1].end - mapped[first].pts.seconds) <= 0.002
@@ -1526,7 +1537,7 @@ function renderProjectTimeline(data) {
     for (const m of [...data.meetings].reverse()) {
       const row = document.createElement('article'); row.className = 'project-meeting';
       const button = document.createElement('button'); button.dataset.focusKey = m.id; button.textContent = m.title; button.onclick = run(() => openMeeting(m.id));
-      const info = document.createElement('p'); info.className = 'hint'; info.textContent = `${new Date(m.createdAt).toLocaleString('en-US')} · ${stateNames[m.status] || m.status} · ${seconds(m.durationSeconds)}`;
+      const info = document.createElement('p'); info.className = 'hint'; info.textContent = `${new Date(m.createdAt).toLocaleString('en-US')} · ${stateName(m.status)} · ${seconds(m.durationSeconds)}`;
       const notes = document.createElement('div'); notes.className = 'history-note'; notes.textContent = m.notes || 'No saved notes';
       row.append(button, info, notes); root.append(row);
     }
@@ -1641,7 +1652,7 @@ $('bookmark').onclick = run(async () => {
   if (selected === id && $('bookmark-text').value === text) $('bookmark-text').value = '';
   await refresh();
 });
-$('recover').onclick = run(async () => { const result = await post(`/api/meetings/${selected}/recover`); showMessage(`Recovered ${countLabel(result.filter(r=>r.recovered).length, 'tail file')}; ${result.filter(r=>r.status==='unrecoverable').length} still unrecoverable. Originals preserved.`, 'info'); await refresh(); });
+$('recover').onclick = run(async () => { const result = await post(`/api/meetings/${selected}/recover`); showMessage(`Recovered ${countLabel(result.filter(r=>r.recovered).length, 'unfinished segment')}; ${result.filter(r=>r.status==='unrecoverable').length} could not be recovered. The original files are kept.`, 'info'); await refresh(); });
 $('notes').oninput = () => { if (meetingLoading || meetingMutationInFlight || !notesMeetingId) return; sizeNotes(); notesDirty = true; notesRevision++; $('notes-state').textContent = 'Unsaved'; clearTimeout(notesTimer); notesTimer = setTimeout(() => saveNotes().catch(error => showMessage(error.message)), 900); publishDesktopState(); };
 $('notes').onblur = () => { if (notesDirty) saveNotes().catch(error => showMessage(error.message)); };
 $('message-dismiss').onclick = () => { dismissedPollingError = $('message').textContent; showMessage(''); };

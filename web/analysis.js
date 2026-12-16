@@ -12,7 +12,17 @@
     status: { queued: 'Queued', processing: 'Running', ready: 'Ready', paused: 'Paused', failed: 'Failed', interrupted: 'Interrupted' },
     audioSource: { microphone: 'Microphone', system: 'System audio' }
   };
-  const nameOf = (kind, id) => displayNames[kind][id] || id;
+  const unknownNames = { provider: 'Unknown provider', stage: 'Processing', status: 'Status unavailable', audioSource: 'Audio' };
+  const nameOf = (kind, id) => displayNames[kind][id] || unknownNames[kind];
+  // Evidence in words; its reference id, which the summary cites, stays last.
+  const timingNames = { 'whole-meeting-import': 'Time unknown', 'ASR-estimated': 'Approximate time', 'asr-estimate': 'Approximate time', 'chunk-boundary': 'Approximate time', 'pause-window': 'Approximate time' };
+  function evidenceLabel(item) {
+    const kind = item.kind === 'transcript' ? 'Transcript' : item.kind === 'visual' ? 'Screen' : item.kind === 'user-note' ? 'My notes' : item.kind === 'background' ? (item.provenance?.contextPack ? 'Prepared background' : 'Background document') : 'Evidence';
+    const source = item.kind === 'transcript' ? { microphone: 'Microphone', system: 'System audio', imported: 'Pasted transcript' }[item.source] : '';
+    const timing = timingNames[item.timingAccuracy];
+    const span = item.kind === 'transcript' && timing !== 'Time unknown' && Number.isFinite(item.startMs) && Number.isFinite(item.endMs) ? `${seconds(item.startMs / 1000)}–${seconds(item.endMs / 1000)}` : '';
+    return [kind, source, span, timing, item.id].filter(Boolean).join(' · ');
+  }
   const agentNames = { 'claude-code': 'Claude Code', codex: 'Codex' };
   const when = iso => { const date = new Date(iso); return iso && !Number.isNaN(date.getTime()) ? date.toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : ''; };
   // One line per kind of content a remote provider receives, from the
@@ -106,7 +116,7 @@
     }, 'analysis-start');
   }
   function evidenceButton(evidence) {
-    const button = text('button', (evidence.kind === 'visual' ? `View screen · ${seconds(evidence.sourceMs / 1000)}` : Number.isFinite(evidence.startMs) ? `Jump to source · ${seconds(evidence.startMs / 1000)}` : `Source ${evidence.id}`) + (evidence.reviewRequired ? ' · needs review' : ''), 'evidence-ref');
+    const button = text('button', (evidence.kind === 'visual' ? `View screen · ${seconds(evidence.sourceMs / 1000)}` : Number.isFinite(evidence.startMs) ? `Jump to source · ${seconds(evidence.startMs / 1000)}` : 'Show source') + (evidence.reviewRequired ? ' · needs review' : ''), 'evidence-ref');
     button.onclick = guarded(async () => {
       const id = meetingId, revision = generation;
       const target = document.getElementById(`evidence-${evidence.id}`);
@@ -142,7 +152,7 @@
     $('analysis-evidence').replaceChildren();
     for (const item of evidence.values()) {
       const row = document.createElement('article'); row.id = `evidence-${item.id}`; row.className = 'evidence-item';
-      row.append(text('strong', `${item.id} · ${item.kind}${item.source ? ` · ${item.source}` : ''}${item.timingAccuracy ? ` · ${item.timingAccuracy}` : ''}`), text('p', item.text), evidenceButton(item));
+      row.append(text('strong', evidenceLabel(item)), text('p', item.text), evidenceButton(item));
       if (item.reviewRequired) row.append(text('p', `Needs review: ${item.reviewReason || 'Check the original audio.'}`, 'evidence-flag'));
       if (item.framePath) { const img = document.createElement('img'); img.src = artifactURL(meetingId, item.framePath, true); img.alt = item.title || 'Selected meeting frame'; img.loading = 'lazy'; row.append(img); }
       if (item.provenance?.path) row.append(artifactLink(meetingId, item.provenance.path, 'Open context document'));

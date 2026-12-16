@@ -23,7 +23,7 @@
 <main>
   <header><div><span class="eyebrow" id="page-kicker">Your meeting space</span><h1 id="heading" tabindex="-1">All meetings</h1></div><span id="connection" class="badge" role="status">Not connected</span></header>
   <div id="message-bar" hidden><p id="message" role="alert"></p><button id="message-dismiss" class="quiet" type="button">Dismiss</button></div>
-  <section id="auth" class="card" hidden><h2>Connect to the local service</h2><p class="hint">Open the access link shown in the terminal, or enter an access token.</p><form id="auth-form"><label>Access token<input id="token" type="password" autocomplete="off" required></label><button class="primary">Connect</button></form></section>
+  <section id="auth" class="card" hidden><h2>Connect to the local service</h2><p id="auth-hint" class="hint">Open the access link shown in the terminal, or enter an access token.</p><form id="auth-form"><label>Access token<input id="token" type="password" autocomplete="off" required></label><button class="primary">Connect</button></form></section>
   <section id="home">
     <div class="library-toolbar"><p id="library-count" class="hint">Your meeting notes, recordings, and documents, together.</p><input id="meeting-search" type="search" aria-label="Search meetings" placeholder="Search titles or notes…"></div>
     <div id="library-list"></div>
@@ -87,7 +87,7 @@
         <p id="analysis-state" class="hint" role="status">Choose providers in Settings → Analysis, then analyze a saved meeting.</p>
         <p id="analysis-models" class="hint"></p>
         <div class="analysis-options"><label class="check"><input id="analysis-context" type="checkbox" checked> Include the meeting brief and attached documents</label>
-          <details id="analysis-import" hidden><summary>Imported transcript</summary><label for="analysis-transcript">Paste text or JSON segments (text, startMs, endMs)</label><textarea id="analysis-transcript" aria-describedby="analysis-transcript-limit" placeholder="Plain text receives a whole-meeting time range. JSON can preserve segment times."></textarea><p id="analysis-transcript-limit" class="hint"></p></details></div>
+          <details id="analysis-import" hidden><summary>Imported transcript</summary><label for="analysis-transcript">Paste a transcript</label><textarea id="analysis-transcript" aria-describedby="analysis-transcript-limit" placeholder="Plain text covers the whole meeting. To keep times, paste JSON segments, each with text and its start and end in milliseconds."></textarea><p id="analysis-transcript-limit" class="hint"></p></details></div>
         <div class="actions"><button id="analysis-start" class="primary">Review &amp; analyze</button></div>
         <div id="analysis-jobs"></div>
         <section id="analysis-result" hidden><div class="label-row"><h3>Generated notes</h3><a id="analysis-download">Download Markdown</a></div><p id="analysis-result-label" class="hint"></p><div id="analysis-summary"></div><details><summary>Transcript &amp; source evidence</summary><div id="analysis-evidence"></div></details></section>
@@ -104,7 +104,7 @@
         <p id="playback-audio-note" class="hint">Combined audio (microphone and system audio). Sound continues when a picture is unavailable.</p>
         <audio id="meeting-audio" preload="auto" aria-label="Combined audio"></audio>
       </section>
-      <details class="card recording-details"><summary>Recording details &amp; known gaps</summary><p id="target" class="hint"></p><div class="health"><span id="clock"></span><span id="size"></span><span id="level-mic"></span><span id="level-system"></span><span id="write-health"></span></div><div id="gaps"></div><a id="manifest">Download manifest</a></details>
+      <details class="card recording-details"><summary>Recording details &amp; known gaps</summary><p id="target" class="hint"></p><div class="health"><span id="clock"></span><span id="size"></span><span id="level-mic"></span><span id="level-system"></span><span id="write-health"></span></div><div id="gaps"></div><a id="manifest">Download recording details</a></details>
     </section>
     <section id="panel-artifacts" role="tabpanel" aria-labelledby="tab-artifacts" hidden>
       <section class="folder-banner"><div class="folder-mark" aria-hidden="true">▱</div><div><h2>Meeting files</h2><p>Audio, picture, context, and generated content in one place.</p></div><button id="open-folder">Open in Finder ↗</button></section>

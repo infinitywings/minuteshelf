@@ -303,3 +303,24 @@ test('passages the transcriber flagged for review are marked where the result is
   const cite = ui.all(ui.get('analysis-summary')).find(node => node.tagName === 'button');
   assert.match(cite.textContent, /needs review$/);
 });
+
+// ui 72: evidence rows name what they are in words; the reference id, which
+// the downloaded summary cites, stays at the end. Unknown ids are never shown raw.
+test('evidence rows and unknown values are labelled in words', async () => {
+  const ready = job({ status: 'mystery' });
+  const ui = harness(({ url }) => url.endsWith('/run-A') ? { job: ready, summary: null, evidence: [
+    { id: 't000001', kind: 'transcript', text: 'Hello', source: 'system', startMs: 5000, endMs: 8000, timingAccuracy: 'chunk-boundary' },
+    { id: 't000002', kind: 'transcript', text: 'Pasted', source: 'imported', startMs: 0, endMs: 60000, timingAccuracy: 'whole-meeting-import' },
+    { id: 'n000001', kind: 'user-note', text: 'My note', startMs: null, endMs: null },
+    { id: 'b000001', kind: 'background', text: 'Brief', provenance: { contextPack: true } },
+    { id: 'b000002', kind: 'background', text: 'Paper', provenance: { path: 'documents/x/paper.pdf' } }] }
+    : state({ jobs: [ready], settings: { tasks: { transcription: { provider: 'future-asr', model: '' }, vision: { provider: 'disabled', model: '' }, summary: { provider: 'disabled', model: '' } } } }));
+  await ui.open('A');
+  const heads = ui.all(ui.get('analysis-evidence')).filter(node => node.tagName === 'strong').map(node => node.textContent);
+  assert.deepEqual(heads, ['Transcript · System audio · 5s–8s · Approximate time · t000001', 'Transcript · Pasted transcript · Time unknown · t000002',
+    'My notes · n000001', 'Prepared background · b000001', 'Background document · b000002']);
+  const buttons = ui.all(ui.get('analysis-evidence')).filter(node => node.tagName === 'button').map(node => node.textContent);
+  assert.equal(buttons.includes('Source n000001'), false); assert.ok(buttons.includes('Show source'));
+  assert.match(ui.get('analysis-models').textContent, /^Speech: Unknown provider/);
+  assert.match(ui.get('analysis-result-label').textContent, /Status unavailable/);
+});
