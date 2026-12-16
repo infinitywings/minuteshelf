@@ -35,7 +35,7 @@ function harness(handler = request => { if (request.method === 'GET') return sta
   const document = { createElement: tag => new Element(tag), getElementById: id => [...elements.values()].map(node => find(node, id)).find(Boolean) || null };
   const window = { open() { throw new Error('Native UI should show screen evidence inline, not launch a new window'); } };
   const request = async (method, url, body) => { const item = { method, url, ...(body === undefined ? {} : { body: JSON.parse(JSON.stringify(body)) }) }; requests.push(item); return handler(item); };
-  const context = vm.createContext({ $, document, window, console, selected: null, view: 'meeting',
+  const context = vm.createContext({ $, document, window, console, TextEncoder, selected: null, view: 'meeting',
     api: url => request('GET', url), post: (url, body) => request('POST', url, body), flushNotes,
     setInterval(fn) { intervals.push(fn); }, updateList(id, _value, render) { render(get(id)); },
     artifactURL: (id, relative) => `/artifact/${id}/${relative}`, artifactLink(id, relative, label) { const a = new Element('a'); a.href = `/artifact/${id}/${relative}`; a.textContent = label; return a; },
@@ -267,4 +267,39 @@ test('while the start request is in flight the review cannot be cancelled and sa
   started.reject(new Error('Save the API key in Settings first.')); await confirming;
   assert.equal(ui.get('analysis-review-cancel').disabled, false);
   assert.match(ui.get('analysis-review-error').textContent, /Save the API key/);
+});
+
+// A pasted transcript: the page knows the request limit and what processing
+// keeps, and says so before anything is sent.
+test('a pasted transcript too large for one request is refused before anything is sent', async () => {
+  const ui = harness(({ method }) => method === 'GET' ? state() : preview());
+  await ui.open('A'); ui.get('analysis-transcript').value = '会议'.repeat(200000); ui.get('analysis-transcript').oninput();
+  assert.match(ui.get('analysis-transcript-limit').textContent, /too long to send/);
+  await ui.get('analysis-start').click();
+  assert.equal(ui.requests.some(r => r.method === 'POST'), false);
+  assert.match(ui.get('analysis-state').textContent, /^The pasted transcript is too long to send: 1,172 KB of the 1,024 KB one request can carry\./);
+});
+
+test('plain text longer than processing keeps is named in the field and in the review', async () => {
+  const ui = harness(({ method }) => method === 'GET' ? state() : preview());
+  await ui.open('A'); ui.get('analysis-transcript').value = 'a'.repeat(20000); ui.get('analysis-transcript').oninput();
+  assert.equal(ui.get('analysis-transcript-limit').textContent, '20,000 characters. Only the first 16,000 characters of plain text are used. Paste JSON segments of at most 16,000 characters each to keep everything.');
+  await ui.get('analysis-start').click();
+  assert.match(ui.get('analysis-review-details').textContent, /Pasted transcript: 20,000 characters\. Only the first 16,000 characters of plain text are used\./);
+  ui.get('analysis-transcript').value = JSON.stringify([{ text:'short', startMs:0, endMs:1000 }]); ui.get('analysis-transcript').oninput();
+  assert.match(ui.get('analysis-transcript-limit').textContent, /^\d+ characters\.$/);
+});
+
+test('passages the transcriber flagged for review are marked where the result is read', async () => {
+  const ready = job();
+  const ui = harness(({ url }) => url.endsWith('/run-A') ? { job: ready, summary: { decisions: [{ text: 'Ship it', evidence_refs: ['t000002'] }] }, evidence: [
+    { id: 't000001', kind: 'transcript', text: 'Fine.', source: 'system', startMs: 0, endMs: 1000 },
+    { id: 't000002', kind: 'transcript', text: 'Ship it.', source: 'microphone', startMs: 1000, endMs: 2000, reviewRequired: true, reviewReason: 'The model reached its token limit in this window. Check the original audio.' }] } : state({ jobs: [ready] }));
+  await ui.open('A');
+  assert.match(ui.get('analysis-result-label').textContent, /1 passage needs review/);
+  const rows = ui.all(ui.get('analysis-evidence')).filter(node => node.className === 'evidence-item');
+  assert.doesNotMatch(rows[0].textContent, /Needs review/);
+  assert.match(rows[1].textContent, /Needs review: The model reached its token limit in this window\. Check the original audio\./);
+  const cite = ui.all(ui.get('analysis-summary')).find(node => node.tagName === 'button');
+  assert.match(cite.textContent, /needs review$/);
 });

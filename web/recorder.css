@@ -1378,3 +1378,4 @@ video {
 #no-audio-dialog, #confirm-dialog { width: min(440px, calc(100vw - 48px)); }
 #analysis-review { width: min(600px, calc(100vw - 48px)); max-height: 80vh; overflow: auto; }
 .analysis-review-text { white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; font-size: 14px; line-height: 1.5; }
+.evidence-flag { color: var(--warning); background: var(--warning-surface); border: 1px solid var(--warning-border); border-radius: 6px; padding: 4px 8px; font-size: 12px; }

@@ -35,6 +35,28 @@
   function uploadText(upload, preview) {
     return `${names[upload.task]}: ${nameOf('provider', upload.provider)}${upload.model ? ` · ${upload.model}` : ''}\n${upload.endpoint ? `Sent to ${upload.endpoint}` : 'Sent to the provider\'s managed connection'}\n${(upload.inputs || []).flatMap(input => inputLines(input, preview)).map(line => `- ${line}`).join('\n')}`;
   }
+  // What happens to a pasted transcript today: the local service accepts a
+  // request body of at most 1 MiB (server/index.js body()), and processing
+  // keeps the first 16,000 characters of each segment, so plain text, which
+  // is one segment, loses the rest (server/analysis-manager.js
+  // transcriptSegments). Both are checked here before anything is sent.
+  const REQUEST_BYTES = 1024 * 1024, SEGMENT_CHARACTERS = 16000;
+  function transcriptCheck(value) {
+    const bytes = new TextEncoder().encode(JSON.stringify({ includeContext: true, transcript: value, retryRunId: 'x'.repeat(36), reviewRevision: 'x'.repeat(130) })).length;
+    const count = `${value.length.toLocaleString('en-US')} characters.`;
+    if (bytes > REQUEST_BYTES) return { error: `The pasted transcript is too long to send: ${Math.round(bytes / 1024).toLocaleString('en-US')} KB of the 1,024 KB one request can carry. Shorten it or paste part of the meeting.`, count };
+    let segments = null;
+    try { const parsed = JSON.parse(value); segments = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.segments) ? parsed.segments : null; } catch {}
+    const cut = segments ? segments.some(segment => typeof segment?.text === 'string' && segment.text.length > SEGMENT_CHARACTERS)
+      : value.length > SEGMENT_CHARACTERS;
+    return { count, warning: !cut ? '' : segments ? 'Segments longer than 16,000 characters are cut to their first 16,000.' : 'Only the first 16,000 characters of plain text are used.' };
+  }
+  function renderTranscriptLimit() {
+    const value = $('analysis-transcript').value, check = value ? transcriptCheck(value) : null;
+    $('analysis-transcript-limit').textContent = !check ? 'Up to 1,024 KB. Plain text is used up to 16,000 characters; JSON segments up to 16,000 characters each.'
+      : check.error || `${check.count}${check.warning ? ` ${check.warning} Paste JSON segments of at most 16,000 characters each to keep everything.` : ''}`;
+  }
+  $('analysis-transcript').oninput = renderTranscriptLimit;
   const labels = { overview: 'Overview', topics: 'Topics', decisions: 'Decisions', actionItems: 'Action items', openQuestions: 'Open questions', uncertainties: 'Uncertainties' };
   const text = (tag, value, className) => { const node = document.createElement(tag); node.textContent = value; if (className) node.className = className; return node; };
   const status = message => { $('analysis-state').textContent = message; };
@@ -84,7 +106,7 @@
     }, 'analysis-start');
   }
   function evidenceButton(evidence) {
-    const button = text('button', evidence.kind === 'visual' ? `View screen · ${seconds(evidence.sourceMs / 1000)}` : Number.isFinite(evidence.startMs) ? `Jump to source · ${seconds(evidence.startMs / 1000)}` : `Source ${evidence.id}`, 'evidence-ref');
+    const button = text('button', (evidence.kind === 'visual' ? `View screen · ${seconds(evidence.sourceMs / 1000)}` : Number.isFinite(evidence.startMs) ? `Jump to source · ${seconds(evidence.startMs / 1000)}` : `Source ${evidence.id}`) + (evidence.reviewRequired ? ' · needs review' : ''), 'evidence-ref');
     button.onclick = guarded(async () => {
       const id = meetingId, revision = generation;
       const target = document.getElementById(`evidence-${evidence.id}`);
@@ -100,7 +122,8 @@
   function renderResult(result) {
     const evidence = new Map((result.evidence || []).map(item => [item.id, item]));
     $('analysis-result').hidden = !result.summary && !evidence.size;
-    $('analysis-result-label').textContent = `${new Date(result.job.createdAt).toLocaleString()} · ${nameOf('status', result.job.status)}. Check important claims against the original evidence.`;
+    const flagged = [...evidence.values()].filter(item => item.reviewRequired).length;
+    $('analysis-result-label').textContent = `${new Date(result.job.createdAt).toLocaleString()} · ${nameOf('status', result.job.status)}. ${flagged ? `${flagged} ${flagged === 1 ? 'passage needs' : 'passages need'} review: the transcriber was unsure; check them against the audio. ` : ''}Check important claims against the original evidence.`;
     $('analysis-download').hidden = result.job.status !== 'ready';
     $('analysis-download').href = artifactURL(meetingId, `outputs/${result.job.id}/summary.md`);
     $('analysis-summary').replaceChildren();
@@ -120,6 +143,7 @@
     for (const item of evidence.values()) {
       const row = document.createElement('article'); row.id = `evidence-${item.id}`; row.className = 'evidence-item';
       row.append(text('strong', `${item.id} · ${item.kind}${item.source ? ` · ${item.source}` : ''}${item.timingAccuracy ? ` · ${item.timingAccuracy}` : ''}`), text('p', item.text), evidenceButton(item));
+      if (item.reviewRequired) row.append(text('p', `Needs review: ${item.reviewReason || 'Check the original audio.'}`, 'evidence-flag'));
       if (item.framePath) { const img = document.createElement('img'); img.src = artifactURL(meetingId, item.framePath, true); img.alt = item.title || 'Selected meeting frame'; img.loading = 'lazy'; row.append(img); }
       if (item.provenance?.path) row.append(artifactLink(meetingId, item.provenance.path, 'Open context document'));
       $('analysis-evidence').append(row);
@@ -131,17 +155,19 @@
     await flushNotes();
     if (!isCurrent(id, revision)) return;
     const options = { includeContext: $('analysis-context').checked, transcript: $('analysis-transcript').value, ...(retryRunId ? { retryRunId } : {}) };
+    const pasted = options.transcript.trim() ? transcriptCheck(options.transcript) : null;
+    if (pasted?.error) throw new Error(pasted.error);
     const preview = await post(`/api/meetings/${id}/analysis-preview`, options);
     if (!isCurrent(id, revision)) return;
     if (preview.transcriptImportRequired && !retryRunId && !options.transcript.trim()) throw new Error('Paste a transcript before analyzing.');
     review = { id, revision, options: { ...options, reviewRevision: preview.reviewRevision } };
-    renderReview(preview, retryRunId);
+    review.pasted = pasted; renderReview(preview, retryRunId, pasted);
     $('analysis-review-error').textContent = '';
     if (!$('analysis-review').open) $('analysis-review').showModal();
   }
-  function renderReview(preview, retryRunId) {
+  function renderReview(preview, retryRunId, pasted) {
     const uploads = preview.uploads.length ? preview.uploads.map(upload => uploadText(upload, preview)).join('\n\n') : 'All selected analysis providers run locally. No meeting content will be sent to a cloud model.';
-    $('analysis-review-details').textContent = `${uploads}\n\nDuration: ${seconds(preview.durationSeconds)}\nAudio: ${preview.audioSources.map(source => nameOf('audioSource', source)).join(', ') || 'None'}\nSelected images: at most ${preview.maxSelectedImages}\nMeeting brief and documents: ${preview.includeContext ? 'included' : 'excluded'}\n\n${preview.limitations.join('\n')}`;
+    $('analysis-review-details').textContent = `${uploads}\n\nDuration: ${seconds(preview.durationSeconds)}\nAudio: ${preview.audioSources.map(source => nameOf('audioSource', source)).join(', ') || 'None'}\nSelected images: at most ${preview.maxSelectedImages}\nMeeting brief and documents: ${preview.includeContext ? 'included' : 'excluded'}\n\n${pasted ? `Pasted transcript: ${pasted.count}${pasted.warning ? ` ${pasted.warning}` : ''}\n` : ''}${preview.limitations.join('\n')}`;
     $('analysis-review-confirm').disabled = false; $('analysis-review-cancel').disabled = false;
     $('analysis-review-confirm').textContent = retryRunId ? 'Retry analysis' : 'Start analysis';
     $('analysis-review-confirm').onclick = guarded(confirmAnalysis);
@@ -163,7 +189,7 @@
         const { includeContext, transcript, retryRunId } = pending.options;
         const preview = await post(`/api/meetings/${pending.id}/analysis-preview`, { includeContext, transcript, ...(retryRunId ? { retryRunId } : {}) });
         if (!isCurrent(pending.id, pending.revision) || review !== pending) return;
-        review = { ...pending, options: { ...pending.options, reviewRevision: preview.reviewRevision } }; renderReview(preview, retryRunId);
+        review = { ...pending, options: { ...pending.options, reviewRevision: preview.reviewRevision } }; renderReview(preview, retryRunId, pending.pasted);
       }
       throw error;
     } finally {
@@ -177,7 +203,7 @@
   window.meetingAnalysis = {
     setAvailable(value) { available = value; },
     open(id) { meetingId = id; generation++; state = null; resultSignature = ''; runSelection = null; review = null; submitting = false;
-      $('analysis-review').close(); $('analysis-review-confirm').disabled = $('analysis-review-cancel').disabled = false; $('analysis-result').hidden = true; $('analysis-jobs').replaceChildren(); $('analysis-transcript').value = ''; poll(); }
+      $('analysis-review').close(); $('analysis-review-confirm').disabled = $('analysis-review-cancel').disabled = false; $('analysis-result').hidden = true; $('analysis-jobs').replaceChildren(); $('analysis-transcript').value = ''; renderTranscriptLimit(); poll(); }
   };
   setInterval(poll, 2000);
 })();
