@@ -317,6 +317,34 @@ test('access off returns only the ID and the fact that access is off, in every t
   assert.equal(data(await server.call('get_meeting', { meeting_id: ID.planning })).agentAccess, 'on', 'read: true is readable');
 });
 
+test('a readable meeting cannot show a switched-off meeting through links inside the data folder', async t => {
+  const context = fixture(t), meetings = path.join(context.root, 'meetings'), hidden = path.join(meetings, ID.hidden);
+  const files = path.join(meetings, '2026-11-10t12-00-00-000z-33333333'), folders = path.join(meetings, '2026-11-11t12-00-00-000z-44444444');
+  // Links to the switched-off meeting's own files, one per kind of content.
+  write(path.join(files, 'manifest.json'), manifest(path.basename(files), 'Linked files', '2026-11-10T12:00:00.000Z'));
+  fs.symlinkSync(path.join(hidden, 'user_notes.md'), path.join(files, 'user_notes.md'));
+  run(files, RUN_NEW, 'ready', '2026-11-10T13:00:00.000Z');
+  fs.symlinkSync(path.join(hidden, 'outputs', RUN_NEW, 'transcript.jsonl'), path.join(files, 'outputs', RUN_NEW, 'transcript.jsonl'));
+  fs.mkdirSync(path.join(files, 'context'));
+  fs.symlinkSync(path.join(hidden, 'context', 'pack.json'), path.join(files, 'context', 'pack.json'));
+  // Linked folders: the whole context folder and the whole outputs folder.
+  write(path.join(folders, 'manifest.json'), manifest(path.basename(folders), 'Linked folders', '2026-11-11T12:00:00.000Z'));
+  fs.symlinkSync(path.join(hidden, 'context'), path.join(folders, 'context'));
+  fs.symlinkSync(path.join(hidden, 'outputs'), path.join(folders, 'outputs'));
+  const server = start(t, context.link);
+  for (const id of [path.basename(files), path.basename(folders)]) {
+    const meeting = await server.call('get_meeting', { meeting_id: id });
+    assert.equal(meeting.isError, false);
+    assert.doesNotMatch(text(meeting), /HIDDEN/, id);
+    assert.equal(data(meeting).contextPack, null);
+    assert.equal(data(meeting).notes.text, '');
+    assert.doesNotMatch(text(await server.call('get_transcript', { meeting_id: id })), /HIDDEN/);
+  }
+  for (const kinds of [undefined, ['notes'], ['transcript']]) assert.equal(data(await server.call('search', { query: 'HIDDEN', ...(kinds ? { kinds } : {}) })).totalHits, 0);
+  assert.deepEqual(data(await server.call('list_meetings', { query: 'HIDDEN' })).meetings, []);
+  assert.equal(data(await server.call('status', {})).meetings.withTranscript, 1, 'only the planning meeting has a transcript of its own');
+});
+
 test('get_transcript pages every line once, filters by time and source, and states the notice once', async t => {
   const server = start(t, fixture(t).link);
   const ids = []; let cursor, pages = 0;

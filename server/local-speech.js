@@ -7,6 +7,7 @@ const path = require('node:path');
 const os = require('node:os');
 const crypto = require('node:crypto');
 const { atomicWrite, readJSON } = require('./archive-store');
+const packs = require('./context-pack');
 
 const PROVIDER = 'local-qwen-ane';
 const LOCK_FILE = path.join(__dirname, '..', 'tools', 'local-speech-model.lock.json');
@@ -91,8 +92,9 @@ function glossaryTerms(pack) {
 }
 // A meeting's `context/pack.json` glossary. A missing, oversized, linked or unreadable pack gives no glossary.
 function meetingGlossary(meetingDirectory) {
-  const file = path.join(meetingDirectory, 'context', 'pack.json');
+  let file;
   try {
+    file = packs.packFile(meetingDirectory, true); // No linked folder on the way.
     const stat = fs.lstatSync(file);
     if (!stat.isFile() || stat.size > 4 * 1024 * 1024) return [];
   } catch { return []; }

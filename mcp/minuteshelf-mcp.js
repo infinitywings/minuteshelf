@@ -3,7 +3,7 @@
 // It reads the files the app writes. Its only write is creating one proposal
 // file in <data>/agent-inbox/pending/, which the app validates and applies; it
 // never changes or removes a file. No tool takes a path: tools take IDs, and
-// every read resolves the real path and must stay inside the real data folder.
+// every read starts at the real data folder and follows no symbolic link below it.
 // stdout carries protocol messages only; diagnostics go to stderr.
 'use strict';
 const crypto = require('node:crypto');
@@ -58,12 +58,21 @@ class DataRoot {
     try { this.real = fs.realpathSync(this.requested); } catch (error) { if (!['ENOENT', 'ENOTDIR'].includes(error.code)) throw error; }
     return this.real;
   }
+  // The path of parts below the real root, when no component below the root is a
+  // symbolic link. A link inside the data folder could make one meeting show
+  // another meeting's files, so links are never followed, wherever they point.
   inside(parts) {
     const root = this.resolve(); if (!root) return null;
-    let real;
-    try { real = fs.realpathSync(path.join(root, ...parts)); }
-    catch (error) { if (['ENOENT', 'ENOTDIR', 'ELOOP', 'EACCES'].includes(error.code)) return null; throw error; }
-    return real === root || real.startsWith(root + path.sep) ? real : null;
+    let current = root;
+    for (const part of parts) {
+      if (typeof part !== 'string' || !part || part === '.' || part === '..' || part.includes('/')) return null;
+      current = path.join(current, part);
+      let stat;
+      try { stat = fs.lstatSync(current); }
+      catch (error) { if (['ENOENT', 'ENOTDIR', 'EACCES'].includes(error.code)) return null; throw error; }
+      if (stat.isSymbolicLink()) return null;
+    }
+    return current;
   }
   // Returns null for a missing file, a non-file, or any path that leaves the root.
   text(parts, limit = MAX_FILE) {
@@ -91,17 +100,7 @@ class DataRoot {
     try { return fs.readdirSync(real, { withFileTypes: true }); } catch (error) { if (['ENOENT', 'ENOTDIR', 'EACCES'].includes(error.code)) return []; throw error; }
   }
   exists(parts) { return this.inside(parts) !== null; }
-  // A real directory reached without any symbolic link below the root.
-  plainDirectory(parts) {
-    const root = this.resolve(); if (!root) return null;
-    let current = root;
-    for (const part of parts) {
-      current = path.join(current, part);
-      let stat; try { stat = fs.lstatSync(current); } catch (error) { if (error.code === 'ENOENT') return null; throw error; }
-      if (!stat.isDirectory() || stat.isSymbolicLink()) return null;
-    }
-    return current;
-  }
+  plainDirectory(parts) { const real = this.inside(parts); return real && fs.lstatSync(real).isDirectory() ? real : null; }
   // Bytes in the agent inbox (waiting proposals and receipts) and in open upcoming meetings.
   agentStorage() {
     const size = parts => { const real = this.inside(parts); if (!real) return 0; try { const stat = fs.lstatSync(real); return stat.isFile() ? stat.size : 0; } catch { return 0; } };

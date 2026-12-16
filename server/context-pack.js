@@ -122,22 +122,34 @@ function readPack(file) {
       upcomingId: typeof value.origin.upcomingId === 'string' ? value.origin.upcomingId : null }),
     updatedAt: typeof value.updatedAt === 'string' ? value.updatedAt : null };
 }
-// owner: the meeting or upcoming folder, already checked by the caller.
-function packFile(owner, nested) { return nested ? path.join(owner, 'context', 'pack.json') : path.join(owner, 'pack.json'); }
+// owner: the meeting folder (<data>/meetings/<id>, nested in context/) or the
+// upcoming folder (<data>/upcoming/<id>). The pack's path, once every folder
+// below the data folder on the way to it is a real folder and not a symbolic
+// link: a link could make one meeting read, use or delete another's pack.
+// A missing folder is not an error; the pack is then missing too.
+function packFile(owner, nested) {
+  for (const directory of [path.dirname(owner), owner, ...(nested ? [path.join(owner, 'context')] : [])]) {
+    try { realDirectory(directory); } catch (error) { if (error.code === 'ENOENT') break; throw error; }
+  }
+  return nested ? path.join(owner, 'context', 'pack.json') : path.join(owner, 'pack.json');
+}
 function writePack(owner, pack, { nested = true } = {}) {
   realDirectory(owner);
+  const file = packFile(owner, nested);
   if (nested) {
     const context = path.join(owner, 'context');
     fs.mkdirSync(context, { recursive: true, mode: 0o700 });
     realDirectory(context);
   }
-  atomicWrite(packFile(owner, nested), JSON.stringify(pack, null, 2) + '\n');
+  atomicWrite(file, JSON.stringify(pack, null, 2) + '\n');
   return pack;
 }
 function deletePack(owner, { nested = true } = {}) {
   realDirectory(owner);
   const file = packFile(owner, nested);
-  try { fs.lstatSync(file); } catch (error) { if (error.code === 'ENOENT') return false; throw error; }
+  let stat;
+  try { stat = fs.lstatSync(file); } catch (error) { if (error.code === 'ENOENT') return false; throw error; }
+  if (!stat.isFile()) throw fail('The context pack is not a regular file.', 409);
   fs.unlinkSync(file);
   return true;
 }

@@ -270,6 +270,37 @@ test('agent storage has a quota, receipts stay small, and nothing is applied whe
   assert.equal(fs.existsSync(path.join(f.done, `${proposalId('many', String(LIMITS.maxReceipts + 4))}.json`)), true, 'the newest stays');
 });
 
+test('a context folder or pack that is a link is never read, used or deleted, even when it points into another meeting', async t => {
+  const f = fixture(t), request = await listen(t, f);
+  const { meetingGlossary } = require('../server/local-speech');
+  const { AnalysisManager } = require('../server/analysis-manager');
+  // The other meeting has a pack; this meeting's context folder links to the other's.
+  packs.writePack(f.store.dir(f.other.id), packs.makePack(packs.parseContent({ glossary: [{ term: 'OTHER-TERM' }], brief: 'OTHER-BRIEF' }).value, { by: 'operator' }));
+  const context = path.join(f.store.dir(f.meeting.id), 'context'), otherPack = packs.packFile(f.store.dir(f.other.id), true);
+  fs.rmSync(context, { recursive: true }); fs.symlinkSync(path.join(f.store.dir(f.other.id), 'context'), context);
+  const route = `/api/meetings/${f.meeting.id}/context-pack`;
+  for (const [method, body] of [['GET'], ['DELETE', {}], ['PUT', { glossary: [{ term: 'x' }] }]]) {
+    const response = await request(method, route, body);
+    assert.equal(response.status, 409, method);
+    assert.doesNotMatch(JSON.stringify(response.body), /OTHER/);
+  }
+  assert.equal(fs.existsSync(otherPack), true, 'the other meeting keeps its pack');
+  assert.deepEqual(meetingGlossary(f.store.dir(f.meeting.id)), []);
+  const analysis = new AnalysisManager({ store: f.store, artifacts: f.runtime.artifacts, dataDirectory: f.root, exports: { active: () => [] } });
+  assert.match(analysis.brief(f.meeting.id).error, /not a regular local folder/);
+  // A pack file that is a link, in a real context folder.
+  fs.unlinkSync(context); fs.mkdirSync(context); fs.symlinkSync(otherPack, path.join(context, 'pack.json'));
+  assert.equal((await request('GET', route)).status, 409);
+  assert.equal((await request('DELETE', route, {})).status, 409);
+  assert.deepEqual(meetingGlossary(f.store.dir(f.meeting.id)), []);
+  assert.equal(fs.existsSync(otherPack), true);
+  // The meetings folder itself as a link: nothing below it is used.
+  const real = path.join(f.root, 'real-meetings');
+  fs.renameSync(f.store.root, real); fs.symlinkSync(real, f.store.root);
+  assert.equal((await request('GET', `/api/meetings/${f.other.id}/context-pack`)).status, 409);
+  assert.deepEqual(meetingGlossary(f.store.dir(f.other.id)), []);
+});
+
 test('the inbox does no work while a recording is starting, running or being saved', t => {
   const f = fixture(t);
   const id = f.submit('upcoming-meeting', { title: 'Waits for the recording' });
