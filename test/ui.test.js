@@ -1854,6 +1854,59 @@ test('New meeting starts with system audio on, even after a meeting recorded wit
   assert.equal(ui.get('system').checked, true);
 });
 
+// A preview the server will refuse must not leave Start enabled, and a start
+// in flight must not let the visible settings drift from the ones sent.
+function previewHarness(start) {
+  const starts = [];
+  const ui = harness((url, options) => {
+    if (url === '/api/permissions') return { screenRecording:'granted', microphone:'granted' };
+    if (url === '/api/sources') return { windows:[{ id:7, app:'Meeting', title:'Call' }], displays:[], microphones:[{ id:'builtin', name:'MacBook Microphone' }] };
+    if (url === '/api/preview') return { previewID:`preview-${starts.length}`, jpeg:'fixture' };
+    if (url === '/api/record/start') { starts.push(JSON.parse(options.body)); return start(); }
+    throw new Error(url);
+  });
+  ui.run("view='setup'; connected=true; $('system').checked=true;");
+  return { ui, starts, async preview() { await ui.get('sources').click(); ui.get('window').value = '7'; await ui.get('preview').click(); ui.get('confirmed').checked = true; ui.get('confirmed').onchange(); } };
+}
+
+test('a preview expires before the server refuses it, and Start says to preview again', async () => {
+  const { ui, preview } = previewHarness(() => ({}));
+  await preview();
+  assert.equal(ui.get('start').disabled, false);
+  for (const fire of [...ui.timers.values()]) fire();
+  assert.equal(ui.get('start').disabled, true); assert.equal(ui.get('confirmed').checked, false);
+  assert.match(ui.get('start-status').textContent, /^The preview expired\. Preview the selected window again\./);
+  await preview(); assert.equal(ui.get('start').disabled, false, 'a fresh preview can be confirmed again');
+  ui.run('Date.now = () => 8.64e15;');
+  await ui.get('start').click();
+  assert.equal(ui.get('start').disabled, true, 'a preview past its time is not sent even if its timer has not run');
+  assert.match(ui.get('start-status').textContent, /^The preview expired/);
+});
+
+test('when the server refuses an expired preview, Start is not enabled again with the same preview', async () => {
+  const { ui, starts, preview } = previewHarness(() => { throw new Error('Review and confirm a fresh preview of the selected window or display before recording.'); });
+  await preview();
+  await ui.get('start').click();
+  assert.equal(starts.length, 1);
+  assert.equal(ui.get('start').disabled, true); assert.equal(ui.run('previewID'), null);
+  assert.match(ui.get('start-status').textContent, /^The preview expired\. Preview the selected window again\./);
+});
+
+test('while a start is in flight, Start and the capture settings stay disabled', async () => {
+  const pending = deferred(), { ui, starts, preview } = previewHarness(() => pending.promise);
+  await preview();
+  const starting = ui.get('start').click(); await tick();
+  assert.equal(starts.length, 1); assert.equal(ui.get('start').disabled, true);
+  assert.equal(ui.get('start-status').textContent, 'Starting recording…');
+  for (const id of ['mic', 'system', 'mic-device', 'confirmed', 'window', 'capture-kind', 'preview', 'sources', 'fps', 'mic-include']) assert.equal(ui.get(id).disabled, true, id);
+  ui.get('confirmed').onchange(); ui.get('system').onchange();
+  assert.equal(ui.get('start').disabled, true, 'a settings change event cannot re-enable Start');
+  assert.equal(ui.get('start-status').textContent, 'Starting recording…');
+  pending.reject(new Error('The recorder could not start.')); await starting;
+  assert.equal(ui.get('system').disabled, false); assert.equal(ui.get('confirmed').disabled, false);
+  assert.equal(ui.get('start').disabled, false, 'a failure unrelated to the preview leaves it usable');
+});
+
 test('Start with an audio source on records without a confirmation', async () => {
   const starts = [], ui = readyToRecord(starts);
   ui.get('system').checked = true; ui.run('setStart()');

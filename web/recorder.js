@@ -229,7 +229,12 @@ const run = fn => async () => { try { await fn(); } catch (error) { showMessage(
 const runRecording = fn => async () => { try { await fn(); } catch (error) { showMessage(error.message, 'recording'); } };
 function captureKind() { return $('capture-kind').value === 'display' ? 'display' : 'window'; }
 function selectedCaptureTarget() { return { kind:captureKind(), id:Number($('window').value) }; }
-function resetPreview() { previewRequestRevision++; previewID = null; $('confirmed').checked = false; $('confirmed').disabled = true; $('preview-image').removeAttribute('src'); $('preview-image').hidden = true; $('preview-placeholder').hidden = false; setStart(); }
+// The server keeps a preview for 120 s from when it was taken. Expire it
+// here a little earlier, so Start never sends one the server will refuse.
+const previewLifetimeMs = 115000;
+let previewExpiresAt = 0, previewExpired = false, startingRecording = false;
+function expirePreview() { resetPreview(); previewExpired = true; setStart(); }
+function resetPreview() { previewRequestRevision++; previewID = null; previewExpiresAt = 0; previewExpired = false; $('confirmed').checked = false; $('confirmed').disabled = true; $('preview-image').removeAttribute('src'); $('preview-image').hidden = true; $('preview-placeholder').hidden = false; setStart(); }
 function renderCaptureTargets() {
   const kind = captureKind(), display = kind === 'display';
   $('source-label').textContent = display ? 'Display' : 'Window';
@@ -287,17 +292,18 @@ function recordingHealthWarning(manifest) {
 }
 function setStart() {
   const kind = captureKind();
-  const blocked = permissionTask ? 'Checking permissions. Respond to any macOS permission dialog.'
+  const blocked = startingRecording ? 'Starting recording…'
+    : permissionTask ? 'Checking permissions. Respond to any macOS permission dialog.'
     : !permissionState ? 'Check recording permissions before starting.'
     : permissionState.screenRecording !== 'granted' ? 'Allow Screen & System Audio access before starting.'
-    : !previewID ? ($('window').value ? `Preview the selected ${kind} before starting.` : `Choose a ${kind} and preview it before starting.`)
+    : !previewID ? (previewExpired ? `The preview expired. Preview the selected ${kind} again.` : $('window').value ? `Preview the selected ${kind} before starting.` : `Choose a ${kind} and preview it before starting.`)
     : !$('confirmed').checked ? `Confirm that the preview shows the ${kind} you want to record.`
     : $('mic').checked && permissionState.microphone !== 'granted' ? 'Allow microphone access, or turn off Record microphone.'
     : $('mic').checked && !$('mic-device').value ? 'Choose a microphone in Audio, or turn off Record microphone.'
     : '';
   // Without the microphone the operator's own side of the conversation is
   // lost, so this stays in the start status whatever else blocks Start.
-  const micOff = !$('mic').checked && $('system').checked ? ' Your microphone will not be recorded.' : '';
+  const micOff = !startingRecording && !$('mic').checked && $('system').checked ? ' Your microphone will not be recorded.' : '';
   $('start').disabled = !!blocked;
   $('start-status').textContent = (blocked || (noAudioSelected() ? 'No audio will be recorded. Turn on system audio or the microphone.' : 'Ready to record.')) + micOff;
   $('mic-include').hidden = $('mic').checked;
@@ -1410,7 +1416,8 @@ $('preview').onclick = run(async () => {
   const data = await post('/api/preview', { target });
   const currentTarget = selectedCaptureTarget();
   if (revision !== previewRequestRevision || target.kind !== currentTarget.kind || target.id !== currentTarget.id || view !== 'setup') return;
-  previewID = data.previewID;
+  previewID = data.previewID; previewExpiresAt = Date.now() + previewLifetimeMs;
+  setTimeout(() => { if (revision === previewRequestRevision) expirePreview(); }, previewLifetimeMs);
   $('preview-image').src = `data:image/jpeg;base64,${data.jpeg}`; $('preview-image').hidden = false; $('preview-placeholder').hidden = true;
   $('confirmed').disabled = false; $('confirmed').checked = false; setStart();
 });
@@ -1420,15 +1427,30 @@ $('mic-include').onclick = run(async () => {
   $('mic').checked = true; await $('mic').onchange();
   if (!$('mic-device').value) $('mic-device').focus();
 });
+// Every setting sent with Start stays as sent until the start succeeds or fails.
+const startControls = ['title','setup-project','upcoming','upcoming-dismiss','capture-kind','window','sources','preview','confirmed','mic','mic-device','mic-include','system','fps'];
 $('start').onclick = run(async () => {
+  if (startingRecording) return;
+  if (previewExpiresAt && Date.now() >= previewExpiresAt) { expirePreview(); return; }
   $('start').disabled = true;
-  try { if (noAudioSelected() && !await confirmPictureOnly()) return;
-    $('start-status').textContent = 'Starting recording…';
+  if (noAudioSelected() && !await confirmPictureOnly()) { setStart(); return; }
+  const frozen = startControls.map(id => [id, $(id).disabled]);
+  startingRecording = true; for (const [id] of frozen) $(id).disabled = true; setStart();
+  let refused = '';
+  try {
     const projectId = $('setup-project').value, upcomingId = $('upcoming').value; const m = await post('/api/record/start', { title:$('title').value, target:selectedCaptureTarget(), previewID, confirmed:$('confirmed').checked,
     microphone:$('mic').checked, microphoneID:$('mic-device').value, systemAudio:$('system').checked, fps:Number($('fps').value), ...(upcomingId ? { upcomingId } : {}) });
     if (projectId) { try { await api(`/api/meetings/${m.id}/project`, { method:'PUT', body:JSON.stringify({ projectId }) }); } catch (error) { showMessage(`Recording started, but the project assignment could not be saved: ${error.message}`, 'recording'); } }
-    await openMeeting(m.id); await refresh(); }
-  finally { setStart(); }
+    await openMeeting(m.id); await refresh();
+  } catch (error) {
+    // The server refuses a preview that expired or a target that is gone;
+    // the same preview must not enable Start again.
+    refused = /preview/i.test(error.message) ? 'preview' : /no longer available/i.test(error.message) ? 'target' : '';
+    throw error;
+  } finally {
+    startingRecording = false; for (const [id, disabled] of frozen) $(id).disabled = disabled;
+    if (refused === 'preview') expirePreview(); else if (refused === 'target') resetPreview(); else setStart();
+  }
 });
 $('new').onclick = run(newMeeting);
 $('settings-open').onclick = run(openSettings);
