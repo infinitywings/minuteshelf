@@ -85,7 +85,7 @@ function harness(handler = () => { throw new Error('Unexpected request'); }, { n
       else if (url === '/api/upcoming') data = await upcoming();
       else data = await handler(url, options);
       // A fixture returns { httpStatus } to stand for an HTTP error response.
-      if (data?.httpStatus) return { ok:false, status:data.httpStatus, json:async () => ({ error:data.error }) };
+      if (data?.httpStatus) { const { httpStatus, ...body } = data; return { ok:false, status:httpStatus, json:async () => body }; }
       return { ok:true, json:async () => data };
     }
   });
@@ -2133,8 +2133,9 @@ test('the Files tab shows an agent context pack as text, links only web sources,
   const puts = [], deletes = [];
   const ui = harness((url, options) => {
     if (url === '/api/meetings/A') return meeting('A');
-    if (url === '/api/meetings/A/context-pack' && options.method === 'PUT') { const body = JSON.parse(options.body); puts.push(body); return { ...agentPack(), ...body, origin:{ by:'operator', agent:null, proposalId:null, upcomingId:null } }; }
-    if (url === '/api/meetings/A/context-pack' && options.method === 'DELETE') { deletes.push(url); return { removed:true }; }
+    if (url === '/api/meetings/A/context-pack' && options.method === 'PUT') { const body = JSON.parse(options.body); puts.push(body);
+      return { pack:{ ...agentPack(), glossary:body.glossary, origin:{ by:'operator', agent:null, proposalId:null, upcomingId:null }, updatedAt:'2026-12-16T13:00:00Z', briefOrigin:{ by:'agent', agent:'claude-code', updatedAt:'2026-12-05T10:05:00Z' } } }; }
+    if (url === '/api/meetings/A/context-pack' && options.method === 'DELETE') { deletes.push([url, JSON.parse(options.body)]); return { deleted:true }; }
     throw new Error(url);
   }, { contextPack:agentPack });
   await ui.run("openMeeting('A')");
@@ -2150,13 +2151,13 @@ test('the Files tab shows an agent context pack as text, links only web sources,
   ui.get('context-glossary').value = 'SINDy | 4\nKubernetes\n\nNSF';
   await ui.get('context-save').click();
   assert.deepEqual(puts, [{ glossary:[{ term:'SINDy', aliases:['sindy','cindy'], kind:'term', weight:4 }, { term:'Kubernetes', aliases:[], kind:'term', weight:3 },
-    { term:'NSF', aliases:[], kind:'term', weight:3 }], brief:agentPack().brief }]);
-  assert.match(ui.get('context-origin').textContent, /^Edited by you/);
+    { term:'NSF', aliases:[], kind:'term', weight:3 }], ifUpdatedAt:'2026-12-05T10:05:00Z' }], 'a glossary edit sends no brief, so the server keeps the brief and its sources');
+  assert.match(ui.get('context-origin').textContent, /^Brief prepared by Claude Code · Glossary edited by you · /);
   assert.equal(ui.get('message').textContent, 'Meeting context saved. Run Review & analyze again to apply the terms to the transcript.');
   assert.equal(ui.get('message-bar').dataset.kind, 'info');
 
   const removing = ui.get('context-remove').click(); await tick(); ui.get('confirm-accept').onclick(); await removing;
-  assert.deepEqual(deletes, ['/api/meetings/A/context-pack']);
+  assert.deepEqual(deletes, [['/api/meetings/A/context-pack', { ifUpdatedAt:'2026-12-16T13:00:00Z' }]]);
   assert.equal(ui.get('context-empty').hidden, false); assert.equal(ui.get('context-remove').hidden, true);
   assert.equal(ui.get('context-glossary').value, ''); assert.equal(ui.get('message').textContent, 'Meeting context removed.');
 });
@@ -2390,14 +2391,19 @@ test('a slow access read that started before a change cannot undo the saved chan
 // The glossary editor keeps the operator's draft and never silently replaces
 // context that changed underneath it.
 function contextHarness(initial = agentPack()) {
-  const server = { pack:initial, puts:[], deletes:0, loading:null };
+  const server = { pack:initial, puts:[], attempts:[], deletes:0, loading:null };
   const ui = harness((url, options) => {
     if (url === '/api/meetings/A' || url === '/api/meetings/B') return meeting(url.slice(-1));
     if (url === '/api/status') return statusFixture;
     if (url === '/api/meetings') return [catalogMeeting('A'), catalogMeeting('B')];
     if (url === '/api/projects') return [];
-    if (url === '/api/meetings/A/context-pack' && options.method === 'PUT') { const body = JSON.parse(options.body); server.puts.push(body); server.pack = { ...server.pack, ...body, origin:{ by:'operator', agent:null, proposalId:null, upcomingId:null }, updatedAt:'2026-12-16T13:00:00Z' }; return { pack:server.pack }; }
-    if (url === '/api/meetings/A/context-pack' && options.method === 'DELETE') { server.deletes++; server.pack = null; return { deleted:true }; }
+    if (url.endsWith('/context-pack') && options.method) {
+      const body = options.body ? JSON.parse(options.body) : {}; server.attempts.push([options.method, body]);
+      if ('ifUpdatedAt' in body && body.ifUpdatedAt !== (server.pack?.updatedAt ?? null)) return { httpStatus:409, error:'The context pack changed since you opened it. Review the current pack, then edit it again.', pack:server.pack };
+      if (options.method === 'DELETE') { server.deletes++; server.pack = null; return { deleted:true }; }
+      server.puts.push(body); const { ifUpdatedAt, ...content } = body;
+      server.pack = { ...server.pack, ...content, origin:{ by:'operator', agent:null, proposalId:null, upcomingId:null }, updatedAt:'2026-12-16T13:00:00Z' }; return { pack:server.pack };
+    }
     throw new Error(url);
   }, { contextPack:url => url.includes('/A/') ? (server.loading ? server.loading.promise : { pack:server.pack }) : { pack:null } });
   const type = text => { ui.get('context-glossary').value = text; ui.get('context-glossary').oninput(); };
@@ -2433,15 +2439,58 @@ test('saving over context that changed underneath asks first and keeps the newer
   type('SINDy | 5\nKubernetes\nNSF');
   server.pack = { ...agentPack(), brief:'A newer brief from Codex.', glossary:[{ term:'Codex term', aliases:[], kind:'term', weight:3 }], origin:{ by:'agent', agent:'codex', proposalId:'p2', upcomingId:null }, updatedAt:'2026-12-16T12:30:00Z' };
   const saving = ui.get('context-save').click(); await tick(); await tick();
+  assert.deepEqual(server.attempts.map(([method, body]) => [method, body.ifUpdatedAt]), [['PUT', '2026-12-05T10:05:00Z']], 'the save names the pack it edits; the server refuses it');
   assert.equal(ui.get('confirm-dialog').open, true);
   assert.match(ui.get('confirm-detail').textContent, /^Prepared by Codex · .+ after you started editing\. Saving replaces its 1 glossary term with yours and keeps its latest brief and source links\.$/);
   ui.get('confirm-cancel').onclick(); await saving;
   assert.equal(server.puts.length, 0); assert.equal(ui.get('context-glossary').value, 'SINDy | 5\nKubernetes\nNSF');
+  assert.equal(ui.get('context-brief').textContent, 'A newer brief from Codex.', 'the pack the server returned is shown');
   const again = ui.get('context-save').click(); await tick(); await tick();
   ui.get('confirm-accept').onclick(); await again;
-  assert.equal(server.puts.length, 1); assert.equal(server.puts[0].brief, 'A newer brief from Codex.');
+  assert.equal(server.puts.length, 1); assert.equal('brief' in server.puts[0], false, 'only the glossary is sent');
+  assert.equal(server.puts[0].ifUpdatedAt, '2026-12-16T12:30:00Z', 'the replacement names the pack the operator was shown');
+  assert.equal(server.pack.brief, 'A newer brief from Codex.');
   assert.deepEqual(server.puts[0].glossary.map(entry => entry.term), ['SINDy', 'Kubernetes', 'NSF']);
   assert.equal(ui.get('context-state').textContent, '3 terms');
+});
+
+test('a pack that changes again while the operator decides is asked about again, never overwritten', async () => {
+  const { ui, server, type } = contextHarness();
+  await ui.run("openMeeting('A')"); await tick();
+  type('SINDy');
+  server.pack = { ...agentPack(), origin:{ by:'agent', agent:'codex', proposalId:'p2', upcomingId:null }, updatedAt:'2026-12-16T12:30:00Z' };
+  const saving = ui.get('context-save').click(); await tick(); await tick();
+  server.pack = { ...agentPack(), origin:{ by:'agent', agent:'codex', proposalId:'p3', upcomingId:null }, updatedAt:'2026-12-16T12:45:00Z' };
+  ui.get('confirm-accept').onclick(); await tick(); await tick();
+  assert.equal(server.puts.length, 0); assert.equal(ui.get('confirm-dialog').open, true, 'the newer change is shown before anything is replaced');
+  ui.get('confirm-accept').onclick(); await saving;
+  assert.equal(server.puts.length, 1); assert.equal(server.puts[0].ifUpdatedAt, '2026-12-16T12:45:00Z');
+});
+
+test('deleting a pack that changed since it was shown asks again with the current pack', async () => {
+  const { ui, server } = contextHarness();
+  await ui.run("openMeeting('A')"); await tick();
+  server.pack = { ...agentPack(), brief:'Rewritten by Codex.', origin:{ by:'agent', agent:'codex', proposalId:'p2', upcomingId:null }, updatedAt:'2026-12-16T12:30:00Z' };
+  const deleting = ui.get('context-remove').click(); await tick();
+  ui.get('confirm-accept').onclick(); await tick(); await tick();
+  assert.deepEqual(server.attempts, [['DELETE', { ifUpdatedAt:'2026-12-05T10:05:00Z' }]]); assert.equal(server.deletes, 0);
+  assert.equal(ui.get('confirm-heading').textContent, 'Meeting context changed');
+  assert.match(ui.get('confirm-detail').textContent, /^Prepared by Codex · .+ after you opened it\. Delete it anyway\?$/);
+  ui.get('confirm-accept').onclick(); await deleting;
+  assert.equal(server.deletes, 1); assert.deepEqual(server.attempts.at(-1), ['DELETE', { ifUpdatedAt:'2026-12-16T12:30:00Z' }]);
+  assert.equal(ui.get('message').textContent, 'Meeting context removed.');
+});
+
+test('the context line names who wrote the brief apart from who last edited the glossary', async () => {
+  const { ui, server } = contextHarness({ ...agentPack(), origin:{ by:'operator', agent:null, proposalId:null, upcomingId:null }, briefOrigin:{ by:'agent', agent:'codex', updatedAt:'2026-12-05T10:00:00Z' } });
+  await ui.run("openMeeting('A')"); await tick();
+  assert.match(ui.get('context-origin').textContent, /^Brief prepared by Codex · Glossary edited by you · Dec 5, /);
+  server.pack = { ...agentPack(), briefOrigin:null, updatedAt:'2026-12-06T10:00:00Z' };
+  await ui.run('refresh()'); await tick();
+  assert.match(ui.get('context-origin').textContent, /^Prepared by Claude Code · Dec 6, /, 'a pack from before briefOrigin: its author wrote the brief');
+  server.pack = { ...agentPack(), brief:'', origin:{ by:'operator', agent:null, proposalId:null, upcomingId:null }, briefOrigin:null, updatedAt:'2026-12-07T10:00:00Z' };
+  await ui.run('refresh()'); await tick();
+  assert.match(ui.get('context-origin').textContent, /^Edited by you · Dec 7, /);
 });
 
 test('deleting the meeting context asks first and names what will be lost', async () => {

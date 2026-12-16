@@ -229,7 +229,7 @@ async function api(url, options = {}) {
   const data = await response.json().catch(() => ({}));
   if (!response.ok) {
     if (response.status === 401) { connected = false; $('auth').hidden = false; $('connection').textContent = 'Not connected'; }
-    throw Object.assign(new Error(data.error || `MinuteShelf could not complete this request (error ${response.status}).`), { status:response.status });
+    throw Object.assign(new Error(data.error || `MinuteShelf could not complete this request (error ${response.status}).`), { status:response.status, data });
   }
   return data;
 }
@@ -1381,8 +1381,14 @@ let contextPack = null, contextSaving = null, contextLoaded = false;
 const glossaryDrafts = new Map();
 function packOf(value) { const pack = value?.pack !== undefined ? value.pack : value; return pack && Array.isArray(pack.glossary) ? pack : null; }
 function shortTime(iso) { const date = new Date(iso); return Number.isNaN(date.getTime()) ? '' : date.toLocaleString('en-US', { month:'short', day:'numeric', hour:'numeric', minute:'2-digit' }); }
+// origin is who last changed the pack; briefOrigin who wrote its brief. A
+// pack from before briefOrigin has its brief from origin, as on the server.
 function packOrigin(pack) {
-  const when = shortTime(pack.updatedAt), by = pack.origin?.by === 'operator' ? 'Edited by you' : `Prepared by ${agentNames[pack.origin?.agent] || 'an agent'}`;
+  const when = shortTime(pack.updatedAt), name = author => agentNames[author?.agent] || 'an agent';
+  const brief = pack.brief ? pack.briefOrigin || pack.origin : null, edited = pack.origin;
+  const by = brief && (brief.by !== edited?.by || (brief.by !== 'operator' && brief.agent !== edited?.agent))
+    ? `${brief.by === 'operator' ? 'Brief written by you' : `Brief prepared by ${name(brief)}`} · ${edited?.by === 'operator' ? 'Glossary edited by you' : `Glossary prepared by ${name(edited)}`}`
+    : edited?.by === 'operator' ? 'Edited by you' : `Prepared by ${name(edited)}`;
   return when ? `${by} · ${when}` : by;
 }
 function formatGlossary(glossary) { return glossary.map(entry => entry.weight && entry.weight !== glossaryLimits.defaultWeight ? `${entry.term} | ${entry.weight}` : entry.term).join('\n'); }
@@ -1468,20 +1474,31 @@ function confirmAction({ heading, detail, accept }) {
     dialog.showModal(); $('confirm-cancel').focus();
   });
 }
+// A save or delete names the pack it was shown (ifUpdatedAt). When the pack
+// changed since, the server refuses with the current pack, the operator is
+// asked about that pack, and a yes names it in turn: nothing is replaced
+// that the operator has not seen. A save sends the glossary only, so the
+// brief and its sources stay as the server has them.
+async function guardedPackWrite(id, method, body, base, confirmChange) {
+  for (;;) {
+    try { return await api(`/api/meetings/${id}/context-pack`, { method, body:JSON.stringify({ ...body, ifUpdatedAt:base }) }); }
+    catch (error) {
+      if (error.status !== 409) throw error;
+      const latest = packOf(error.data?.pack);
+      if (!await confirmChange(latest)) return { cancelled:true, latest };
+      base = latest?.updatedAt ?? null;
+    }
+  }
+}
 $('context-save').onclick = run(async () => {
   const id = selected, base = glossaryDrafts.get(id)?.base ?? contextPack?.updatedAt ?? null;
   const glossary = parseGlossary($('context-glossary').value, contextPack?.glossary);
   if (await contextAction(async () => {
-    let latest = null, unreadable = '';
-    try { latest = packOf(await api(`/api/meetings/${id}/context-pack`)); } catch (error) { if (!error.status) throw error; unreadable = error.message; }
-    if (unreadable || (latest?.updatedAt ?? null) !== base) {
-      const detail = unreadable ? `The saved meeting context could not be read: ${unreadable} Saving replaces it with your glossary.`
-        : latest ? `${packOrigin(latest)} after you started editing. Saving replaces its ${countLabel(latest.glossary.length, 'glossary term')} with yours and keeps its latest brief and source links.`
-        : 'The meeting context was deleted after you started editing. Saving adds it again with your glossary only.';
-      if (!await confirmAction({ heading:'Meeting context changed', detail, accept:'Replace glossary' })) return unreadable ? undefined : latest;
-    }
-    const pack = packOf(await api(`/api/meetings/${id}/context-pack`, { method:'PUT', body:JSON.stringify({ glossary, brief:latest?.brief || '' }) }));
-    glossaryDrafts.delete(id); return pack;
+    const result = await guardedPackWrite(id, 'PUT', { glossary }, base, latest => confirmAction({ heading:'Meeting context changed', accept:'Replace glossary',
+      detail:latest ? `${packOrigin(latest)} after you started editing. Saving replaces its ${countLabel(latest.glossary.length, 'glossary term')} with yours and keeps its latest brief and source links.`
+        : 'The meeting context was deleted after you started editing. Saving adds it again with your glossary only.' }));
+    if (result.cancelled) return result.latest;
+    glossaryDrafts.delete(id); return packOf(result);
   }) && !glossaryDrafts.has(id)) showMessage('Meeting context saved. Run Review & analyze again to apply the terms to the transcript.', 'info');
 });
 $('context-remove').onclick = run(async () => {
@@ -1490,8 +1507,14 @@ $('context-remove').onclick = run(async () => {
     countLabel(pack.glossary.length, 'glossary term'), ...(glossaryDrafts.has(id) ? ['your unsaved glossary changes'] : [])];
   const list = parts.length > 1 ? `${parts.slice(0, -1).join(', ')} and ${parts.at(-1)}` : parts[0];
   if (!await confirmAction({ heading:'Delete meeting context?', detail:`This deletes ${list} from this meeting. It cannot be undone.`, accept:'Delete context' })) return;
-  if (await contextAction(async () => { await api(`/api/meetings/${id}/context-pack`, { method:'DELETE' }); glossaryDrafts.delete(id); return null; }))
-    showMessage('Meeting context removed.', 'info');
+  let removed = false;
+  await contextAction(async () => {
+    const result = await guardedPackWrite(id, 'DELETE', {}, pack.updatedAt ?? null, latest => !latest ? true
+      : confirmAction({ heading:'Meeting context changed', detail:`${packOrigin(latest)} after you opened it. Delete it anyway?`, accept:'Delete context' }));
+    if (result.cancelled) return result.latest;
+    glossaryDrafts.delete(id); removed = true; return null;
+  });
+  if (removed && selected === id) showMessage('Meeting context removed.', 'info');
 });
 $('documents-import').onclick = run(async () => {
   const id = selected, files = [...$('document-files').files];

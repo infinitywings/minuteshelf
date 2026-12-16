@@ -88,7 +88,7 @@ The server reads the app's default data folder. To read another folder, add `--e
 
 **Prepare a meeting.** Ask the agent to prepare a meeting, for example "prepare tomorrow's group meeting from my calendar and the last two meetings of the project". The `meeting-prep` skill finds or adds the meeting, gathers what you point it to, and hands MinuteShelf a context pack: a glossary of the names, acronyms and terms likely to be spoken, and a brief with its sources. MinuteShelf applies the pack while it runs and the agent reports the result. For a meeting not yet recorded, choose it under **Prepared meeting** in the New meeting form; recording then starts with its pack attached. **Dismiss** removes a prepared meeting you do not want.
 
-**Edit the glossary.** A meeting's **Files** tab shows its context under **Meeting context**: where it came from, the brief, the sources and the glossary. Type one term per line, spelled as it should appear in the transcript; add `| 1` to `| 5` to set its importance (5 highest). **Remove context** deletes the pack.
+**Edit the glossary.** A meeting's **Files** tab shows its context under **Meeting context**: who prepared the brief and who last edited the glossary, the brief, the sources and the glossary. Type one term per line, spelled as it should appear in the transcript; add `| 1` to `| 5` to set its importance (5 highest). **Save context** changes the glossary only and keeps the brief. If an agent changed the context after you opened it, MinuteShelf shows what changed and asks before replacing it. **Delete meeting context…** deletes the pack.
 
 **Limits of this version.**
 
