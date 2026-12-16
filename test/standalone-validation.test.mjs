@@ -86,6 +86,21 @@ test('the skills follow the paged and bounded MCP results', () => {
   assert.match(skill('meeting-recall'), /marked for review/);
 });
 
+// Batch 3: MCP reads the latest analysis with a finished transcript, which
+// can be a run that stopped before its summary, and flags unsure lines with
+// reviewRequired. The glossary is used on English speech only.
+test('the skills read a stopped analysis and reviewRequired lines, and the docs keep the glossary to English speech', () => {
+  const skill = name => fs.readFileSync(path.join(integrations, 'claude-code/plugins/minuteshelf/skills', name, 'SKILL.md'), 'utf8');
+  for (const name of ['meeting-recall', 'meeting-summary']) {
+    assert.match(skill(name), /latest analysis with a finished transcript/, `${name} names the run MCP reads`);
+    assert.match(skill(name), /"reviewRequired"[^\n]*"reviewReason"/, `${name} names the flag on transcript lines and search hits`);
+  }
+  assert.match(skill('meeting-summary'), /failed, paused or was interrupted after its transcript[^\n]*no summary/);
+  const docs = ['../docs/INSTALL.md', '../README.md', '../integrations/codex/README.md'].map(file => fs.readFileSync(path.join(import.meta.dirname, file), 'utf8'));
+  for (const text of docs) for (const line of text.split('\n').filter(line => /glossary/i.test(line) && /transcriber/i.test(line)))
+    assert.match(line, /English speech/, `a line about the glossary and the transcriber must say it is used on English speech only: ${line.slice(0, 120)}`);
+});
+
 // A skill that names a tool or argument the server does not have makes the
 // agent's call fail. Every name a skill writes in code style must be a tool,
 // an argument at any depth or one of its allowed values, and every example

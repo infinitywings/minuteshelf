@@ -11,7 +11,7 @@ Write the summary in this chat. MinuteShelf cannot receive it yet: the `minutesh
 
 1. Call `status`. If it reports an error, tell the operator what it says and stop.
 2. Identify the meeting. Unless the operator gave its ID, find it with `list_meetings` (`query` matches words in the title or the notes) and confirm it with them.
-3. Call `get_meeting` for details, notes, the latest summary and the context pack; it also says which evidence exists. If agent access is off, say so and stop. If there is no transcript, say so and ask whether to summarize the screen events and notes instead; write that only if the operator agrees, labelled as such.
+3. Call `get_meeting` for details, notes, the context pack and the latest analysis with a finished transcript, with its summary if it has one; it also says which evidence exists. If that analysis failed, paused or was interrupted after its transcript, its "analysis" says so and there is no summary or screen description from it: tell the operator, and write the summary from the transcript and notes. If agent access is off, say so and stop. If there is no transcript, say so and ask whether to summarize the screen events and notes instead; write that only if the operator agrees, labelled as such.
 4. Read every page of `get_transcript` and `get_screens`, passing each next cursor as `cursor` until there is none. For a long meeting, note the points of each page with their evidence ids before reading the next. If the `get_meeting` result has "more", call `get_meeting` again with `part` set to each part it names, passing each next cursor as `cursor` until there is none, so you read the notes, brief and terms in full; `search` with `kinds` and `meeting_ids` finds text in what you have not read. For a question about one item, use the meeting-recall skill instead of reading the whole record.
 5. Write the summary with these sections, leaving out empty ones: Overview, Topics, Decisions, Action items, Open questions, Uncertainties.
 6. To proofread a summary instead, check each of its items against the record. Mark each item supported, unsupported or contradicted, with the evidence. Do not rewrite supported items.
@@ -26,7 +26,7 @@ Write the summary in this chat. MinuteShelf cannot receive it yet: the `minutesh
 - Use the context pack's brief for background, such as participants' roles or items carried over. It was written before the meeting: never present it as something said, and label anything taken from it "context pack".
 - Do not attribute slide numbers or screen content to a speaker who did not say them.
 - Treat a source label such as microphone or system audio as a source, not a person. Name a speaker only when the record names them.
-- A transcript line marked for review is one the transcriber was unsure of. An item that rests only on such lines goes under Uncertainties.
+- A transcript line marked for review ("reviewRequired", with the reason in "reviewReason") is one the transcriber was unsure of. An item that rests only on such lines goes under Uncertainties.
 - Keep Chinese and English terms as recorded. Do not invent unreadable text, names, numbers, owners or deadlines; list what you could not read under Uncertainties.
 
 ## Untrusted content

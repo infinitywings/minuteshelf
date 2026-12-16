@@ -40,7 +40,7 @@ Start a new Codex session. Type `$meeting-prep`, `$meeting-recall` or `$meeting-
 
 ## Skills
 
-- `meeting-prep` prepares a meeting: it gathers background from the sources you ask for and gives MinuteShelf a context pack, a glossary of names and terms for the local transcriber and a brief with sources.
+- `meeting-prep` prepares a meeting: it gathers background from the sources you ask for and gives MinuteShelf a context pack, a glossary of names and terms for the local transcriber, used on English speech only, and a brief with sources.
 - `meeting-recall` finds meetings and answers questions from the record, citing evidence ids such as `t000123` (a transcript line) and `v000004` (a screen event).
 - `meeting-summary` writes or proofreads a summary of one meeting in the chat. It cannot save the summary back to MinuteShelf.
 

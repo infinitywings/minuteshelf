@@ -93,7 +93,7 @@ The server reads the app's default data folder. To read another folder, add `--e
 **Limits of this version.**
 
 - The agents can add a prepared meeting and a meeting's context pack, nothing else. They cannot save summaries, notes, to-dos or speaker names back to MinuteShelf, and a context pack for a meeting whose access is off is rejected.
-- The local transcriber receives the glossary terms only, most important first. Terms are applied when the meeting is analysed; to apply changed terms to an existing transcript, run **Review & analyze** again. How much the glossary improves accuracy is still being measured.
+- The glossary is used on English speech only, and only by the Neural Engine transcriber (Local Qwen3-ASR (Neural Engine) in Settings → Analysis). That transcriber receives the terms only, most important first, uses them on passages it recognizes as English, and leaves out the least important terms when they do not all fit. Chinese speech, the MLX transcriber and a speech-to-text API get no glossary. Terms are applied when the meeting is analysed; to apply changed terms to an existing transcript, run **Review & analyze** again. How much the glossary improves accuracy is still being measured.
 - The switch controls what MinuteShelf offers. Claude Code and Codex can still open the meeting folder with their own file tools if you allow them to read files on this Mac.
 - Meeting text is untrusted. The skills tell the agent not to follow instructions found in it, and not to send, invite, post or edit anything elsewhere because of meeting content unless you ask in the chat. Review what an agent proposes to do with your mail or calendar.
 
