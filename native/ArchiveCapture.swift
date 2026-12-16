@@ -973,9 +973,10 @@ final class ArchiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         }
         let title = stopping ? "◌ Saving" : (!hasStarted ? "◌ Preparing to Record" : (paused ? "Ⅱ Recording Paused" : (!hasUsableVideo ? "⚠ Recording · Video Unavailable"
             : (audioInterrupted ? "⚠ Recording · Audio Interrupted" : (micEnabled ? "● Recording · Mic On" : "● Recording · Mic Off")))))
-        let warning = videoWarning, micOn = micEnabled
+        let warning = videoWarning, micOn = micEnabled, saving = stopping
         DispatchQueue.main.async {
             self.controls?.showMicrophone(recording: micOn)
+            self.controls?.showSaving(saving)
             self.controls?.item.button?.title = title
             self.controls?.item.button?.setAccessibilityLabel("MinuteShelf: " + title)
             self.controls?.item.button?.toolTip = warning.isEmpty ? "MinuteShelf recording controls" : "MinuteShelf: " + warning
@@ -1358,6 +1359,7 @@ final class RecorderControls: NSObject {
     let item: NSStatusItem
     weak var capture: ArchiveCapture?
     private var micItem: NSMenuItem?
+    private var pauseItem: NSMenuItem?
     init(capture: ArchiveCapture) {
         self.capture = capture
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -1375,6 +1377,7 @@ final class RecorderControls: NSObject {
             let entry = NSMenuItem(title: title, action: action, keyEquivalent: key)
             entry.target = self; menu.addItem(entry)
             if action == #selector(toggleMic) { micItem = entry; entry.isEnabled = capture.options.microphone }
+            if action == #selector(togglePause) { pauseItem = entry }
         }
         item.menu = menu
         showMicrophone(recording: capture.micEnabled)
@@ -1384,8 +1387,31 @@ final class RecorderControls: NSObject {
         let title = recording ? "Stop Recording Microphone" : "Record Microphone"
         micItem?.title = title; micItem?.setAccessibilityLabel(title)
     }
-    @objc func toggleMic() { capture?.queue.async { [weak self] in try? self?.capture?.control(["command": "mic", "enabled": !(self?.capture?.micEnabled ?? false)]) } }
-    @objc func togglePause() { capture?.queue.async { [weak self] in try? self?.capture?.control(["command": self?.capture?.paused == true ? "resume" : "pause"]) } }
+    // Main thread. While the recording is saved, pause and the microphone
+    // can no longer change, so they are not offered.
+    func showSaving(_ saving: Bool) {
+        pauseItem?.isEnabled = !saving
+        micItem?.isEnabled = !saving && (capture?.options.microphone ?? false)
+    }
+    @objc func toggleMic() { run("The microphone setting did not change") { try $0.control(["command": "mic", "enabled": !$0.micEnabled]) } }
+    @objc func togglePause() { run("The recording was not paused or resumed") { try $0.control(["command": $0.paused ? "resume" : "pause"]) } }
+    // Applies a menu command on the media queue. A refused or failed command
+    // is shown to the operator instead of being dropped.
+    private func run(_ failureTitle: String, _ command: @escaping (ArchiveCapture) throws -> Void) {
+        capture?.queue.async { [weak self] in
+            guard let capture = self?.capture else { return }
+            do { try command(capture) } catch {
+                let detail = error.localizedDescription
+                DispatchQueue.main.async {
+                    let alert = NSAlert(); alert.alertStyle = .warning
+                    alert.messageText = failureTitle
+                    alert.informativeText = detail + "\nThe menu bar item shows the current recording state."
+                    NSApp.activate(ignoringOtherApps: true); alert.runModal()
+                }
+            }
+            capture.refreshStatus()
+        }
+    }
     @objc func stop() { capture?.requestStop() }
 }
 
