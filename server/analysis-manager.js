@@ -28,13 +28,30 @@ function parseObject(text) {
   throw fail('The model did not return valid structured output. Its raw response is saved; retry with a compatible model.');
 }
 function cleanText(value, max = 12000) { return typeof value === 'string' ? value.slice(0, max).replace(/\0/g, '') : ''; }
+// A pasted transcript (the import field's limit) and one transcript line.
+const MAX_IMPORTED = 800000, MAX_LINE = 16000;
+// Plain text as lines of at most MAX_LINE characters, cut after a line break where there is one. Nothing is dropped
+// but whitespace-only pieces.
+function importedLines(text) {
+  const pieces = [];
+  let rest = text;
+  while (rest.length > MAX_LINE) {
+    let cut = rest.lastIndexOf('\n', MAX_LINE - 1) + 1 || MAX_LINE;
+    if (cut === MAX_LINE && /[\uD800-\uDBFF]/.test(rest[cut - 1])) cut--; // Never between the halves of one character.
+    pieces.push(rest.slice(0, cut)); rest = rest.slice(cut);
+  }
+  return [...pieces, rest].filter(piece => piece.trim());
+}
 function transcriptSegments(value, durationMs) {
-  const raw = typeof value === 'string' ? (() => { try { return JSON.parse(value); } catch { return [{ text: value, startMs: 0, endMs: durationMs, timingAccuracy: 'whole-meeting-import' }]; } })() : value;
+  const plain = text => importedLines(text).map(piece => ({ text: piece, startMs: 0, endMs: durationMs, timingAccuracy: 'whole-meeting-import' }));
+  const raw = typeof value === 'string' ? (() => { try { return JSON.parse(value); } catch { return plain(value); } })() : value;
   const segments = Array.isArray(raw) ? raw : raw?.segments;
   if (!Array.isArray(segments) || !segments.length || segments.length > 20000) throw fail('Supply transcript text or a JSON array with text, startMs, and endMs.');
+  const long = segments.findIndex(s => typeof s?.text === 'string' && s.text.length > MAX_LINE);
+  if (long >= 0) throw fail(`Transcript line ${long + 1} is longer than 16,000 characters. Split it into shorter lines.`);
   // Meeting-time order before IDs are given: a transcriber may return its sources one after the other.
   return segments.map(s => ({ s, startMs: Number(s.startMs), endMs: Number(s.endMs) })).sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs).map(({ s, startMs, endMs }, index) => {
-    const text = cleanText(s.text, 16000);
+    const text = cleanText(s.text, MAX_LINE);
     if (!text.trim() || !Number.isFinite(startMs) || !Number.isFinite(endMs) || startMs < 0 || endMs < startMs || endMs > durationMs + 1000) throw fail('Transcript timestamps must be finite and within the recording timeline.');
     return { id: `t${String(index + 1).padStart(6, '0')}`, source: ['system', 'microphone'].includes(s.source) ? s.source : 'imported', startMs, endMs, text,
       speaker: null, language: cleanText(s.language, 100) || null, timingAccuracy: cleanText(s.timingAccuracy || s.timing, 100) || 'ASR-estimated',
@@ -192,7 +209,8 @@ class AnalysisManager {
       if (actualHash !== doc.sha256) throw fail(`The imported document changed: ${doc.name}. Import the revised document as a new copy before including context.`);
       return { ...doc, sha256: actualHash };
     }), brief: this.brief(id) };
-    const imported = settings.tasks.transcription.provider === 'imported-transcript' ? cleanText(options.transcript, 800000) : null;
+    if (typeof options.transcript === 'string' && options.transcript.length > MAX_IMPORTED) throw fail(`A pasted transcript can have at most 800,000 characters; this one has ${options.transcript.length.toLocaleString('en-US')}.`);
+    const imported = settings.tasks.transcription.provider === 'imported-transcript' ? cleanText(options.transcript, MAX_IMPORTED) : null;
     if (settings.tasks.transcription.provider === 'imported-transcript' && !imported?.trim()) throw fail('Paste a transcript before starting analysis.');
     const media = [...plan.audio, ...plan.video].map(s => { const stat = fs.statSync(relativeFile(this.store.dir(id), s.path)); return { path: s.path, bytes: stat.size, modifiedMs: stat.mtimeMs }; });
     // The context pack's glossary terms go to the Neural Engine transcriber only. Recorded here, they are part of the run's

@@ -28,11 +28,12 @@ function json(res, code, body) {
   res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
   res.end(JSON.stringify(body));
 }
-async function body(req) {
+// A request body: 1 MB, or `limit` bytes for a route that carries a pasted transcript.
+async function body(req, limit = 1024 * 1024) {
   let size = 0; const chunks = [];
   for await (const chunk of req) {
     size += chunk.length;
-    if (size > 1024 * 1024) throw Object.assign(new Error('Request too large'), { statusCode: 413 });
+    if (size > limit) throw Object.assign(new Error('Request too large'), { statusCode: 413 });
     chunks.push(chunk);
   }
   try { return JSON.parse(Buffer.concat(chunks).toString() || '{}'); }
@@ -222,7 +223,7 @@ function createRecorderServer(options = {}) {
           }
           if (action === 'analysis' && req.method === 'GET') return json(res, 200, file ? analysis.result(id, file) : analysis.state(id));
           if (action === 'analysis-preview' && req.method === 'POST') return json(res, 200, analysis.preview(id, await body(req)));
-          if (action === 'analysis' && req.method === 'POST') { if (server.shuttingDown) return json(res, 503, { error: 'The app is quitting.' }); return json(res, 202, analysis.start(id, await body(req))); }
+          if (action === 'analysis' && req.method === 'POST') { if (server.shuttingDown) return json(res, 503, { error: 'The app is quitting.' }); return json(res, 202, analysis.start(id, await body(req, 4 * 1024 * 1024))); } // 800,000 characters of pasted text, up to 3 bytes each.
           if (action === 'analysis-pause' && req.method === 'POST') return json(res, 200, await analysis.cancel(id, (await body(req)).runId));
           if (action === 'project' && req.method === 'PUT') return json(res, 200, projects.assign(id, (await body(req)).projectId));
           if (action === 'analysis-context' && req.method === 'GET') {

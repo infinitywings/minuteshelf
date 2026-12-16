@@ -191,6 +191,32 @@ test('a two-source transcript is in meeting-time order, and its line IDs follow 
   const file = fs.readFileSync(path.join(f.store.dir(f.meeting.id), 'outputs', job.id, 'transcript.jsonl'), 'utf8').trim().split('\n').map(JSON.parse);
   assert.deepEqual(file.map(l => l.text), ['S1', 'M1', 'S2', 'S3', 'M2'], 'the transcript file agents read has the same order');
 });
+test('a long pasted transcript reaches the transcript whole, in bounded lines, through the app route', async t => {
+  const { createRecorderServer } = require('../server/index');
+  const f = fixture(t), runtime = createRecorderServer({ dataDir: f.root, store: f.store, artifacts: f.artifacts, analysis: f.manager, config: defaults, token: 'import-test' });
+  await new Promise(resolve => runtime.server.listen(0, '127.0.0.1', resolve)); t.after(() => runtime.server.close());
+  const post = (route, value) => fetch(`http://127.0.0.1:${runtime.server.address().port}/api/meetings/${f.meeting.id}/${route}`,
+    { method: 'POST', headers: { Authorization: 'Bearer import-test', 'Content-Type': 'application/json' }, body: JSON.stringify(value) });
+  // 800,000 characters, the field's own limit: Chinese lines, 2.4 MB as UTF-8.
+  const line = '我们讨论了预算审批流程和下周的发布计划。'.repeat(5) + '\n', pasted = line.repeat(Math.floor(800000 / line.length)) + '结束'.repeat((800000 % line.length) / 2);
+  assert.equal(pasted.length, 800000);
+  const { settingsRevision } = await (await post('analysis-preview', {})).json();
+  const started = await post('analysis', { settingsRevision, transcript: pasted });
+  assert.equal(started.status, 202, await started.clone().text());
+  await idle(f.manager);
+  const lines = f.manager.result(f.meeting.id, (await started.json()).id).transcript;
+  assert.equal(lines.map(l => l.text).join(''), pasted, 'nothing is dropped');
+  assert.ok(lines.length >= 50 && lines.every(l => l.text.length <= 16000 && l.timingAccuracy === 'whole-meeting-import' && l.startMs === 0 && l.endMs === 10000));
+  assert.ok(lines.slice(0, -1).every(l => l.text.endsWith('\n')), 'lines are cut after a line break');
+  const tooLong = await post('analysis', { settingsRevision, transcript: pasted + 'x' });
+  assert.equal(tooLong.status, 400); assert.match((await tooLong.json()).error, /800,000 characters/);
+});
+test('a structured transcript line longer than 16,000 characters is refused, not cut', () => {
+  assert.throws(() => transcriptSegments(JSON.stringify([{ text: 'x'.repeat(16001), startMs: 0, endMs: 1000 }]), 10000), /line 1 is longer than 16,000 characters/);
+  assert.equal(transcriptSegments(JSON.stringify([{ text: 'x'.repeat(16000), startMs: 0, endMs: 1000 }]), 10000)[0].text.length, 16000);
+  const unbroken = transcriptSegments('y'.repeat(40000), 10000);
+  assert.deepEqual(unbroken.map(l => l.text.length), [16000, 16000, 8000], 'text without line breaks is cut at the bound');
+});
 test('changed transcript refuses checkpoint reuse instead of mixing evidence runs', async t => {
   const f = fixture(t); const job = start(f); await idle(f.manager);
   assert.throws(() => start(f, { retryRunId: job.id, transcript: 'Changed imported transcript.' }), /changed/);
