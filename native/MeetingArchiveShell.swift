@@ -54,6 +54,8 @@ protocol RecordingNotifier: AnyObject {
 // window hidden.
 @MainActor final class RecordingAttention {
     static let lossThreshold = 10.0
+    // From this age of the recorder's media snapshot, no source is confirmed.
+    static let staleSnapshot = 5.0
     // A flapping source gets at most one loss notice per interval.
     static let minimumInterval = 120.0
     // `waiting` means no buffer has arrived since the recorder started. Sources
@@ -90,6 +92,22 @@ protocol RecordingNotifier: AnyObject {
             }
             let capture = recording["capture"] as? [String: Any] ?? [:]
             let title = recording["title"] as? String ?? "Meeting"
+            // The heartbeat runs apart from the media queue. When that queue
+            // stops answering, the picture and audio values are its last
+            // snapshot: nothing in them is confirmed, so they are not read.
+            let snapshotAge = (capture["mediaQueueAgeSeconds"] as? NSNumber)?.doubleValue ?? 0
+            update(&parts["recorder", default: Watch()], lost: snapshotAge >= Self.lossThreshold, returned: snapshotAge < Self.staleSnapshot, now: now) {
+                notifier.post(identifier: "unconfirmed-" + id, title: "Recording not confirmed",
+                    body: "MinuteShelf cannot confirm that the meeting “\(title)” is still being recorded. Its recorder has not reported on the picture or sound for \(Int(snapshotAge)) seconds."
+                        + " To keep what was recorded, choose Stop and Save in the MinuteShelf menu bar item, then start a new recording.")
+            } back: {
+                notifier.post(identifier: "unconfirmed-" + id, title: "Recording confirmed again",
+                    body: "MinuteShelf's recorder is reporting on “\(title)” again.")
+            }
+            guard snapshotAge < Self.staleSnapshot else {
+                for key in parts.keys where key != "recorder" { parts[key]?.troubleSince = nil }
+                continue
+            }
             let missing = (capture["pictureMissingSeconds"] as? NSNumber)?.doubleValue
             let sources = (capture["audioSources"] as? [String: Any] ?? [:]).compactMapValues { ($0 as? [String: Any])?["state"] as? String }
             func others(than part: String) -> String { Self.otherParts(excluding: part, pictureMissing: missing != nil, sources: sources) }

@@ -892,6 +892,15 @@ final class ArchiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
             let age = CMTimeGetSeconds(CMTimeSubtract(now, refreshed))
             status["mediaQueueAgeSeconds"] = age
             if age > 2 && status["state"] as? String == "recording" { missing = max(missing ?? 0, age) }
+            // The menu-bar title is otherwise set from the blocked media queue
+            // and would keep saying that recording continues.
+            if age >= 5 && status["state"] as? String == "recording" {
+                DispatchQueue.main.async {
+                    self.controls?.item.button?.title = "⚠ Recording · Not Confirmed"
+                    self.controls?.item.button?.setAccessibilityLabel("MinuteShelf: Recording not confirmed")
+                    self.controls?.item.button?.toolTip = "MinuteShelf cannot confirm that the meeting is still being recorded. Choose Stop and Save to keep what was recorded."
+                }
+            }
         }
         if let missing = missing { status["pictureMissingSeconds"] = missing }
         try atomicJSON(status, at: directory.appendingPathComponent("capture-status.json"))

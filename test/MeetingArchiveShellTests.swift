@@ -72,6 +72,7 @@ import WebKit
         try recordingBarAppearance()
         try await quitWhileSaving()
         try await recordingWatchRunsUntilCancelled()
+        try staleRecorderSnapshot()
         print("MeetingArchiveShellTests: \(checks) checks passed (no UI, permissions, or user data opened).")
     }
 
@@ -139,6 +140,32 @@ import WebKit
                   "The watch keeps polling and notifies a loss that starts after earlier polls")
         watch.cancel(); await watch.value
         try check(polls == 12, "Cancelling the watch at termination ends it")
+    }
+
+    // A media queue that stops answering leaves the last audio snapshot in the
+    // status. From 5 seconds nothing in it is confirmed: no notice may say a
+    // source continues, and the stall has a notice of its own.
+    @MainActor static func staleRecorderSnapshot() throws {
+        func active(age: Double?, mic: String = "live") -> [String: Any] {
+            var capture: [String: Any] = ["state": "recording",
+                "audioSources": ["microphone": ["state": mic], "system": ["state": "live"]]]
+            // The recorder counts a blocked media queue as missing picture.
+            if let age { capture["mediaQueueAgeSeconds"] = age; if age > 2 { capture["pictureMissingSeconds"] = age } }
+            return ["id": "stuck", "title": "Budget review", "status": "recording", "capture": capture]
+        }
+        let start = Date(timeIntervalSince1970: 4_000_000)
+        let notifier = FakeNotifier(), attention = RecordingAttention(notifier: notifier)
+        for second in stride(from: 0.0, through: 8.0, by: 2) { attention.observe(active: [active(age: second)], at: start.addingTimeInterval(second)) }
+        try check(notifier.posted.isEmpty, "A media snapshot younger than 10 seconds does not notify yet")
+        for second in stride(from: 10.0, through: 30.0, by: 2) { attention.observe(active: [active(age: second, mic: "stalled")], at: start.addingTimeInterval(second)) }
+        try check(notifier.posted.count == 1, "A stalled recorder notifies once, not once per source: \(notifier.posted.map(\.title))")
+        try check(notifier.posted.first?.identifier == "unconfirmed-stuck", "The stall has its own notice")
+        try check(notifier.posted.first?.body.contains("MinuteShelf cannot confirm that the meeting “Budget review” is still being recorded.") == true,
+                  "The notice says the recording cannot be confirmed")
+        try check(!notifier.posted.contains { $0.body.contains("continue") }, "A stale snapshot never claims that anything continues")
+        attention.observe(active: [active(age: 0.4)], at: start.addingTimeInterval(32))
+        try check(notifier.posted.count == 2 && notifier.posted.last?.identifier == "unconfirmed-stuck"
+                  && notifier.posted.last?.title == "Recording confirmed again", "A fresh snapshot ends the stall notice")
     }
 
     final class FakeNotifier: RecordingNotifier {
