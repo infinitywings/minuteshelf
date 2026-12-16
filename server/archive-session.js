@@ -80,7 +80,8 @@ class SessionManager {
     for (const [id, p] of this.previews) if (p.expires < Date.now()) this.previews.delete(id);
     return { ...response, target, previewID };
   }
-  async start(body) {
+  // whileStarting(meetingId) runs once the recorder is launched, while it starts: work that must not delay the start.
+  async start(body, { whileStarting } = {}) {
     if (this.starting || this.store.active().length) throw Object.assign(new Error('A recording is already running.'), { statusCode: 409 });
     const target = captureTarget(body);
     const p = this.previews.get(body.previewID);
@@ -101,7 +102,7 @@ class SessionManager {
       const selection = { target, [target.kind]: source, microphone: body.microphone, microphoneID: body.microphone ? body.microphoneID : null,
         systemAudio: body.systemAudio, userConfirmedAt: new Date().toISOString() };
       const preset = { ...this.config.recording, fps: body.fps };
-      meeting = this.store.create(selection, preset, body.title);
+      meeting = this.store.create(selection, preset, body.title, { agentRead: body.agentRead });
       const args = ['record', '--dir', this.store.raw(meeting.id), `--${target.kind}`, String(target.id),
         '--fps', String(preset.fps), '--max-edge', String(preset.maxLongEdgePixels), '--bitrate', String(preset.bitrate),
         '--segment-seconds', String(preset.segmentSeconds)];
@@ -111,6 +112,7 @@ class SessionManager {
       let spawnError;
       child.on('error', error => { spawnError = error; });
       child.unref();
+      try { whileStarting?.(meeting.id); } catch (error) { console.error(`Meeting ${meeting.id}: ${error.message}`); }
       const until = Date.now() + 30000;
       while (Date.now() < until) {
         if (spawnError) throw spawnError;

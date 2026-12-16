@@ -24,8 +24,16 @@ function fixture(t, { start } = {}) {
   const store = new ArchiveStore(root), projects = new ProjectStore(root, store);
   const make = title => { const m = store.create({ window: { id: 1, app: 'Fixture', title: 'Synthetic' }, microphone: false, systemAudio: false }, defaults.recording, title); m.status = 'failed'; store.save(m); return m; };
   const meeting = make('Planning'), other = make('Other');
-  const sessions = { binary: '/nonexistent', starting: false, previews: new Map(),
-    start: start || (async body => { const m = make(body.title || 'Recorded'); m.status = 'recording'; store.save(m); return m; }) };
+  // As SessionManager.start: the meeting is created with the start options, then whileStarting runs while the
+  // recorder starts, before the start resolves.
+  const sessions = { binary: '/nonexistent', starting: false, previews: new Map(), startCalls: 0, attachedBeforeResolve: [],
+    start: start || (async (body, { whileStarting } = {}) => {
+      sessions.startCalls++;
+      const m = store.create({ window: { id: 1, app: 'Fixture', title: 'Synthetic' }, microphone: false, systemAudio: false }, defaults.recording, body.title || 'Recorded', { agentRead: body.agentRead });
+      whileStarting?.(m.id);
+      sessions.attachedBeforeResolve.push(fs.existsSync(packs.packFile(store.dir(m.id), true)));
+      m.status = 'recording'; store.save(m); return m;
+    }) };
   const runtime = createRecorderServer({ dataDir: root, store, projects, sessions, config: defaults, token: 'inbox-test' });
   runtime.inbox.ensure();
   runtime.inbox.log = () => {};
@@ -38,7 +46,7 @@ function fixture(t, { start } = {}) {
   };
   const receipt = id => JSON.parse(fs.readFileSync(path.join(done, `${id}.json`), 'utf8')).receipt;
   const meetingPack = id => packs.readPack(packs.packFile(store.dir(id), true));
-  return { root, store, projects, runtime, inbox: runtime.inbox, meeting, other, pending, done, submit, receipt, meetingPack, make };
+  return { root, store, projects, runtime, sessions, inbox: runtime.inbox, meeting, other, pending, done, submit, receipt, meetingPack, make };
 }
 async function listen(t, f) {
   await new Promise(resolve => f.runtime.server.listen(0, '127.0.0.1', resolve));
@@ -493,6 +501,10 @@ test('starting a recording for an upcoming meeting copies its pack and project; 
   const started = await request('POST', '/api/record/start', { title: 'Group meeting', upcomingId: goodId });
   assert.equal(started.status, 201);
   assert.deepEqual(started.body.upcoming, { id: goodId, attached: true, contextPack: true });
+  assert.deepEqual(f.sessions.attachedBeforeResolve, [true], 'the pack is attached while the recorder starts, not after');
+  const stored = (await request('GET', `/api/meetings/${started.body.id}`)).body.upcomingAttachment;
+  assert.deepEqual({ ...stored, at: undefined }, { upcomingId: goodId, attached: true, contextPack: true, at: undefined }, 'the outcome is stored with the meeting');
+  assert.equal(started.body.projectId, project.id, 'without a projectId the prepared meeting\'s project is the default');
   const pack = f.meetingPack(started.body.id);
   assert.deepEqual(pack.glossary.map(e => e.term), ['SINDy', 'Alice Zhang']);
   assert.equal(pack.origin.upcomingId, goodId);
@@ -508,8 +520,50 @@ test('starting a recording for an upcoming meeting copies its pack and project; 
   assert.equal(damaged.body.upcoming.attached, false);
   assert.match(damaged.body.upcoming.error, /damaged/);
   assert.equal(f.runtime.upcoming.get(brokenId).state, 'open', 'it stays available to try again');
+  assert.equal((await request('GET', `/api/meetings/${damaged.body.id}`)).body.upcomingAttachment.attached, false);
   for (const upcomingId of ['../../etc', 42]) assert.equal((await request('POST', '/api/record/start', { title: 'x', upcomingId })).body.upcoming.attached, false);
-  assert.equal((await request('POST', '/api/record/start', { title: 'Plain' })).body.upcoming, undefined);
+  const plain = await request('POST', '/api/record/start', { title: 'Plain' });
+  assert.equal(plain.body.upcoming, undefined); assert.equal(plain.body.projectId, null);
+  assert.equal((await request('GET', `/api/meetings/${plain.body.id}`)).body.upcomingAttachment, null);
+});
+
+test('the start request carries the final project, applied once; null means no project even for a prepared meeting', async t => {
+  const f = fixture(t), request = await listen(t, f);
+  const prepared = f.projects.create({ name: 'Prepared' }), chosen = f.projects.create({ name: 'Chosen' });
+  const upcomingFor = title => { const id = f.submit('upcoming-meeting', { title, project: prepared.id }); f.inbox.processPending(); return idForProposal(id); };
+  const assigned = [], assign = f.projects.assign.bind(f.projects);
+  f.projects.assign = (meetingId, projectId) => { assigned.push(projectId); return assign(meetingId, projectId); };
+  const none = await request('POST', '/api/record/start', { title: 'A', upcomingId: upcomingFor('A'), projectId: null });
+  assert.equal(none.status, 201); assert.equal(none.body.projectId, null); assert.equal(f.projects.assignment(none.body.id), null);
+  const other = await request('POST', '/api/record/start', { title: 'B', upcomingId: upcomingFor('B'), projectId: chosen.id });
+  assert.equal(other.body.projectId, chosen.id); assert.equal(f.projects.assignment(other.body.id), chosen.id);
+  const direct = await request('POST', '/api/record/start', { title: 'C', projectId: chosen.id });
+  assert.equal(f.projects.assignment(direct.body.id), chosen.id);
+  assert.deepEqual(assigned, [chosen.id, chosen.id], 'one assignment per start, never the prepared project first');
+  const gone = await request('POST', '/api/record/start', { title: 'D', projectId: '00000000-0000-0000-0000-000000000000' });
+  assert.equal(gone.status, 201, 'a project deleted meanwhile does not stop the recording');
+  assert.equal(gone.body.projectId, null); assert.match(gone.body.projectError, /not found|exist/i);
+  const calls = f.sessions.startCalls;
+  for (const projectId of [42, '', 'x'.repeat(200)]) assert.equal((await request('POST', '/api/record/start', { title: 'E', projectId })).status, 400);
+  assert.equal(f.sessions.startCalls, calls, 'an invalid project is refused before the recorder starts');
+});
+
+test('agentRead on start decides the new meeting\'s agent access before its manifest exists', async t => {
+  const f = fixture(t), request = await listen(t, f), seen = [];
+  const create = f.store.create.bind(f.store);
+  f.store.create = (...args) => { const before = f.store.beforeManifest; f.store.beforeManifest = (directory, options) => { before(directory, options); seen.push([fs.existsSync(path.join(directory, 'manifest.json')), JSON.parse(fs.readFileSync(path.join(directory, 'agent-access.json'), 'utf8')).read]); }; try { return create(...args); } finally { f.store.beforeManifest = before; } };
+  const off = await request('POST', '/api/record/start', { title: 'Private', agentRead: false });
+  assert.equal(off.status, 201); assert.deepEqual(off.body.agentAccess.read, false);
+  assert.deepEqual((await request('GET', `/api/meetings/${off.body.id}/agent-access`)).body.read, false);
+  await request('PUT', '/api/settings/agent-access-default', { read: false });
+  const on = await request('POST', '/api/record/start', { title: 'Shared', agentRead: true });
+  assert.equal(on.body.agentAccess.read, true, 'an explicit choice wins over the data-folder default');
+  const fallback = await request('POST', '/api/record/start', { title: 'Default' });
+  assert.equal(fallback.body.agentAccess.read, false, 'without agentRead the default applies');
+  assert.deepEqual(seen, [[false, false], [false, true], [false, false]], 'written before the manifest');
+  const calls = f.sessions.startCalls;
+  assert.equal((await request('POST', '/api/record/start', { title: 'x', agentRead: 'no' })).status, 400);
+  assert.equal(f.sessions.startCalls, calls);
 });
 
 test('the desktop service listens first, then processes the inbox, and stops the timer on shutdown', { timeout: 20000 }, async t => {
