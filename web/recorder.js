@@ -2,7 +2,7 @@
 const $ = id => document.getElementById(id);
 const stateNames = { starting:'Starting', recording:'Recording', paused:'Paused', finalizing:'Saving', recorded:'Saved', partial:'Partially saved · Gaps detected', failed:'Recording failed', unavailable:'Archive unavailable' };
 let current = null, selected = null, previewID = null, connected = false, notesDirty = false;
-let captureSources = { windows:[], displays:[] }, sourceListRevision = 0, previewRequestRevision = 0;
+let captureSources = { windows:[], displays:[] }, sourceListRevision = 0, previewRequestRevision = 0, sourcesLoaded = false;
 let localProjects = [], meetingCatalog = [], deletedMeetings = [], lastProjectId = null, projectViewId = null, view = 'home', firstRefresh = true;
 let artifactState = null, exportSignature = '', exportPolling = false;
 let notesTimer = null, notesRevision = 0, notesSaving = null, notesMeetingId = null, meetingTab = 'notes';
@@ -295,8 +295,12 @@ function setStart() {
     : $('mic').checked && permissionState.microphone !== 'granted' ? 'Allow microphone access, or turn off Record microphone.'
     : $('mic').checked && !$('mic-device').value ? 'Choose a microphone in Audio, or turn off Record microphone.'
     : '';
+  // Without the microphone the operator's own side of the conversation is
+  // lost, so this stays in the start status whatever else blocks Start.
+  const micOff = !$('mic').checked && $('system').checked ? ' Your microphone will not be recorded.' : '';
   $('start').disabled = !!blocked;
-  $('start-status').textContent = blocked || (noAudioSelected() ? 'No audio will be recorded. Turn on system audio or the microphone.' : 'Ready to record.');
+  $('start-status').textContent = (blocked || (noAudioSelected() ? 'No audio will be recorded. Turn on system audio or the microphone.' : 'Ready to record.')) + micOff;
+  $('mic-include').hidden = $('mic').checked;
 }
 function noAudioSelected() { return !$('mic').checked && !$('system').checked; }
 // Picture-only recording stays possible, but never by accident. Cancel is
@@ -371,6 +375,12 @@ async function settingsPermissionAction(action, permission) {
     throw error;
   } finally { renderSettingsPermissions(); publishDesktopState(); }
 }
+function renderMicrophones(microphones) {
+  const previous = $('mic-device').value;
+  $('mic-device').replaceChildren(new Option(microphones.length ? 'Choose a microphone' : 'No microphone found', ''), ...microphones.map(m => new Option(m.name, m.id)));
+  if (microphones.some(m => m.id === previous)) $('mic-device').value = previous;
+  else if (microphones.length === 1) $('mic-device').value = microphones[0].id;
+}
 async function loadSources() {
   const revision = ++sourceListRevision;
   resetPreview();
@@ -379,11 +389,21 @@ async function loadSources() {
   const data = await api('/api/sources');
   if (revision !== sourceListRevision) return;
   captureSources = { windows:data.windows || [], displays:data.displays || [] }; renderCaptureTargets();
-  const previousMic = $('mic-device').value;
-  $('mic-device').replaceChildren(new Option('Choose a microphone','')); for (const m of data.microphones) $('mic-device').append(new Option(m.name,m.id));
-  if (data.microphones.some(m => m.id === previousMic)) $('mic-device').value = previousMic;
-  else if (data.microphones.length === 1) $('mic-device').value = data.microphones[0].id;
+  renderMicrophones(data.microphones || []); sourcesLoaded = true;
   setStart();
+}
+// Access granted outside the page, in System Settings, lists the sources as
+// soon as it is seen, without Refresh list.
+async function checkPermissions(request) {
+  await updatePermissions(request);
+  if (view === 'setup' && !sourcesLoaded && permissionState?.screenRecording === 'granted') await loadSources();
+}
+// A microphone list found empty is listed again when the microphone is
+// turned on; the preview and the window list are kept.
+async function relistMicrophones() {
+  if (view !== 'setup' || !sourcesLoaded || $('mic-device').children.length > 1) return;
+  const revision = sourceListRevision, data = await api('/api/sources');
+  if (revision === sourceListRevision && view === 'setup') { renderMicrophones(data.microphones || []); setStart(); }
 }
 function renderSettingsPermissions() {
   const labels = { granted:'Allowed', 'not-granted':'Not allowed', 'not-determined':'Not requested', denied:'Denied', restricted:'Restricted by system policy' };
@@ -475,7 +495,7 @@ $('upcoming-dismiss').onclick = run(async () => {
 async function newMeeting() {
   if (notesDirty) await flushNotes();
   clearPlayback(); const revision = meetingLoadRevision;
-  showView('setup'); resetPreview(); $('title').value = ''; $('setup-project').value = lastProjectId || ''; $('heading').textContent = 'New meeting'; $('title').focus(); window.scrollTo(0, 0);
+  showView('setup'); resetPreview(); sourcesLoaded = false; $('system').checked = true; $('title').value = ''; $('setup-project').value = lastProjectId || ''; $('heading').textContent = 'New meeting'; $('title').focus(); window.scrollTo(0, 0);
   renderUpcoming([], ''); void loadUpcoming(revision);
   await refresh();
   if (view === 'setup' && revision === meetingLoadRevision) await loadSources();
@@ -1377,8 +1397,8 @@ $('assign-project').onclick = run(async () => {
 $('open-project').onclick = run(() => openProject(current.projectId));
 $('auth-form').onsubmit = event => { event.preventDefault(); run(() => authenticate($('token').value))(); };
 $('sources').onclick = run(loadSources);
-$('permissions-refresh').onclick = run(() => updatePermissions());
-$('permission-screen-request').onclick = run(() => updatePermissions({ screen:true }));
+$('permissions-refresh').onclick = run(() => checkPermissions());
+$('permission-screen-request').onclick = run(() => checkPermissions({ screen:true }));
 $('permission-microphone-request').onclick = run(() => updatePermissions({ microphone:$('mic').checked }));
 for (const [id, permission] of [['permission-screen-settings','screen'], ['permission-microphone-settings','microphone']]) {
   $(id).onclick = run(() => openPermissionSettings(permission));
@@ -1395,7 +1415,11 @@ $('preview').onclick = run(async () => {
   $('confirmed').disabled = false; $('confirmed').checked = false; setStart();
 });
 for (const id of ['confirmed','mic-device','system']) $(id).onchange = setStart;
-$('mic').onchange = run(async () => { renderPermissions(); if ($('mic').checked) await updatePermissions({ microphone:true }); });
+$('mic').onchange = run(async () => { renderPermissions(); if ($('mic').checked) { await updatePermissions({ microphone:true }); await relistMicrophones(); } });
+$('mic-include').onclick = run(async () => {
+  $('mic').checked = true; await $('mic').onchange();
+  if (!$('mic-device').value) $('mic-device').focus();
+});
 $('start').onclick = run(async () => {
   $('start').disabled = true;
   try { if (noAudioSelected() && !await confirmPictureOnly()) return;
@@ -1495,5 +1519,5 @@ window.addEventListener('keydown', event => {
 });
 Object.defineProperty(window, 'MeetingArchiveDesktop', { value:Object.freeze({ perform:performDesktopAction, prepareToClose, enableNativeShell, snapshot:desktopSnapshot, dispatch:dispatchDesktopAction }), writable:false, configurable:false });
 window.addEventListener('beforeunload', event => { if (notesDirty) { event.preventDefault(); event.returnValue = ''; } });
-window.addEventListener('focus', () => { if (connected && (view === 'setup' || $('settings-dialog').open)) updatePermissions().catch(error => showMessage(error.message)); });
+window.addEventListener('focus', () => { if (connected && (view === 'setup' || $('settings-dialog').open)) checkPermissions().catch(error => showMessage(error.message)); });
 (async () => { const fragment = new URLSearchParams(location.hash.slice(1)); const token = fragment.get('token'); if (token) history.replaceState(null,'',location.pathname); try { if (token) await authenticate(token); else await refresh(); } catch (error) { $('auth').hidden = false; showMessage(error.message); } })();

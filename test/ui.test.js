@@ -1776,7 +1776,7 @@ test('system audio is recorded by default', () => {
 test('with both audio sources off, the start status says so and Start asks before recording picture only', async () => {
   const starts = [], ui = readyToRecord(starts);
   ui.get('system').checked = true; ui.get('system').onchange();
-  assert.equal(ui.get('start-status').textContent, 'Ready to record.');
+  assert.equal(ui.get('start-status').textContent, 'Ready to record. Your microphone will not be recorded.');
   ui.get('system').checked = false; ui.get('system').onchange();
   assert.equal(ui.get('start').disabled, false, 'picture-only recording is still allowed');
   assert.equal(ui.get('start-status').textContent, 'No audio will be recorded. Turn on system audio or the microphone.');
@@ -1791,6 +1791,67 @@ test('with both audio sources off, the start status says so and Start asks befor
   const confirmed = ui.get('start').click(); await tick();
   await ui.get('no-audio-confirm').click(); await confirmed;
   assert.equal(starts.length, 1); assert.equal(starts[0].systemAudio, false); assert.equal(starts[0].microphone, false);
+});
+
+// Starting with the microphone off loses the operator's side of the
+// conversation. Say so before Start, and make including it one step.
+function microphoneSetupHarness({ screen = 'granted', microphones = [[{ id:'builtin', name:'MacBook Microphone' }, { id:'headset', name:'Headset Microphone' }]] } = {}) {
+  let screenState = screen; const lists = [...microphones], requests = [];
+  const ui = harness((url, options) => {
+    requests.push(url);
+    if (url === '/api/permissions') return { screenRecording:screenState, microphone:'granted' };
+    if (url === '/api/permissions/request') return { screenRecording:screenState, microphone:'granted' };
+    if (url === '/api/sources') return { windows:[{ id:7, app:'Meeting', title:'Call' }], displays:[], microphones:lists.length > 1 ? lists.shift() : lists[0] };
+    if (url === '/api/status') return statusFixture;
+    if (url === '/api/meetings' || url === '/api/projects') return [];
+    throw new Error(url);
+  });
+  ui.run("view='setup'; connected=true; $('system').checked=true;");
+  return { ui, requests, grantScreen:() => { screenState = 'granted'; } };
+}
+
+test('with the microphone off, the start status says it will not be recorded and offers to include it', async () => {
+  const { ui } = microphoneSetupHarness();
+  await ui.get('sources').click();
+  assert.match(ui.get('start-status').textContent, /^Choose a window and preview it before starting\. Your microphone will not be recorded\.$/);
+  ui.run("previewID='preview'; $('window').value='7'; $('confirmed').checked=true; setStart();");
+  assert.equal(ui.get('start').disabled, false);
+  assert.equal(ui.get('start-status').textContent, 'Ready to record. Your microphone will not be recorded.');
+  assert.equal(ui.get('mic-include').hidden, false);
+  assert.match(fs.readFileSync(path.join(__dirname, '../web/recorder.html'), 'utf8'), /<button id="mic-include"[^>]*>Include my microphone<\/button>/);
+  await ui.get('mic-include').click();
+  assert.equal(ui.get('mic').checked, true); assert.equal(ui.get('mic-include').hidden, true);
+  assert.equal(ui.get('start').disabled, true, 'two microphones: the operator chooses one');
+  assert.match(ui.get('start-status').textContent, /^Choose a microphone/);
+  assert.equal(ui.document.activeElement, ui.get('mic-device'));
+  ui.get('mic-device').value = 'headset'; ui.get('mic-device').onchange();
+  assert.equal(ui.get('start-status').textContent, 'Ready to record.');
+});
+
+test('screen access granted in System Settings lists windows and microphones without Refresh list', async () => {
+  for (const recheck of ['permissions-refresh', 'focus']) {
+    const { ui, grantScreen } = microphoneSetupHarness({ screen:'not-granted' });
+    await ui.run('loadSources()');
+    assert.ok(ui.get('window').children.length <= 1, 'nothing is listed before access');
+    grantScreen();
+    if (recheck === 'focus') { ui.dispatch('focus', {}); await tick(); await tick(); } else await ui.get(recheck).click();
+    assert.equal(ui.get('window').children.length, 2, recheck); assert.equal(ui.get('mic-device').children.length, 3, recheck);
+  }
+});
+
+test('an empty microphone list says so and is listed again when the microphone is turned on', async () => {
+  const { ui } = microphoneSetupHarness({ microphones:[[], [{ id:'builtin', name:'MacBook Microphone' }]] });
+  await ui.get('sources').click();
+  assert.deepEqual(ui.get('mic-device').children.map(option => option.textContent), ['No microphone found']);
+  ui.get('mic').checked = true; await ui.get('mic').onchange();
+  assert.equal(ui.get('mic-device').value, 'builtin', 'the one microphone found is chosen without a manual refresh');
+});
+
+test('New meeting starts with system audio on, even after a meeting recorded without it', async () => {
+  const { ui } = microphoneSetupHarness();
+  ui.get('system').checked = false;
+  await ui.run('newMeeting()');
+  assert.equal(ui.get('system').checked, true);
 });
 
 test('Start with an audio source on records without a confirmation', async () => {
