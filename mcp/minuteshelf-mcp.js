@@ -638,7 +638,7 @@ const TOOLS = [
       return result.items.length ? dataResult(value, [`meeting ${meeting.id}`, `transcript lines ${ranges(result.items.map(l => l.id))}`]) : plainResult(value);
     } },
   { name: 'get_screens', title: 'Get screen events',
-    description: 'Screen events of a meeting from its latest completed analysis: what was on screen, with evidence ID (v000001), time range in milliseconds, title, content type and the visible facts read from the picture. Paged.',
+    description: 'Screen events of a meeting from its latest analysis with a finished transcript: what was on screen, with evidence ID (v000001), time range in milliseconds, title, content type and the visible facts read from the picture. Paged.',
     inputSchema: { type: 'object', additionalProperties: false, required: ['meeting_id'], properties: { meeting_id: meetingId,
       from_ms: ms('Only events that end at or after this time.'), to_ms: ms('Only events that start at or before this time.'),
       cursor, limit: { type: 'integer', minimum: 1, maximum: 200, default: 100 } } },
