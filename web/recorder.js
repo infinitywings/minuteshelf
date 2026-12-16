@@ -655,7 +655,7 @@ async function openMeeting(id) {
     pauseAudio(); showView('meeting'); selectMeetingTab('notes');
     artifactState = null; exportSignature = ''; $('archive-path').textContent = 'Loading meeting folder…';
     $('document-list').replaceChildren(); $('artifact-list').replaceChildren(); $('export-files').replaceChildren(); $('document-state').textContent = 'Up to 100 MB per file';
-    $('document-files').value = ''; $('agent-access').disabled = true;
+    $('document-files').value = ''; agentAccessRevision++; renderAgentAccess(null);
     renderMeeting(value, true); setMeetingLoading(false); focusHeading(); window.scrollTo(0, 0);
     window.meetingAnalysis?.open(id);
     renderContextPack(null);
@@ -1200,12 +1200,26 @@ const artifactURL = (id, relative, inline = false) => `/api/meetings/${id}/artif
 function artifactLink(id, relative, name) {
   const link = document.createElement('a'); link.className = 'artifact-link'; link.dataset.focusKey = `${id}/${relative}`; link.href = artifactURL(id, relative); link.textContent = name || relative; return link;
 }
-// A refresh must not overwrite the switch while its own save is in flight.
-let agentAccessSaving = null;
+// Agent access loads on its own, never behind the file list, and shows
+// unknown until the server confirms it. Every read and save takes a new
+// revision, so a read that started before a change cannot undo it.
+let agentAccessRevision = 0;
+function renderAgentAccess(access, error = '') {
+  const box = $('agent-access');
+  box.indeterminate = !access; box.checked = access?.read === true; box.disabled = !access;
+  $('agent-access-state').textContent = access ? '' : error ? `Access unknown: ${error}` : 'Checking agent access…';
+  $('agent-access-retry').hidden = !error;
+}
+async function loadAgentAccess(id = selected, revision = meetingLoadRevision) {
+  const request = ++agentAccessRevision;
+  const fresh = () => selected === id && revision === meetingLoadRevision && request === agentAccessRevision;
+  try { const access = await api(`/api/meetings/${id}/agent-access`); if (fresh()) renderAgentAccess(access); }
+  catch (error) { if (fresh()) renderAgentAccess(null, error.message); }
+}
 async function loadArtifacts(id = selected, revision = meetingLoadRevision) {
-  const [data, access] = await Promise.all([api(`/api/meetings/${id}/artifacts`), api(`/api/meetings/${id}/agent-access`)]);
+  void loadAgentAccess(id, revision);
+  const data = await api(`/api/meetings/${id}/artifacts`);
   if (selected !== id || revision !== meetingLoadRevision) return;
-  if (agentAccessSaving !== id) { $('agent-access').checked = access.read; $('agent-access').disabled = false; }
   artifactState = data; $('archive-path').textContent = data.folder;
   updateList('document-list', [id, data.documents], root => {
     root.replaceChildren();
@@ -1249,16 +1263,17 @@ async function pollExports() {
 }
 $('open-folder').onclick = run(async () => { const id = selected, result = await post(`/api/meetings/${id}/open-folder`); if (artifactState && selected === id) $('archive-path').textContent = result.folder; });
 $('artifacts-refresh').onclick = run(() => loadArtifacts());
+$('agent-access-retry').onclick = run(() => { renderAgentAccess(null); return loadAgentAccess(); });
 $('agent-access').onchange = run(async () => {
-  const id = selected, box = $('agent-access'), read = box.checked;
-  box.disabled = true; agentAccessSaving = id;
+  const id = selected, revision = meetingLoadRevision, request = ++agentAccessRevision, box = $('agent-access'), read = box.checked;
+  box.disabled = true;
+  const fresh = () => selected === id && revision === meetingLoadRevision;
   try {
     const saved = await api(`/api/meetings/${id}/agent-access`, { method:'PUT', body:JSON.stringify({ read }) });
-    if (selected !== id) return;
-    box.checked = saved.read;
+    if (!fresh()) return;
+    if (request === agentAccessRevision) renderAgentAccess(saved);
     showMessage(saved.read ? 'Claude Code and Codex can read this meeting through MinuteShelf.' : 'Claude Code and Codex can no longer read this meeting through MinuteShelf.', 'info');
-  } catch (error) { if (selected === id) box.checked = !read; throw error; }
-  finally { if (agentAccessSaving === id) agentAccessSaving = null; if (selected === id) box.disabled = false; }
+  } catch (error) { if (fresh() && request === agentAccessRevision) renderAgentAccess({ read:!read }); throw error; }
 });
 // The data folder's access default for new meetings. A meeting takes it when
 // it is created, before anything can read it, so New meeting offers it before

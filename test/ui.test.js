@@ -60,7 +60,7 @@ function meeting(id, notes = `Notes ${id}`, title = id) {
     selection:{ window:{ app:'Test', title:'Test' }, systemAudio:false }, preset:{ fps:15 }, capture:{}, timeline:{ originPTS:{ seconds:0 } },
     segments:[], recovered:[], gaps:[], interruptedTail:[], bookmarks:[] } };
 }
-function harness(handler = () => { throw new Error('Unexpected request'); }, { native = false, trash = () => [], playback = () => ({ status:'ready',path:'exports/prepared/recording.m4a' }), agentAccess = () => ({ read:true, updatedAt:null }), agentDefault = () => ({ read:true, updatedAt:null }), contextPack = () => null, upcoming = () => [] } = {}) {
+function harness(handler = () => { throw new Error('Unexpected request'); }, { native = false, trash = () => [], playback = () => ({ status:'ready',path:'exports/prepared/recording.m4a' }), agentAccess = () => ({ read:true, updatedAt:null }), agentDefault = () => ({ read:true, updatedAt:null }), artifacts = () => ({ folder:'/test', documents:[], entries:[], exports:[], generatedContentAvailable:false }), contextPack = () => null, upcoming = () => [] } = {}) {
   const elements = new Map(), timers = new Map(), listeners = new Map(); let timerId = 0, clock = 0;
   const document = {};
   document.body = new Element('body', document); document.activeElement = document.body;
@@ -77,7 +77,7 @@ function harness(handler = () => { throw new Error('Unexpected request'); }, { n
     fetch:async (url, options = {}) => {
       let data;
       if (url === '/api/trash') data = trash();
-      else if (url.endsWith('/artifacts')) data = { folder:'/test', documents:[], entries:[], exports:[], generatedContentAvailable:false };
+      else if (url.endsWith('/artifacts')) data = await artifacts(url);
       else if (url.endsWith('/playback')) data = await playback(url, options);
       else if (url.endsWith('/agent-access') && !options.method) data = await agentAccess(url);
       else if (url === '/api/settings/agent-access-default' && !options.method) data = await agentDefault(url);
@@ -2312,4 +2312,47 @@ test('an access default that cannot be read is shown as unknown, never as on', a
   const box = ui.get('setup-agent-default');
   assert.equal(box.checked, false); assert.equal(box.indeterminate, true); assert.equal(box.disabled, true);
   assert.match(ui.get('setup-agent-default-state').textContent, /Could not check this setting: Disk error/);
+});
+
+test('agent access loads on its own: a failed file list does not hide it, and it is unknown until confirmed', async () => {
+  const access = deferred();
+  const ui = harness(url => { if (url === '/api/meetings/A' || url === '/api/meetings/B') return meeting(url.slice(-1)); throw new Error(url); },
+    { artifacts:() => ({ httpStatus:500, error:'Document provenance metadata is damaged.' }), agentAccess:url => url.endsWith('/B/agent-access') ? access.promise : { read:false, updatedAt:null } });
+  await ui.run("openMeeting('A')");
+  const box = ui.get('agent-access');
+  assert.equal(box.checked, false); assert.equal(box.disabled, false, 'access works although the file list failed');
+  const opening = ui.run("openMeeting('B')"); await tick(); await tick();
+  assert.equal(box.indeterminate, true); assert.equal(box.disabled, true); assert.equal(box.checked, false, 'never the previous meeting\'s value');
+  assert.match(ui.get('agent-access-state').textContent, /Checking agent access/);
+  access.resolve({ read:true, updatedAt:null }); await opening; await tick();
+  assert.equal(box.indeterminate, false); assert.equal(box.checked, true); assert.equal(box.disabled, false);
+  assert.equal(ui.get('agent-access-state').textContent, '');
+});
+
+test('an agent access read that fails offers Retry, and the switch stays unknown', async () => {
+  let fail = true;
+  const ui = harness(url => { if (url === '/api/meetings/A') return meeting('A'); throw new Error(url); },
+    { agentAccess:() => fail ? { httpStatus:500, error:'Disk error' } : { read:false, updatedAt:null } });
+  await ui.run("openMeeting('A')"); await tick();
+  const box = ui.get('agent-access');
+  assert.equal(box.indeterminate, true); assert.equal(box.disabled, true);
+  assert.match(ui.get('agent-access-state').textContent, /Access unknown: Disk error/); assert.equal(ui.get('agent-access-retry').hidden, false);
+  fail = false; await ui.get('agent-access-retry').onclick(); await tick();
+  assert.equal(box.indeterminate, false); assert.equal(box.checked, false); assert.equal(box.disabled, false); assert.equal(ui.get('agent-access-retry').hidden, true);
+});
+
+test('a slow access read that started before a change cannot undo the saved change', async () => {
+  let slow = null;
+  const ui = harness((url, options) => {
+    if (url === '/api/meetings/A') return meeting('A');
+    if (url === '/api/meetings/A/agent-access' && options.method === 'PUT') return { read:JSON.parse(options.body).read, updatedAt:'2026-12-16T12:00:00Z' };
+    throw new Error(url);
+  }, { agentAccess:() => slow ? slow.promise : { read:true, updatedAt:null } });
+  await ui.run("openMeeting('A')"); await tick();
+  const box = ui.get('agent-access'); assert.equal(box.checked, true);
+  slow = deferred(); const refreshing = ui.run('loadArtifacts()'); await tick();
+  box.checked = false; await box.onchange();
+  assert.equal(box.checked, false);
+  slow.resolve({ read:true, updatedAt:null }); await refreshing; await tick();
+  assert.equal(box.checked, false, 'the older read is discarded');
 });
