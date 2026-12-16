@@ -281,6 +281,15 @@ import WebKit
         try check(silent.posted.first?.title == "Microphone is not being recorded", "A microphone that never delivers sound notifies")
         try check(silent.posted.first?.body.contains("The picture continues to record.") == true && silent.posted.first?.body.contains("System audio") == false,
                   "A source that was not selected is not mentioned")
+        // The recorder's stateSeconds counts trouble that began before the app
+        // first saw the recording, for example after the app was relaunched.
+        let late = FakeNotifier(), relaunched = RecordingAttention(notifier: late)
+        var long = active(mic: "waiting", system: nil)
+        var capture = long["capture"] as! [String: Any]
+        capture["audioSources"] = ["microphone": ["state": "waiting", "stateSeconds": 42.0]]
+        long["capture"] = capture
+        relaunched.observe(active: [long], at: at(0))
+        try check(late.posted.first?.title == "Microphone is not being recorded", "A source waiting for 42 seconds notifies at the first poll")
     }
 
     // The recording bar warning is readable small text in light and dark mode,

@@ -109,7 +109,8 @@ protocol RecordingNotifier: AnyObject {
                 continue
             }
             let missing = (capture["pictureMissingSeconds"] as? NSNumber)?.doubleValue
-            let sources = (capture["audioSources"] as? [String: Any] ?? [:]).compactMapValues { ($0 as? [String: Any])?["state"] as? String }
+            let entries = (capture["audioSources"] as? [String: Any] ?? [:]).compactMapValues { $0 as? [String: Any] }
+            let sources = entries.compactMapValues { $0["state"] as? String }
             func others(than part: String) -> String { Self.otherParts(excluding: part, pictureMissing: missing != nil, sources: sources) }
             update(&parts["picture", default: Watch()], lost: missing.map { $0 >= Self.lossThreshold } ?? false, returned: missing == nil, now: now) {
                 notifier.post(identifier: "picture-" + id, title: "Meeting picture is not being recorded",
@@ -126,7 +127,10 @@ protocol RecordingNotifier: AnyObject {
                 watch.troubleSince = Self.audioTrouble.contains(state) ? (watch.troubleSince ?? now) : nil
                 // Turning the microphone off is the user's choice, not a return.
                 if state == "off" { watch.reported = false }
-                let lost = watch.troubleSince.map { now.timeIntervalSince($0) >= Self.lossThreshold } ?? false
+                // The recorder's stateSeconds covers time before this app saw the
+                // state; the local start covers a change between trouble states.
+                let recorded = Self.audioTrouble.contains(state) ? (entries[source]?["stateSeconds"] as? NSNumber)?.doubleValue ?? 0 : 0
+                let lost = max(recorded, watch.troubleSince.map { now.timeIntervalSince($0) } ?? 0) >= Self.lossThreshold
                 update(&watch, lost: lost, returned: state == "live", now: now) {
                     notifier.post(identifier: identifier, title: "\(name) is not being recorded",
                         body: "MinuteShelf is not receiving \(name.lowercased()) sound for “\(title)”. " + others(than: source))

@@ -171,6 +171,54 @@ try {
     report.checks.audioLivenessIsReported = { passed: true,
       restartAttempts: lost.events.filter(event => event.event === 'stream-restart' && event.source === 'audio').length };
   }
+  if (!only || only === 'waiting') {
+    // A selected microphone that never delivers a buffer stays `waiting`.
+    // stateSeconds says for how long, in recording time: a pause from 4 s
+    // to 7 s does not count, and the count continues after Resume.
+    const raw = path.join(data, 'microphone-silent'); fs.mkdirSync(raw);
+    const child = spawn(binary, ['fixture', '--dir', raw, '--window', '1', '--mic', '--system-audio', '--max-edge', '640',
+      '--segment-seconds', '5', '--fixture-scenario', 'microphone-silent'], { stdio: 'ignore' });
+    children.push(child);
+    const statusFile = path.join(raw, 'capture-status.json'), statuses = [];
+    const command = async value => {
+      const name = `${crypto.randomUUID()}.json`, file = path.join(raw, 'control', 'inbox', name);
+      fs.writeFileSync(file + '.tmp', JSON.stringify(value)); fs.renameSync(file + '.tmp', file);
+      const reply = await wait(() => read(path.join(raw, 'control', 'results', name)), 5000, `${value.command} reply`);
+      assert.equal(reply.ok, true, `${value.command} is applied`);
+    };
+    await wait(() => read(statusFile)?.state === 'recording', 10000, 'recording');
+    const started = Date.now();
+    const sample = async until => {
+      while (Date.now() - started < until) {
+        const status = read(statusFile);
+        if (status && statuses.at(-1)?.updatedAt !== status.updatedAt) statuses.push({ ...status, wall: (Date.now() - started) / 1000 });
+        await sleep(100);
+      }
+    };
+    await sample(4000); await command({ command: 'pause' });
+    await sample(7000); await command({ command: 'resume' });
+    await sample(13500); await command({ command: 'stop' });
+    await wait(() => child.exitCode !== null, 15000, 'microphone-silent exit');
+    const recording = statuses.filter(status => status.state === 'recording');
+    assert(recording.every(status => status.audioSources.microphone.state === 'waiting'), 'the silent microphone stays waiting');
+    // System audio reads stalled briefly after Resume until its next buffer is written.
+    assert(recording.filter(status => status.wall > 9).every(status => status.audioSources.system.state === 'live'), 'system audio is live');
+    assert(recording.every(status => Number.isFinite(status.audioSources.microphone.stateSeconds)
+      && Number.isFinite(status.audioSources.system.stateSeconds)), 'every source reports stateSeconds');
+    const paused = statuses.filter(status => status.state === 'paused');
+    assert(paused.length && paused.every(status => status.audioSources.microphone.state === 'paused'), 'pause is reported per source');
+    const beforePause = recording.filter(status => status.wall < 4).at(-1), last = recording.at(-1);
+    const afterResume = recording.filter(status => status.wall > 7.5);
+    for (let i = 1; i < afterResume.length; i++) {
+      assert(afterResume[i].audioSources.microphone.stateSeconds >= afterResume[i - 1].audioSources.microphone.stateSeconds, 'stateSeconds grows');
+    }
+    const mic = last.audioSources.microphone.stateSeconds;
+    // About 4 s before the pause and 6.5 s after it: about 10.5 s, not 13.5 s.
+    assert(mic > beforePause.audioSources.microphone.stateSeconds + 4, `the count continues after Resume (${mic})`);
+    assert(mic >= 9 && mic < last.wall - 2, `paused time is excluded from stateSeconds (${mic} s waiting at ${last.wall} s)`);
+    assert(last.audioSources.system.stateSeconds < last.wall - 2, 'system audio reports its live time without the pause');
+    report.checks.waitingStateSeconds = { passed: true, microphoneStateSeconds: mic, wallSeconds: last.wall };
+  }
   if (!only || only === 'backlog') {
     // Defect 3: three video segments still committing. Video pauses as a gap;
     // the recording and its audio continue.

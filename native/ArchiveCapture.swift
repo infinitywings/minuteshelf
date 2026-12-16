@@ -146,7 +146,7 @@ struct Options {
         if command == "open-settings" && !["screen", "microphone"].contains(permission) { throw failure("Use --permission screen or --permission microphone") }
         if ["record", "preview"].contains(command) && windowID == 0 && displayID == 0 { throw failure("An explicit window or display is required") }
         if fixtureScenario != "normal" && (command != "fixture" || !["clock-reorder", "frame-gaps", "frame-health", "capture-diagnostics", "zero-pts-stop",
-            "video-stream-error", "video-target-gone", "audio-stream-error", "audio-stream-lost", "commit-backlog", "callback-silence", "media-queue-hang"].contains(fixtureScenario)) { throw failure("Invalid synthetic fixture scenario") }
+            "video-stream-error", "video-target-gone", "audio-stream-error", "audio-stream-lost", "commit-backlog", "callback-silence", "media-queue-hang", "microphone-silent"].contains(fixtureScenario)) { throw failure("Invalid synthetic fixture scenario") }
     }
 }
 
@@ -829,7 +829,8 @@ final class ArchiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
                     self.consume(sample!, type: .screen)
                 }
                 for (source, channels, frequency) in [(SCStreamOutputType.microphone, 1, 440.0), (SCStreamOutputType.audio, 2, 220.0)] where self.fixtureAudioFlowing {
-                    if source == .microphone && !self.options.microphone { continue }
+                    // A selected microphone that never delivers a buffer.
+                    if source == .microphone && (!self.options.microphone || self.options.fixtureScenario == "microphone-silent") { continue }
                     if source == .audio && !self.options.systemAudio { continue }
                     let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48000, channels: AVAudioChannelCount(channels), interleaved: true)!
                     let frames = 48000 / self.options.fps
@@ -853,10 +854,19 @@ final class ArchiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         }
         timer.resume()
     }
+    // Media queue. How long each source has been in its state, in recording
+    // time: the clock stands still before the start and while paused, and a
+    // state interrupted by a pause continues counting after Resume.
+    var sourceStates: [String: (state: String, seconds: Double)] = [:]
+    var sourceStatesSampledAt: CMTime?
     // Per selected audio source: whether buffers are arriving now, the age of
-    // the last written buffer, and a level that is zero unless live.
+    // the last written buffer, how long it has been in its state, and a level
+    // that is zero unless live.
     func audioSourceStatus() -> [String: [String: Any]] {
         let now = CMClockGetTime(CMClockGetHostTimeClock())
+        let counting = hasStarted && !paused
+        let elapsed = counting ? sourceStatesSampledAt.map { max(0, CMTimeGetSeconds(CMTimeSubtract(now, $0))) } ?? 0 : 0
+        sourceStatesSampledAt = counting ? now : nil
         var result: [String: [String: Any]] = [:]
         for source in ["system", "microphone"] where source == "system" ? options.systemAudio : options.microphone {
             let age = lastWrittenHost[source].map { CMTimeGetSeconds(CMTimeSubtract(now, $0)) }
@@ -867,7 +877,13 @@ final class ArchiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
             else if case .reconnecting? = audioLink { state = "restarting" }
             else if let age = age { state = age < 1.5 ? "live" : "stalled" }
             else { state = "waiting" }
-            var entry: [String: Any] = ["state": state, "level": state == "live" ? level[source] ?? 0 : 0]
+            var seconds = 0.0
+            if state != "paused" {
+                let previous = sourceStates[source]
+                seconds = previous?.state == state ? previous!.seconds + elapsed : 0
+                sourceStates[source] = (state, seconds)
+            }
+            var entry: [String: Any] = ["state": state, "stateSeconds": seconds, "level": state == "live" ? level[source] ?? 0 : 0]
             if let age = age { entry["lastWriteAgeSeconds"] = age }
             result[source] = entry
         }
@@ -933,7 +949,10 @@ final class ArchiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
             emit(["event": "warning", "detail": "Less than 2 GB free; no archives will be deleted automatically", "freeBytes": free])
         }
         if free < 100_000_000 && !stopping { abort("Less than 100 MB free; recording stopped to finalize existing media") }
-        let audioInterrupted = audioSources.values.contains { ["restarting", "unavailable", "stalled"].contains($0["state"] as? String) }
+        // The shared rule: a source in trouble for 10 seconds of recording time.
+        let audioInterrupted = audioSources.values.contains {
+            ["waiting", "stalled", "restarting", "unavailable"].contains($0["state"] as? String) && ($0["stateSeconds"] as? Double ?? 0) >= 10
+        }
         let title = stopping ? "◌ Saving" : (!hasStarted ? "◌ Preparing to Record" : (paused ? "Ⅱ Recording Paused" : (!hasUsableVideo ? "⚠ Recording · Video Unavailable"
             : (audioInterrupted ? "⚠ Recording · Audio Interrupted" : (micEnabled ? "● Recording · Mic On" : "● Recording · Mic Off")))))
         let warning = videoWarning, micOn = micEnabled
