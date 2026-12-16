@@ -39,6 +39,8 @@ struct ArchiveRecordingState: Equatable {
     let micEnabled: Bool
     let microphoneSelected: Bool
     let warning: String
+    // "stop", "pause", "resume" or "mic" while the page is sending it.
+    var pendingCommand: String? = nil
 }
 // Posts and requests permission for user notifications; injected so tests
 // never show a real notification or permission prompt.
@@ -248,8 +250,24 @@ enum RecordingCommands {
     // The recording a command applies to, or nil when none can be sent now.
     static func target(_ snapshot: ArchiveShellSnapshot?) -> ArchiveRecordingState? {
         guard let snapshot, snapshot.connected, let active = snapshot.activeRecording,
-              ["recording", "paused"].contains(active.status) else { return nil }
+              ["recording", "paused"].contains(active.status), active.pendingCommand == nil else { return nil }
         return active
+    }
+    static let pendingLabels = ["stop": "Stop requested…", "pause": "Pause requested…",
+                                "resume": "Resume requested…", "mic": "Microphone change requested…"]
+    static func pendingLabel(_ command: String) -> String? { pendingLabels[command] }
+}
+// The library's message line. A recording message stays until the page clears
+// its message; a later unrelated message never replaces it.
+struct ArchiveMessageLine {
+    private(set) var text = ""
+    private(set) var isError = false
+    private var recording: String?
+    mutating func apply(_ snapshot: ArchiveShellSnapshot) {
+        if snapshot.messageIsRecording { recording = snapshot.message }
+        else if snapshot.message.isEmpty { recording = nil }
+        if let recording { text = recording; isError = true }
+        else { text = snapshot.message; isError = snapshot.messageIsError }
     }
 }
 // One name for the microphone control in the bar, the app menu and VoiceOver.
@@ -335,6 +353,7 @@ struct ArchiveShellSnapshot {
     let notesDirty: Bool
     let message: String
     let messageIsError: Bool
+    let messageIsRecording: Bool
     let permissions: [String: String]
     let settingsError: String
     let settingsChecking: Bool
@@ -364,7 +383,8 @@ struct ArchiveShellSnapshot {
         if let recording = value["activeRecording"] as? [String: Any], let id = recording["id"] as? String {
             activeRecording = ArchiveRecordingState(id: id, title: recording["title"] as? String ?? "Meeting",
                 status: recording["status"] as? String ?? "starting", micEnabled: recording["micEnabled"] as? Bool ?? false,
-                microphoneSelected: recording["microphoneSelected"] as? Bool ?? false, warning: recording["warning"] as? String ?? "")
+                microphoneSelected: recording["microphoneSelected"] as? Bool ?? false, warning: recording["warning"] as? String ?? "",
+                pendingCommand: (recording["pendingCommand"] as? String).flatMap { RecordingCommands.pendingLabels[$0] != nil ? $0 : nil })
         } else { activeRecording = nil }
         archivePath = value["archivePath"] as? String ?? ""
         freeBytes = (value["freeBytes"] as? NSNumber)?.doubleValue
@@ -373,6 +393,7 @@ struct ArchiveShellSnapshot {
         notesDirty = value["notesDirty"] as? Bool ?? false
         message = value["message"] as? String ?? ""
         messageIsError = value["messageKind"] as? String != "info"
+        messageIsRecording = value["messageKind"] as? String == "recording"
         let settings = value["settings"] as? [String: Any] ?? [:]
         permissions = settings["permissions"] as? [String: String] ?? [:]
         settingsError = settings["error"] as? String ?? ""
@@ -475,6 +496,7 @@ private final class ArchiveProjectDisclosure: NSButton { var projectId = "" }
     private(set) var snapshotReceived = false
     private var interactionEnabled = false
     private var meetingSheetOpen = false
+    private var messageLine = ArchiveMessageLine()
     private weak var renameTitleField: NSTextField?
     private weak var renameSaveButton: NSButton?
     private var quitLocked = false
@@ -724,9 +746,11 @@ private final class ArchiveProjectDisclosure: NSButton { var projectId = "" }
         connectionLabel.textColor = snapshot.connected ? .secondaryLabelColor : .systemOrange
         storageLabel.stringValue = snapshot.freeBytes.map { ByteCountFormatter.string(fromByteCount: Int64(max(0, $0)), countStyle: .file) + " available" } ?? "Local archive"
         storageLabel.toolTip = snapshot.archivePath
-        // The page marks transient confirmations as info; only errors are red.
-        errorLabel.textColor = snapshot.message.isEmpty || snapshot.messageIsError ? .systemRed : .secondaryLabelColor
-        errorLabel.stringValue = snapshot.message.isEmpty && !snapshot.connected ? "The local service is disconnected. Your saved recordings remain on this Mac." : snapshot.message
+        // The page marks transient confirmations as info; only errors and
+        // recording messages are red.
+        messageLine.apply(snapshot)
+        errorLabel.textColor = messageLine.text.isEmpty || messageLine.isError ? .systemRed : .secondaryLabelColor
+        errorLabel.stringValue = messageLine.text.isEmpty && !snapshot.connected ? "The local service is disconnected. Your saved recordings remain on this Mac." : messageLine.text
         updateLibrary(); updateRecordingBar(); updateSettings(); refreshControls()
     }
     // interactionEnabled is false once the local service has stopped.
@@ -825,7 +849,8 @@ private final class ArchiveProjectDisclosure: NSButton { var projectId = "" }
         recordingBar.isHidden = false; recordingHeight.constant = active.warning.isEmpty ? 62 : 92
         recordingTitle.stringValue = active.title
         let status = statusLabel(active.status)
-        recordingStatus.stringValue = status + (active.microphoneSelected ? " · Microphone " + (active.micEnabled ? "on" : "off") : " · Microphone not recorded")
+        recordingStatus.stringValue = (active.pendingCommand.flatMap(RecordingCommands.pendingLabel) ?? status)
+            + (active.microphoneSelected ? " · Microphone " + (active.micEnabled ? "on" : "off") : " · Microphone not recorded")
         recordingStatus.textColor = active.status == "recording" ? .systemRed : .secondaryLabelColor
         recordingWarning.stringValue = active.warning; recordingWarning.isHidden = active.warning.isEmpty; recordingWarning.toolTip = active.warning
         micButton.title = MicrophoneControl.title(recording: active.micEnabled); micButton.isHidden = !active.microphoneSelected

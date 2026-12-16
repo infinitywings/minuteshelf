@@ -74,6 +74,7 @@ import WebKit
         try await recordingWatchRunsUntilCancelled()
         try staleRecorderSnapshot()
         try recordingCommandsIgnoreUnrelatedWork()
+        try pendingRecordingCommands()
         try await recordingEndsOnItsOwn()
         print("MeetingArchiveShellTests: \(checks) checks passed (no UI, permissions, or user data opened).")
     }
@@ -232,6 +233,32 @@ import WebKit
         for status in ["starting", "finalizing"] {
             try check(RecordingCommands.target(snapshot(status: status)) == nil, "A recording that is \(status) offers no command")
         }
+    }
+
+    // A recording command the page is still sending is shown, and not sent
+    // twice; a recording message is never replaced by an unrelated one.
+    @MainActor static func pendingRecordingCommands() throws {
+        func snapshot(pending: String?, message: String = "", kind: String = "") -> ArchiveShellSnapshot {
+            var active: [String: Any] = ["id": "live", "title": "Standup", "status": "recording", "micEnabled": true, "microphoneSelected": true]
+            if let pending { active["pendingCommand"] = pending }
+            return ArchiveShellSnapshot(["version": 1, "view": "home", "projects": [], "meetings": [], "connected": true,
+                                         "activeRecording": active, "message": message, "messageKind": kind])!
+        }
+        try check(snapshot(pending: "stop").activeRecording?.pendingCommand == "stop", "The snapshot carries the pending command")
+        try check(snapshot(pending: nil).activeRecording?.pendingCommand == nil, "No pending command when absent")
+        try check(RecordingCommands.target(snapshot(pending: "stop")) == nil, "No recording command is sent while one is pending")
+        let labels = ["stop": "Stop requested…", "pause": "Pause requested…", "resume": "Resume requested…", "mic": "Microphone change requested…"]
+        for (command, label) in labels {
+            try check(RecordingCommands.pendingLabel(command) == label, "The bar shows \(label)")
+        }
+        var line = ArchiveMessageLine()
+        line.apply(snapshot(pending: nil, message: "Recording error: the recorder did not answer", kind: "recording"))
+        try check(line.text == "Recording error: the recorder did not answer" && line.isError, "A recording message is shown as an error")
+        line.apply(snapshot(pending: nil, message: "Notes saved", kind: "info"))
+        try check(line.text == "Recording error: the recorder did not answer" && line.isError, "A later message does not replace a recording message")
+        line.apply(snapshot(pending: nil))
+        line.apply(snapshot(pending: nil, message: "Notes saved", kind: "info"))
+        try check(line.text == "Notes saved" && !line.isError, "Once the page clears the recording message, later messages show")
     }
 
     final class FakeNotifier: RecordingNotifier {
