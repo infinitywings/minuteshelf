@@ -13,10 +13,27 @@
     audioSource: { microphone: 'Microphone', system: 'System audio' }
   };
   const nameOf = (kind, id) => displayNames[kind][id] || id;
-  function sharedContent(kind, preview) {
-    if (kind === 'audio') return preview.audioSources.length ? preview.audioSources.map(source => nameOf('audioSource', source).toLowerCase()).join(' and ') : 'recorded audio';
-    if (kind === 'images') return `up to ${preview.maxSelectedImages} screen images`;
-    return { transcriptsAndNotes: 'transcript and your notes', contextDocuments: 'attached context documents' }[kind] || kind;
+  const agentNames = { 'claude-code': 'Claude Code', codex: 'Codex' };
+  const when = iso => { const date = new Date(iso); return iso && !Number.isNaN(date.getTime()) ? date.toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : ''; };
+  // One line per kind of content a remote provider receives, from the
+  // server's `inputs`: what leaves this Mac, in plain words.
+  function inputLines(input, preview) {
+    if (input.kind === 'audio') return [`Recorded audio: ${(input.sources || preview.audioSources).map(source => nameOf('audioSource', source).toLowerCase()).join(' and ') || 'all recorded sources'}`];
+    if (input.kind === 'images') return [`Up to ${input.maxImages} screen images`];
+    if (input.kind === 'screenDescriptions') return [`Screen descriptions and extracted text, ${input.producedBy === 'remote' ? 'written by the screen provider' : 'written on this Mac'}`];
+    if (input.kind === 'brief') {
+      const by = input.preparedBy?.by === 'operator' ? 'written by you' : `prepared by ${agentNames[input.preparedBy?.agent] || 'an agent'}`, date = when(input.updatedAt);
+      return [`Prepared brief (${Number(input.characters || 0).toLocaleString('en-US')} characters), ${by}${date ? `, ${date}` : ''}`];
+    }
+    if (input.kind === 'sourceLinks') return [`Source titles and links (${input.count})`];
+    if (input.kind === 'documents') {
+      const sent = input.documents.filter(doc => doc.textSent).map(doc => doc.name), kept = input.documents.filter(doc => !doc.textSent).map(doc => doc.name);
+      return [...(sent.length ? [`Attached documents: ${sent.join(', ')}`] : []), ...(kept.length ? [`Not sent (no readable text): ${kept.join(', ')}`] : [])];
+    }
+    return [input.label || 'Other meeting content'];
+  }
+  function uploadText(upload, preview) {
+    return `${names[upload.task]}: ${nameOf('provider', upload.provider)}${upload.model ? ` · ${upload.model}` : ''}\n${upload.endpoint ? `Sent to ${upload.endpoint}` : 'Sent to the provider\'s managed connection'}\n${(upload.inputs || []).flatMap(input => inputLines(input, preview)).map(line => `- ${line}`).join('\n')}`;
   }
   const labels = { overview: 'Overview', topics: 'Topics', decisions: 'Decisions', actionItems: 'Action items', openQuestions: 'Open questions', uncertainties: 'Uncertainties' };
   const text = (tag, value, className) => { const node = document.createElement(tag); node.textContent = value; if (className) node.className = className; return node; };
@@ -117,27 +134,50 @@
     const preview = await post(`/api/meetings/${id}/analysis-preview`, options);
     if (!isCurrent(id, revision)) return;
     if (preview.transcriptImportRequired && !retryRunId && !options.transcript.trim()) throw new Error('Paste a transcript before analyzing.');
-    review = { id, revision, options: { ...options, settingsRevision: preview.settingsRevision } };
-    const uploads = preview.uploads.length ? preview.uploads.map(u => `${names[u.task]}: ${nameOf('provider', u.provider)}\nModel: ${u.model}\nEndpoint: ${u.endpoint || 'Managed provider connection'}\nSends: ${u.content.map(kind => sharedContent(kind, preview)).join('; ')}`).join('\n\n') : 'All selected analysis providers run locally. No meeting content will be sent to a cloud model.';
-    $('analysis-review-details').textContent = `${uploads}\n\nDuration: ${seconds(preview.durationSeconds)}\nAudio: ${preview.audioSources.map(source => nameOf('audioSource', source)).join(', ') || 'None'}\nSelected images: at most ${preview.maxSelectedImages}\nContext: ${preview.includeContext ? 'Attached documents' : 'Excluded'}\n\n${preview.limitations.join('\n')}`;
+    review = { id, revision, options: { ...options, reviewRevision: preview.reviewRevision } };
+    renderReview(preview, retryRunId);
     $('analysis-review-error').textContent = '';
-    $('analysis-review-confirm').disabled = false;
-    $('analysis-review-confirm').textContent = retryRunId ? 'Retry analysis' : 'Start analysis';
-    $('analysis-review-confirm').onclick = guarded(confirmAnalysis); $('analysis-review').showModal();
+    if (!$('analysis-review').open) $('analysis-review').showModal();
   }
+  function renderReview(preview, retryRunId) {
+    const uploads = preview.uploads.length ? preview.uploads.map(upload => uploadText(upload, preview)).join('\n\n') : 'All selected analysis providers run locally. No meeting content will be sent to a cloud model.';
+    $('analysis-review-details').textContent = `${uploads}\n\nDuration: ${seconds(preview.durationSeconds)}\nAudio: ${preview.audioSources.map(source => nameOf('audioSource', source)).join(', ') || 'None'}\nSelected images: at most ${preview.maxSelectedImages}\nMeeting brief and documents: ${preview.includeContext ? 'included' : 'excluded'}\n\n${preview.limitations.join('\n')}`;
+    $('analysis-review-confirm').disabled = false; $('analysis-review-cancel').disabled = false;
+    $('analysis-review-confirm').textContent = retryRunId ? 'Retry analysis' : 'Start analysis';
+    $('analysis-review-confirm').onclick = guarded(confirmAnalysis);
+  }
+  // Once sent, the request cannot be taken back from here: Cancel and Escape
+  // wait for the answer. A 409 means the reviewed content or settings changed:
+  // the review is built again and shown with the reason.
+  let submitting = false;
   async function confirmAnalysis() {
     const pending = review; if (!pending || !isCurrent(pending.id, pending.revision)) { $('analysis-review').close(); return; }
-    $('analysis-review-confirm').disabled = true;
-    try { const job = await post(`/api/meetings/${pending.id}/analysis`, pending.options); if (!isCurrent(pending.id, pending.revision) || review !== pending) return; runSelection = job.id; review = null; $('analysis-review').close(); await poll(); }
-    finally { if (isCurrent(pending.id, pending.revision)) $('analysis-review-confirm').disabled = false; }
+    submitting = true; $('analysis-review-confirm').disabled = $('analysis-review-cancel').disabled = true;
+    $('analysis-review-error').textContent = 'The request has been sent. Waiting for MinuteShelf to start the analysis…';
+    try {
+      const job = await post(`/api/meetings/${pending.id}/analysis`, pending.options);
+      if (!isCurrent(pending.id, pending.revision) || review !== pending) return;
+      runSelection = job.id; review = null; submitting = false; $('analysis-review').close(); await poll();
+    } catch (error) {
+      if (error.status === 409 && isCurrent(pending.id, pending.revision) && review === pending) {
+        const { includeContext, transcript, retryRunId } = pending.options;
+        const preview = await post(`/api/meetings/${pending.id}/analysis-preview`, { includeContext, transcript, ...(retryRunId ? { retryRunId } : {}) });
+        if (!isCurrent(pending.id, pending.revision) || review !== pending) return;
+        review = { ...pending, options: { ...pending.options, reviewRevision: preview.reviewRevision } }; renderReview(preview, retryRunId);
+      }
+      throw error;
+    } finally {
+      if (isCurrent(pending.id, pending.revision)) { submitting = false; $('analysis-review-confirm').disabled = $('analysis-review-cancel').disabled = false; }
+    }
   }
   $('analysis-start').onclick = guarded(() => beginReview());
   $('analysis-settings').onclick = () => { if (!sendNativeCommand('settings', 'analysis')) status('Open the installed MinuteShelf app and choose Settings → Analysis to configure providers and credentials.'); };
-  $('analysis-review-cancel').onclick = () => { review = null; $('analysis-review').close(); };
+  $('analysis-review-cancel').onclick = () => { if (submitting) return; review = null; $('analysis-review').close(); };
+  $('analysis-review').oncancel = event => { if (submitting) event.preventDefault(); else review = null; };
   window.meetingAnalysis = {
     setAvailable(value) { available = value; },
-    open(id) { meetingId = id; generation++; state = null; resultSignature = ''; runSelection = null; review = null;
-      $('analysis-review').close(); $('analysis-review-confirm').disabled = false; $('analysis-result').hidden = true; $('analysis-jobs').replaceChildren(); $('analysis-transcript').value = ''; poll(); }
+    open(id) { meetingId = id; generation++; state = null; resultSignature = ''; runSelection = null; review = null; submitting = false;
+      $('analysis-review').close(); $('analysis-review-confirm').disabled = $('analysis-review-cancel').disabled = false; $('analysis-result').hidden = true; $('analysis-jobs').replaceChildren(); $('analysis-transcript').value = ''; poll(); }
   };
   setInterval(poll, 2000);
 })();

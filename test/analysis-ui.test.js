@@ -25,7 +25,7 @@ const tick = () => new Promise(resolve => setImmediate(resolve));
 const state = (overrides = {}) => ({ settings: { tasks: {
   transcription: { provider: 'imported-transcript', model: '' }, vision: { provider: 'disabled', model: '' }, summary: { provider: 'anthropic-api', model: 'fixture-model' }
 }}, jobs: [], recording: false, busy: false, ...overrides });
-const preview = (overrides = {}) => ({ settingsRevision: 'revision-reviewed', uploads: [{ task: 'summary', provider: 'anthropic-api', model: 'fixture-model', endpoint: 'https://api.example.test/v1', content: ['transcriptsAndNotes'] }], durationSeconds: 60, audioSources: ['microphone', 'system'], maxSelectedImages: 0, includeContext: false, transcriptImportRequired: true, limitations: ['Sparse frames can miss details.'], ...overrides });
+const preview = (overrides = {}) => ({ settingsRevision: 'revision-reviewed', reviewRevision: 'revision-reviewed', uploads: [{ task: 'summary', provider: 'anthropic-api', model: 'fixture-model', endpoint: 'https://api.example.test/v1', content: ['transcriptsAndNotes'], inputs: [{ kind: 'transcript', label: 'The transcript you paste' }, { kind: 'notes', label: 'Your notes' }] }], durationSeconds: 60, audioSources: ['microphone', 'system'], maxSelectedImages: 0, includeContext: false, transcriptImportRequired: true, limitations: ['Sparse frames can miss details.'], ...overrides });
 const job = (overrides = {}) => ({ id: 'run-A', status: 'ready', stage: 'complete', createdAt: '2026-10-05T01:00:00Z', updatedAt: '2026-10-05T01:01:00Z', ...overrides });
 const emptyResult = job => ({ job, summary: null, evidence: [] });
 function harness(handler = request => { if (request.method === 'GET') return state(); throw new Error(`Unexpected ${request.url}`); }, { flushNotes = async () => {} } = {}) {
@@ -61,13 +61,13 @@ test('opening analysis only reads status; upload preview and confirmation are se
   await ui.get('analysis-start').click();
   assert.equal(running, false); assert.equal(ui.get('analysis-review').open, true);
   assert.match(ui.get('analysis-review-details').textContent, /api\.example\.test/);
-  assert.match(ui.get('analysis-review-details').textContent, /Sends: transcript and your notes/);
-  assert.match(ui.get('analysis-review-details').textContent, /Context: Excluded/);
+  assert.match(ui.get('analysis-review-details').textContent, /- The transcript you paste\n- Your notes/);
+  assert.match(ui.get('analysis-review-details').textContent, /Meeting brief and documents: excluded/);
   ui.get('analysis-transcript').value = 'Unreviewed edit';
   await ui.get('analysis-review-confirm').click();
   const starts = ui.requests.filter(r => r.method === 'POST' && r.url.endsWith('/analysis'));
   assert.equal(starts.length, 1);
-  assert.deepEqual(starts[0].body, { includeContext: false, transcript: 'A transcript', settingsRevision: 'revision-reviewed' });
+  assert.deepEqual(starts[0].body, { includeContext: false, transcript: 'A transcript', reviewRevision: 'revision-reviewed' });
   assert.equal(ui.get('analysis-review').open, false);
 });
 
@@ -151,7 +151,7 @@ test('retry reviews the exact run and sends the reviewed scope revision', async 
   const retry = ui.all(ui.get('analysis-jobs')).find(node => node.textContent === 'Retry'); assert.ok(retry); await retry.click();
   assert.equal(ui.get('analysis-review-confirm').textContent, 'Retry analysis'); await ui.get('analysis-review-confirm').click();
   const start = ui.requests.find(r => r.method === 'POST' && r.url.endsWith('/analysis'));
-  assert.deepEqual(start.body, { includeContext: false, transcript: 'Retry transcript', retryRunId: 'run-A', settingsRevision: 'revision-reviewed' });
+  assert.deepEqual(start.body, { includeContext: false, transcript: 'Retry transcript', retryRunId: 'run-A', reviewRevision: 'revision-reviewed' });
 });
 
 test('model output and evidence are rendered as text; audio citations retain their source and time', async () => {
@@ -193,24 +193,6 @@ test('a removed speech option is reported once in the analysis status text', asy
   assert.equal(ui.get('analysis-state').textContent, 'The speech option saved earlier was removed.');
 });
 
-test('the upload review names each provider, model, endpoint and kind of content in plain words', async () => {
-  const uploads = [
-    { task: 'transcription', provider: 'stt-api', model: 'whisper-fixture', endpoint: 'https://stt.example.test/v1', content: ['audio'] },
-    { task: 'vision', provider: 'chatgpt-plan', model: 'gpt-fixture', endpoint: null, content: ['images'] },
-    { task: 'summary', provider: 'anthropic-api', model: 'claude-fixture', endpoint: 'https://api.example.test/v1', content: ['transcriptsAndNotes', 'contextDocuments'] },
-    { task: 'summary', provider: 'future-provider', model: 'm', endpoint: null, content: ['futureContent'] }
-  ];
-  const ui = harness(({ method }) => method === 'GET' ? state() : preview({ uploads, maxSelectedImages: 60 }));
-  await ui.open('A'); ui.get('analysis-transcript').value = 'Words'; await ui.get('analysis-start').click();
-  const details = ui.get('analysis-review-details').textContent;
-  for (const raw of ['stt-api', 'chatgpt-plan', 'anthropic-api', 'transcriptsAndNotes', 'contextDocuments', 'Shared:']) assert.equal(details.includes(raw), false, raw);
-  assert.match(details, /Speech: Speech-to-text API\nModel: whisper-fixture\nEndpoint: https:\/\/stt\.example\.test\/v1\nSends: microphone and system audio/);
-  assert.match(details, /Screen: Codex \/ ChatGPT plan\nModel: gpt-fixture\nEndpoint: Managed provider connection\nSends: up to 60 screen images/);
-  assert.match(details, /Summary: Claude \/ Anthropic API\nModel: claude-fixture\nEndpoint: https:\/\/api\.example\.test\/v1\nSends: transcript and your notes; attached context documents/);
-  assert.match(details, /Summary: future-provider\n.*\n.*\nSends: futureContent/, 'an unknown value falls back to its raw id');
-  assert.match(details, /Audio: Microphone, System audio/);
-});
-
 test('analysis status shows provider names and readable stages instead of raw ids', async () => {
   const running = job({ id: 'run-B', status: 'processing', stage: 'prepare-media', progress: 0.4 });
   const ui = harness(({ method, url }) => url.endsWith('/run-B') ? emptyResult(running) : method === 'GET' ? state({ settings: { tasks: {
@@ -221,4 +203,68 @@ test('analysis status shows provider names and readable stages instead of raw id
   assert.equal(models, 'Speech: Local Qwen3-ASR (Neural Engine) · raymondchins/qwen3-asr-1.7b-coreml-ane  |  Screen: Off  |  Summary: Codex / ChatGPT plan · gpt-fixture');
   assert.match(ui.get('analysis-state').textContent, /^Preparing media · 40%/);
   assert.match(ui.get('analysis-jobs').textContent, /Running · Preparing media/);
+});
+
+// Batch 3: the review shows what each remote provider receives, is bound to
+// the content it showed, and never suggests that Cancel stopped a sent request.
+const summaryInputs = () => [
+  { kind: 'transcript', label: 'Transcript' }, { kind: 'notes', label: 'Your notes' },
+  { kind: 'screenDescriptions', label: 'Screen descriptions and extracted text', producedBy: 'local' },
+  { kind: 'brief', label: 'Prepared brief', characters: 1234, preparedBy: { by: 'agent', agent: 'codex' }, updatedAt: '2026-12-05T10:00:00Z' },
+  { kind: 'sourceLinks', label: 'Source titles and links', count: 3 },
+  { kind: 'documents', label: 'Attached documents', documents: [{ id: 'd1', name: 'paper.pdf', textSent: true }, { id: 'd2', name: 'slides.pptx', textSent: false }] },
+  { kind: 'futureKind', label: 'Something new' }];
+const reviewedPreview = (overrides = {}) => preview({ settingsRevision: 'rev-1', reviewRevision: 'rev-1', includeContext: true, uploads: [
+  { task: 'transcription', provider: 'stt-api', model: 'whisper-fixture', endpoint: 'https://stt.example.test/v1', content: ['audio'], inputs: [{ kind: 'audio', label: 'Recorded audio', sources: ['microphone'] }] },
+  { task: 'vision', provider: 'chatgpt-plan', model: 'gpt-fixture', endpoint: null, content: ['images'], inputs: [{ kind: 'images', label: 'Screen images', maxImages: 60 }] },
+  { task: 'summary', provider: 'anthropic-api', model: 'claude-fixture', endpoint: 'https://api.example.test/v1', content: ['transcriptsAndNotes', 'contextDocuments'], inputs: summaryInputs() }], ...overrides });
+
+test('the review lists, per destination, every kind of content that leaves this Mac', async () => {
+  const ui = harness(({ method }) => method === 'GET' ? state() : reviewedPreview());
+  await ui.open('A'); ui.get('analysis-transcript').value = 'Words'; await ui.get('analysis-start').click();
+  const details = ui.get('analysis-review-details').textContent;
+  assert.match(details, /Speech: Speech-to-text API · whisper-fixture\nSent to https:\/\/stt\.example\.test\/v1\n- Recorded audio: microphone\n/);
+  assert.match(details, /Screen: Codex \/ ChatGPT plan · gpt-fixture\nSent to the provider's managed connection\n- Up to 60 screen images\n/);
+  assert.match(details, /Summary: Claude \/ Anthropic API · claude-fixture\nSent to https:\/\/api\.example\.test\/v1\n- Transcript\n- Your notes\n- Screen descriptions and extracted text, written on this Mac\n- Prepared brief \(1,234 characters\), prepared by Codex, .+\n- Source titles and links \(3\)\n- Attached documents: paper\.pdf\n- Not sent \(no readable text\): slides\.pptx\n- Something new/);
+  for (const raw of ['transcriptsAndNotes', 'contextDocuments', 'futureKind', 'screenDescriptions', 'codex\n']) assert.equal(details.includes(raw), false, raw);
+  assert.match(details, /Meeting brief and documents: included/);
+  assert.match(fs.readFileSync(path.join(__dirname, '../web/recorder.html'), 'utf8'), /<input id="analysis-context" type="checkbox" checked> Include the meeting brief and attached documents<\/label>/, 'the switch names the brief it also controls');
+});
+
+test('confirmation sends the reviewed revision, and changed content reopens the review with what is now sent', async () => {
+  let previews = 0, starts = 0;
+  const ui = harness(({ method, url, body }) => {
+    if (method === 'GET') return url.endsWith('/run-new') ? emptyResult(job({ id: 'run-new' })) : state();
+    if (url.endsWith('/analysis-preview')) { previews++; return previews === 1 ? reviewedPreview() : reviewedPreview({ reviewRevision: 'rev-2', settingsRevision: 'rev-2', uploads: [{ ...reviewedPreview().uploads[2], inputs: [{ kind: 'brief', label: 'Prepared brief', characters: 99, preparedBy: { by: 'agent', agent: 'claude-code' }, updatedAt: null }] }] }); }
+    starts++;
+    if (body.reviewRevision === 'rev-1') throw Object.assign(new Error('Meeting content changed. Review what will be sent again.'), { status: 409 });
+    return job({ id: 'run-new' });
+  });
+  await ui.open('A'); ui.get('analysis-transcript').value = 'Words'; await ui.get('analysis-start').click();
+  await ui.get('analysis-review-confirm').click();
+  const first = ui.requests.filter(r => r.method === 'POST' && r.url.endsWith('/analysis'))[0];
+  assert.equal(first.body.reviewRevision, 'rev-1');
+  assert.equal(previews, 2, 'the review is built again from the server');
+  assert.equal(ui.get('analysis-review').open, true);
+  assert.match(ui.get('analysis-review-error').textContent, /Meeting content changed/);
+  assert.match(ui.get('analysis-review-details').textContent, /Prepared brief \(99 characters\), prepared by Claude Code/);
+  assert.equal(ui.get('analysis-review-confirm').disabled, false);
+  await ui.get('analysis-review-confirm').click();
+  assert.equal(ui.requests.filter(r => r.method === 'POST' && r.url.endsWith('/analysis')).at(-1).body.reviewRevision, 'rev-2');
+  assert.equal(starts, 2); assert.equal(ui.get('analysis-review').open, false);
+});
+
+test('while the start request is in flight the review cannot be cancelled and says the request was sent', async () => {
+  const started = deferred();
+  const ui = harness(({ method, url }) => method === 'GET' ? state() : url.endsWith('/analysis-preview') ? reviewedPreview() : started.promise);
+  await ui.open('A'); ui.get('analysis-transcript').value = 'Words'; await ui.get('analysis-start').click();
+  const confirming = ui.get('analysis-review-confirm').click(); await tick();
+  assert.equal(ui.get('analysis-review-cancel').disabled, true);
+  let prevented = false; ui.get('analysis-review').oncancel?.({ preventDefault() { prevented = true; } });
+  assert.equal(prevented, true, 'Escape does not close the review while the request is sent');
+  assert.equal(ui.get('analysis-review').open, true);
+  assert.match(ui.get('analysis-review-error').textContent, /The request has been sent/);
+  started.reject(new Error('Save the API key in Settings first.')); await confirming;
+  assert.equal(ui.get('analysis-review-cancel').disabled, false);
+  assert.match(ui.get('analysis-review-error').textContent, /Save the API key/);
 });
