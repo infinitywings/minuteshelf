@@ -29,8 +29,9 @@ function parseObject(text) {
 // author: who wrote the brief and when, which can differ from who last changed the pack (origin).
 const briefOf = pack => pack?.brief ? { text: pack.brief, sources: pack.sources, origin: pack.origin, author: packs.briefAuthor(pack), updatedAt: pack.updatedAt } : null;
 function cleanText(value, max = 12000) { return typeof value === 'string' ? value.slice(0, max).replace(/\0/g, '') : ''; }
-// A pasted transcript (the import field's limit) and one transcript line.
-const MAX_IMPORTED = 800000, MAX_LINE = 16000;
+// A pasted transcript (the import field's limit), one transcript line, and the start request that carries a paste
+// (800,000 characters of up to 3 bytes each). The upload review reports them as `limits`.
+const MAX_IMPORTED = 800000, MAX_LINE = 16000, MAX_START_BYTES = 4 * 1024 * 1024;
 // Plain text as lines of at most MAX_LINE characters, cut after a line break where there is one. Nothing is dropped
 // but whitespace-only pieces.
 function importedLines(text) {
@@ -150,6 +151,7 @@ class AnalysisManager {
     if (Object.values(settings.tasks).every(c => c.provider === 'disabled')) throw fail('Enable at least one analysis provider in Settings → Analysis.');
     const revision = `${settingsAPI.revision(settings)}.${settingsAPI.revision({ uploads, reviewed })}`;
     return { settingsRevision: revision, reviewRevision: revision, uploads, durationSeconds: plan.durationSeconds,
+      limits: { transcriptCharacters: MAX_IMPORTED, segmentCharacters: MAX_LINE, requestBytes: MAX_START_BYTES },
       audioSources: plan.audioSources, maxSelectedImages: settings.tasks.vision.provider === 'disabled' ? 0 : 60,
       includeContext: options.includeContext !== false, transcriptImportRequired: settings.tasks.transcription.provider === 'imported-transcript',
       limitations: ['Images are selected locally; sparse analysis can miss brief visual changes.', 'Audio sources are preserved, but automatic speaker diarization and real-name matching are not yet available.', 'Background context is separately cited and cannot replace missing recording evidence.'] };
@@ -446,4 +448,4 @@ class AnalysisManager {
     return state;
   }
 }
-module.exports = { AnalysisManager, transcriptSegments, normalizeSummary, parseObject };
+module.exports = { AnalysisManager, MAX_START_BYTES, transcriptSegments, normalizeSummary, parseObject };

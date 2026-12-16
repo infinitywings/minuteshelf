@@ -245,7 +245,8 @@ test('a long pasted transcript reaches the transcript whole, in bounded lines, t
   // 800,000 characters, the field's own limit: Chinese lines, 2.4 MB as UTF-8.
   const line = '我们讨论了预算审批流程和下周的发布计划。'.repeat(5) + '\n', pasted = line.repeat(Math.floor(800000 / line.length)) + '结束'.repeat((800000 % line.length) / 2);
   assert.equal(pasted.length, 800000);
-  const { settingsRevision } = await (await post('analysis-preview', {})).json();
+  const { settingsRevision, limits } = await (await post('analysis-preview', {})).json();
+  assert.deepEqual(limits, { transcriptCharacters: 800000, segmentCharacters: 16000, requestBytes: 4 * 1024 * 1024 }, 'the page shows the limits the server applies');
   const started = await post('analysis', { settingsRevision, transcript: pasted });
   assert.equal(started.status, 202, await started.clone().text());
   await idle(f.manager);

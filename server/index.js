@@ -12,7 +12,7 @@ const { load } = require('./archive-config');
 const { ProjectStore } = require('./project-store');
 const { MeetingArtifacts } = require('./meeting-artifacts');
 const { MediaExports } = require('./media-export');
-const { AnalysisManager } = require('./analysis-manager');
+const { AnalysisManager, MAX_START_BYTES } = require('./analysis-manager');
 const { MeetingLifecycle } = require('./meeting-lifecycle');
 const { AgentAccess } = require('./agent-access');
 const { UpcomingStore } = require('./upcoming');
@@ -259,7 +259,7 @@ function createRecorderServer(options = {}) {
           }
           if (action === 'analysis' && req.method === 'GET') return json(res, 200, file ? analysis.result(id, file) : analysis.state(id));
           if (action === 'analysis-preview' && req.method === 'POST') return json(res, 200, analysis.preview(id, await body(req)));
-          if (action === 'analysis' && req.method === 'POST') { if (server.shuttingDown) return json(res, 503, { error: 'The app is quitting.' }); return json(res, 202, analysis.start(id, await body(req, 4 * 1024 * 1024))); } // 800,000 characters of pasted text, up to 3 bytes each.
+          if (action === 'analysis' && req.method === 'POST') { if (server.shuttingDown) return json(res, 503, { error: 'The app is quitting.' }); return json(res, 202, analysis.start(id, await body(req, MAX_START_BYTES))); }
           if (action === 'analysis-pause' && req.method === 'POST') return json(res, 200, await analysis.cancel(id, (await body(req)).runId));
           if (action === 'project' && req.method === 'PUT') return json(res, 200, projects.assign(id, (await body(req)).projectId));
           if (action === 'analysis-context' && req.method === 'GET') {
