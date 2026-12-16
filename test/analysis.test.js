@@ -77,6 +77,49 @@ test('context upload permission is checked separately, and excluded context rema
   assert.throws(() => f.manager.preview(f.meeting.id), /context documents/);
   const job = start(f, { includeContext: false }); await idle(f.manager); assert.equal(f.manager.result(f.meeting.id, job.id).job.status, 'ready'); assert.equal(sent.includes('private background'), false);
 });
+test('the review names every kind of content each remote provider receives', async t => {
+  const packs = require('../server/context-pack');
+  let sent; const f = fixture(t, { generate: async options => { if (!options.images?.length) sent = options.prompt; return options.images?.length ? { text: JSON.stringify({ title: 'Slide', contentType: 'slide', visibleFacts: ['SCREEN-FACT'], uncertainties: [] }), provider: 'local-service', model: 'v' } : response(); },
+    prepareMedia: async ({ runDirectory }) => { fs.mkdirSync(runDirectory, { recursive: true }); fs.writeFileSync(path.join(runDirectory, 'frame.png'), 'synthetic image'); return { audio: [], frames: [{ path: 'frame.png', startMs: 1000, endMs: 2000, sourceMs: 1000 }], uncertainties: [] }; } });
+  const input = preferences(); input.uploads.contextDocuments = true;
+  input.tasks.vision = { provider: 'local-service', endpoint: 'http://127.0.0.1:11434', model: 'local-vision', authentication: 'none' }; f.setSettings(input);
+  f.store.notes(f.meeting.id, 'NOTE-TEXT');
+  await f.artifacts.importDocument(f.meeting.id, 'background.txt', Readable.from([Buffer.from('DOCUMENT-TEXT')]), 13);
+  await f.artifacts.importDocument(f.meeting.id, 'slides.key', Readable.from([Buffer.from('binary')]), 6);
+  packs.writePack(f.store.dir(f.meeting.id), packs.makePack(packs.parseContent({ brief: 'BRIEF-TEXT', sources: [{ title: 'SOURCE-TITLE', url: 'https://example.com/source' }] }).value, { by: 'agent', agent: 'codex' }));
+  const preview = f.manager.preview(f.meeting.id);
+  const summary = preview.uploads.find(u => u.task === 'summary');
+  assert.deepEqual(summary.content, ['transcriptsAndNotes', 'contextDocuments'], 'the existing field is unchanged');
+  assert.deepEqual(summary.inputs.map(i => i.kind), ['transcript', 'notes', 'screenDescriptions', 'brief', 'sourceLinks', 'documents']);
+  assert.equal(summary.inputs.find(i => i.kind === 'screenDescriptions').producedBy, 'local');
+  assert.deepEqual(summary.inputs.find(i => i.kind === 'brief').preparedBy, { by: 'agent', agent: 'codex' });
+  assert.equal(summary.inputs.find(i => i.kind === 'sourceLinks').count, 1);
+  assert.deepEqual(summary.inputs.find(i => i.kind === 'documents').documents.map(d => [d.name, d.textSent]), [['background.txt', true], ['slides.key', false]]);
+  assert.equal(preview.uploads.some(u => u.task === 'vision'), false, 'local vision uploads nothing');
+  assert.equal(preview.reviewRevision, preview.settingsRevision);
+  // What the review lists is what the summary request carries.
+  start(f); await idle(f.manager);
+  for (const sentinel of ['NOTE-TEXT', 'SCREEN-FACT', 'BRIEF-TEXT', 'SOURCE-TITLE', 'https://example.com/source', 'DOCUMENT-TEXT']) assert.match(sent, new RegExp(sentinel));
+});
+test('a confirmation covers the content it reviewed: changed context, documents or notes need a new review', async t => {
+  const packs = require('../server/context-pack');
+  const f = fixture(t), input = preferences(); input.uploads.contextDocuments = true; f.setSettings(input);
+  const confirm = (preview, field = 'settingsRevision') => f.manager.start(f.meeting.id, { [field]: preview[field], transcript });
+  const changes = [
+    () => packs.writePack(f.store.dir(f.meeting.id), packs.makePack(packs.parseContent({ brief: 'Added by an agent while the review was open.' }).value, { by: 'agent', agent: 'codex' })),
+    () => packs.writePack(f.store.dir(f.meeting.id), packs.makePack(packs.parseContent({ brief: 'Replaced by an agent.' }).value, { by: 'agent', agent: 'codex' })),
+    () => f.artifacts.importDocument(f.meeting.id, 'late.txt', Readable.from([Buffer.from('late')]), 4),
+    () => f.store.notes(f.meeting.id, 'Edited notes')];
+  for (const change of changes) {
+    const reviewed = f.manager.preview(f.meeting.id);
+    await change();
+    assert.throws(() => confirm(reviewed), /Meeting content changed\. Review what will be sent again\./);
+    assert.throws(() => confirm(reviewed, 'reviewRevision'), /Meeting content changed/);
+    assert.equal(f.manager.queue.length, 0);
+  }
+  const fresh = f.manager.preview(f.meeting.id);
+  assert.equal(confirm(fresh, 'reviewRevision').status, 'queued');
+});
 test('failed analysis retries reuse completed stages while retaining raw response for review', async t => {
   let attempts = 0; const f = fixture(t, { generate: async () => { attempts++; return attempts === 1 ? { text: 'invalid synthetic model JSON', provider: 'test', model: 'test-model' } : response(); } });
   const first = start(f); await idle(f.manager); assert.equal(f.manager.jobs(f.meeting.id)[0].status, 'failed'); assert.equal(f.calls.prepare, 1);
