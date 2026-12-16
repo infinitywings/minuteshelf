@@ -374,4 +374,4 @@ class AgentInbox {
     return removed;
   }
 }
-module.exports = { AgentInbox, proposalId, agentOf, digest, MAX_BYTES, MAX_PENDING, LIMITS, PROPOSAL };
+module.exports = { AgentInbox, proposalId, agentOf, MAX_BYTES, MAX_PENDING, LIMITS, PROPOSAL };
