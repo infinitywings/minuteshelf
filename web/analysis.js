@@ -75,6 +75,11 @@
   const status = message => { $('analysis-state').textContent = message; };
   const guarded = action => async () => { const id = meetingId, revision = generation; try { await action(); } catch (error) { if (isCurrent(id, revision)) { status(error.message); if ($('analysis-review').open) $('analysis-review-error').textContent = error.message; } } };
   function isCurrent(id, revision) { return meetingId === id && selected === id && generation === revision; }
+  // A run that failed, paused or was interrupted after its transcript stage
+  // keeps a finished transcript; the newest such run or ready run is shown,
+  // as the MCP server reads it.
+  const stopped = job => ['failed', 'paused', 'interrupted'].includes(job.status);
+  const hasTranscript = job => job.status === 'ready' || (stopped(job) && Array.isArray(job.completedStages) && job.completedStages.includes('transcript'));
   async function poll() {
     if (!available || polling || !meetingId || selected !== meetingId || view !== 'meeting') return;
     const id = meetingId, revision = generation; polling = true;
@@ -82,7 +87,7 @@
       const value = await api(`/api/meetings/${id}/analysis`);
       if (!isCurrent(id, revision)) return;
       state = value; renderState();
-      const chosen = value.jobs.find(job => job.id === runSelection) || value.jobs.find(job => job.status === 'ready') || value.jobs[0];
+      const chosen = value.jobs.find(job => job.id === runSelection) || value.jobs.find(hasTranscript) || value.jobs[0];
       if (chosen && resultSignature !== chosen.id + chosen.updatedAt) {
         const result = await api(`/api/meetings/${id}/analysis/${chosen.id}`);
         if (isCurrent(id, revision)) { renderResult(result); resultSignature = chosen.id + chosen.updatedAt; }
@@ -133,10 +138,14 @@
     return button;
   }
   function renderResult(result) {
-    const evidence = new Map((result.evidence || []).map(item => [item.id, item]));
+    // Evidence is written after the context stage; a run that stopped before
+    // it still has its transcript.
+    const items = result.evidence?.length ? result.evidence : (result.transcript || []).map(line => ({ ...line, kind: 'transcript' }));
+    const evidence = new Map(items.map(item => [item.id, item]));
     $('analysis-result').hidden = !result.summary && !evidence.size;
-    const flagged = [...evidence.values()].filter(item => item.reviewRequired).length;
-    $('analysis-result-label').textContent = `${new Date(result.job.createdAt).toLocaleString()} · ${nameOf('status', result.job.status)}. ${flagged ? `${flagged} ${flagged === 1 ? 'passage needs' : 'passages need'} review: the transcriber was unsure; check them against the audio. ` : ''}Check important claims against the original evidence.`;
+    const flagged = [...evidence.values()].filter(item => item.reviewRequired).length, job = result.job;
+    const ended = stopped(job) ? ` during ${nameOf('stage', job.stage)}${job.error ? `: ${/[.!?]$/.test(job.error) ? job.error : `${job.error}.`}` : '.'}${hasTranscript(job) ? ` The transcript finished before this; ${result.summary ? 'the notes may be incomplete.' : 'no notes were written.'}` : ''}` : '.';
+    $('analysis-result-label').textContent = `${new Date(job.createdAt).toLocaleString()} · ${nameOf('status', job.status)}${ended} ${flagged ? `${flagged} ${flagged === 1 ? 'passage needs' : 'passages need'} review: the transcriber was unsure; check them against the audio. ` : ''}Check important claims against the original evidence.`;
     $('analysis-download').hidden = result.job.status !== 'ready';
     $('analysis-download').href = artifactURL(meetingId, `outputs/${result.job.id}/summary.md`);
     $('analysis-summary').replaceChildren();

@@ -319,6 +319,26 @@ test('passages the transcriber flagged for review are marked where the result is
   assert.match(cite.textContent, /needs review$/);
 });
 
+// A run that stopped after its transcript stage keeps a finished transcript.
+// The page shows it, says how the run ended, and offers no notes download.
+test('a run that failed after its transcript stage shows its transcript and the failure', async () => {
+  const older = job({ id: 'run-old', createdAt: '2026-10-04T01:00:00Z' });
+  const failed = job({ id: 'run-new', status: 'failed', stage: 'summary', completedStages: ['prepare-media', 'transcript', 'visual', 'context'], error: 'Quota exhausted.', createdAt: '2026-10-05T01:00:00Z' });
+  const early = job({ id: 'run-early', status: 'failed', stage: 'transcript', completedStages: ['prepare-media'], error: 'No speech model.', createdAt: '2026-10-06T01:00:00Z' });
+  const ui = harness(({ url }) => url.endsWith('/run-new') ? { job: failed, summary: null, evidence: [], transcript: [
+    { id: 't000001', text: 'We ship on Friday.', source: 'microphone', startMs: 0, endMs: 2000, timingAccuracy: 'pause-window' },
+    { id: 't000002', text: 'Maybe.', source: 'system', startMs: 2000, endMs: 3000, reviewRequired: true, reviewReason: 'Check the original audio.' }] }
+    : url.endsWith('/run-old') ? { job: older, summary: { overview: [{ text: 'Old notes', evidence_refs: [] }] }, evidence: [] } : state({ jobs: [early, failed, older] }));
+  await ui.open('A');
+  assert.ok(ui.requests.some(r => r.url.endsWith('/analysis/run-new')), 'the newest run with a finished transcript is shown, not an older ready one or a run without a transcript');
+  assert.equal(ui.get('analysis-result').hidden, false);
+  assert.match(ui.get('analysis-result-label').textContent, /· Failed during Writing notes: Quota exhausted\. The transcript finished before this; no notes were written\. 1 passage needs review/);
+  assert.equal(ui.get('analysis-download').hidden, true);
+  const rows = ui.all(ui.get('analysis-evidence')).filter(node => node.className === 'evidence-item');
+  assert.equal(rows.length, 2); assert.match(rows[0].textContent, /We ship on Friday\./); assert.match(rows[1].textContent, /Needs review/);
+  assert.equal(ui.get('analysis-summary').children.length, 0);
+});
+
 // ui 72: evidence rows name what they are in words; the reference id, which
 // the downloaded summary cites, stays at the end. Unknown ids are never shown raw.
 test('evidence rows and unknown values are labelled in words', async () => {
