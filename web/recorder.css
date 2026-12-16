@@ -1375,6 +1375,6 @@ video {
 .evidence-ref { font-size: 12px; padding: 4px 9px; }
 .evidence-item { padding: 16px 0; border-bottom: 1px solid var(--border, #ddddda); }
 .evidence-item img { display: block; max-width: 100%; border-radius: 8px; margin-top: 12px; }
-#no-audio-dialog { width: min(440px, calc(100vw - 48px)); }
+#no-audio-dialog, #confirm-dialog { width: min(440px, calc(100vw - 48px)); }
 #analysis-review { width: min(600px, calc(100vw - 48px)); max-height: 80vh; overflow: auto; }
 .analysis-review-text { white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; font-size: 14px; line-height: 1.5; }

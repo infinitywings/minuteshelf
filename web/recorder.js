@@ -574,7 +574,7 @@ async function refresh() {
   updateNavigationCurrent();
   if (!selected && view === 'home') renderLibrary();
   if (!selected && firstRefresh && status.active.length) await openMeeting(status.active[0].id);
-  else if (selected && !meetingLoading) { const id = selected, revision = meetingLoadRevision; const value = await api(`/api/meetings/${id}`); if (refreshRevision === catalogRefreshRevision && id === selected && revision === meetingLoadRevision && !meetingLoading) renderMeeting(value, false); }
+  else if (selected && !meetingLoading) { const id = selected, revision = meetingLoadRevision; const value = await api(`/api/meetings/${id}`); if (refreshRevision === catalogRefreshRevision && id === selected && revision === meetingLoadRevision && !meetingLoading) { renderMeeting(value, false); if (contextLoaded) void loadContextPack(id, revision).catch(() => {}); } }
   else if (view === 'project' && projectViewId) {
     const id = projectViewId, value = await api(`/api/projects/${id}`);
     if (refreshRevision === catalogRefreshRevision && view === 'project' && id === projectViewId) renderProjectTimeline(value);
@@ -658,7 +658,7 @@ async function openMeeting(id) {
     $('document-files').value = ''; agentAccessRevision++; renderAgentAccess(null);
     renderMeeting(value, true); setMeetingLoading(false); focusHeading(); window.scrollTo(0, 0);
     window.meetingAnalysis?.open(id);
-    renderContextPack(null);
+    contextLoaded = false; renderContextPack(null);
     void loadAccessDefault();
     await Promise.all([loadArtifacts(id, revision), loadContextPack(id, revision)].map(task => task.catch(error => { if (revision === meetingLoadRevision) showMessage(error.message); })));
   } catch (error) {
@@ -1307,7 +1307,12 @@ for (const id of accessDefaultBoxes) $(id).onchange = run(async () => {
 // written as text, never as HTML, and only http(s) sources become links.
 const agentNames = { 'claude-code':'Claude Code', codex:'Codex' };
 const glossaryLimits = { entries:200, length:48, defaultWeight:3 };
-let contextPack = null, contextSaving = null;
+// contextPack is the latest pack read from the server. An unsaved glossary is
+// a draft kept per meeting with the updatedAt of the pack it started from, so
+// polling, a newer agent pack or a visit to another meeting never replaces it,
+// and Save asks before overwriting a pack that changed since.
+let contextPack = null, contextSaving = null, contextLoaded = false;
+const glossaryDrafts = new Map();
 function packOf(value) { const pack = value?.pack !== undefined ? value.pack : value; return pack && Array.isArray(pack.glossary) ? pack : null; }
 function shortTime(iso) { const date = new Date(iso); return Number.isNaN(date.getTime()) ? '' : date.toLocaleString('en-US', { month:'short', day:'numeric', hour:'numeric', minute:'2-digit' }); }
 function packOrigin(pack) {
@@ -1315,20 +1320,30 @@ function packOrigin(pack) {
   return when ? `${by} · ${when}` : by;
 }
 function formatGlossary(glossary) { return glossary.map(entry => entry.weight && entry.weight !== glossaryLimits.defaultWeight ? `${entry.term} | ${entry.weight}` : entry.term).join('\n'); }
-// One term per line, optionally "term | weight". Aliases and kinds an agent
+// One term per line, optionally "term | weight" (a full-width ｜ too). The
+// server's rules: NFC, trimmed, weight 3 without a number, and terms that
+// differ only in capital letters are the same term. Aliases and kinds an agent
 // supplied stay with a term the operator kept; new terms are plain terms.
 function parseGlossary(text, previous = []) {
-  const known = new Map(previous.map(entry => [entry.term, entry])), entries = [], seen = new Set();
-  for (const [index, line] of text.split('\n').entries()) {
+  const known = new Map(previous.map(entry => [entry.term, entry])), entries = [], seen = new Map();
+  for (const [index, raw] of text.split('\n').entries()) {
+    const line = raw.normalize('NFC');
     if (!line.trim()) continue;
-    const match = /^(.*?)\s*\|\s*(\d+)\s*$/.exec(line), term = (match ? match[1] : line).trim(), weight = match ? Number(match[2]) : known.get(term)?.weight || glossaryLimits.defaultWeight;
-    if (!term || [...term].length > glossaryLimits.length || /[\u0000-\u001f\u007f]/.test(term)) throw new Error(`Glossary line ${index + 1}: a term is 1 to ${glossaryLimits.length} characters.`);
+    const match = /^(.*?)\s*[|｜]\s*(\d+)\s*$/.exec(line), term = (match ? match[1] : line).trim(), weight = match ? Number(match[2]) : glossaryLimits.defaultWeight;
+    if (!term || [...term].length > glossaryLimits.length || /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/.test(term)) throw new Error(`Glossary line ${index + 1}: a term is 1 to ${glossaryLimits.length} characters.`);
     if (!Number.isInteger(weight) || weight < 1 || weight > 5) throw new Error(`Glossary line ${index + 1}: importance is a number from 1 to 5.`);
-    if (seen.has(term)) continue;
-    seen.add(term); entries.push({ term, aliases:known.get(term)?.aliases || [], kind:known.get(term)?.kind || 'term', weight });
+    const folded = term.toLowerCase();
+    if (seen.has(folded)) throw new Error(`Glossary lines ${seen.get(folded)} and ${index + 1} have the same term: ${known.has(term) ? term : entries.find(entry => entry.term.toLowerCase() === folded).term}.`);
+    seen.set(folded, index + 1); entries.push({ term, aliases:known.get(term)?.aliases || [], kind:known.get(term)?.kind || 'term', weight });
   }
   if (entries.length > glossaryLimits.entries) throw new Error(`The glossary holds at most ${glossaryLimits.entries} terms.`);
   return entries;
+}
+function contextState() {
+  if (!contextLoaded) return 'Loading meeting context…';
+  const draft = glossaryDrafts.get(selected);
+  if (!draft) return contextPack ? countLabel(contextPack.glossary.length, 'term') : '';
+  return draft.base === (contextPack?.updatedAt ?? null) ? 'Unsaved changes' : 'Unsaved changes. The meeting context changed since you started editing; Save asks before replacing it.';
 }
 function renderContextPack(pack) {
   contextPack = pack;
@@ -1345,28 +1360,71 @@ function renderContextPack(pack) {
     return item;
   }));
   $('context-sources').hidden = !sources.length;
-  $('context-glossary').value = pack ? formatGlossary(pack.glossary) : '';
-  $('context-state').textContent = pack ? countLabel(pack.glossary.length, 'term') : '';
+  const text = glossaryDrafts.get(selected)?.text ?? (pack ? formatGlossary(pack.glossary) : '');
+  if ($('context-glossary').value !== text) $('context-glossary').value = text;
+  $('context-glossary').disabled = !contextLoaded || contextSaving === selected;
+  $('context-state').textContent = contextState();
 }
+// Polling calls this too: an unchanged pack is not drawn again.
 async function loadContextPack(id = selected, revision = meetingLoadRevision) {
   let pack = null;
   try { pack = packOf(await api(`/api/meetings/${id}/context-pack`)); }
-  catch (error) { if (error.status !== 404) throw error; }
-  if (selected === id && revision === meetingLoadRevision && contextSaving !== id) renderContextPack(pack);
+  catch (error) {
+    if (error.status !== 404) {
+      // A damaged pack can still be replaced by typing a new glossary.
+      if (selected === id && revision === meetingLoadRevision && !contextLoaded) { contextLoaded = true; renderContextPack(null); }
+      throw error;
+    }
+  }
+  if (selected !== id || revision !== meetingLoadRevision || contextSaving === id) return;
+  if (contextLoaded && (pack?.updatedAt ?? null) === (contextPack?.updatedAt ?? null) && !pack === !contextPack) return;
+  contextLoaded = true; renderContextPack(pack);
 }
+$('context-glossary').oninput = () => {
+  if (!selected || !contextLoaded) return;
+  glossaryDrafts.set(selected, { text:$('context-glossary').value, base:glossaryDrafts.get(selected)?.base ?? contextPack?.updatedAt ?? null });
+  $('context-state').textContent = contextState();
+};
 async function contextAction(work) {
   const id = selected; contextSaving = id;
-  $('context-save').disabled = $('context-remove').disabled = true;
-  try { const pack = await work(id); if (selected === id) renderContextPack(pack); return selected === id; }
-  finally { if (contextSaving === id) contextSaving = null; $('context-save').disabled = $('context-remove').disabled = false; }
+  $('context-save').disabled = $('context-remove').disabled = $('context-glossary').disabled = true;
+  try { const pack = await work(id); if (selected === id && pack !== undefined) renderContextPack(pack); return selected === id && pack !== undefined; }
+  finally { if (contextSaving === id) contextSaving = null; $('context-save').disabled = $('context-remove').disabled = false; $('context-glossary').disabled = !contextLoaded; if (selected === id) $('context-state').textContent = contextState(); }
+}
+// A confirmation the operator answers in the page; Cancel is the default.
+function confirmAction({ heading, detail, accept }) {
+  const dialog = $('confirm-dialog');
+  return new Promise(resolve => {
+    const finish = value => { dialog.oncancel = dialog.onclose = $('confirm-cancel').onclick = $('confirm-accept').onclick = null; if (dialog.open) dialog.close(); resolve(value); };
+    $('confirm-heading').textContent = heading; $('confirm-detail').textContent = detail; $('confirm-accept').textContent = accept;
+    $('confirm-cancel').onclick = () => finish(false); $('confirm-accept').onclick = () => finish(true);
+    dialog.oncancel = event => { event.preventDefault(); finish(false); }; dialog.onclose = () => finish(false);
+    dialog.showModal(); $('confirm-cancel').focus();
+  });
 }
 $('context-save').onclick = run(async () => {
+  const id = selected, base = glossaryDrafts.get(id)?.base ?? contextPack?.updatedAt ?? null;
   const glossary = parseGlossary($('context-glossary').value, contextPack?.glossary);
-  if (await contextAction(async id => packOf(await api(`/api/meetings/${id}/context-pack`, { method:'PUT', body:JSON.stringify({ glossary, brief:contextPack?.brief || '' }) }))))
-    showMessage('Meeting context saved. Run Review & analyze again to apply the terms to the transcript.', 'info');
+  if (await contextAction(async () => {
+    let latest = null, unreadable = '';
+    try { latest = packOf(await api(`/api/meetings/${id}/context-pack`)); } catch (error) { if (!error.status) throw error; unreadable = error.message; }
+    if (unreadable || (latest?.updatedAt ?? null) !== base) {
+      const detail = unreadable ? `The saved meeting context could not be read: ${unreadable} Saving replaces it with your glossary.`
+        : latest ? `${packOrigin(latest)} after you started editing. Saving replaces its ${countLabel(latest.glossary.length, 'glossary term')} with yours and keeps its latest brief and source links.`
+        : 'The meeting context was deleted after you started editing. Saving adds it again with your glossary only.';
+      if (!await confirmAction({ heading:'Meeting context changed', detail, accept:'Replace glossary' })) return unreadable ? undefined : latest;
+    }
+    const pack = packOf(await api(`/api/meetings/${id}/context-pack`, { method:'PUT', body:JSON.stringify({ glossary, brief:latest?.brief || '' }) }));
+    glossaryDrafts.delete(id); return pack;
+  }) && !glossaryDrafts.has(id)) showMessage('Meeting context saved. Run Review & analyze again to apply the terms to the transcript.', 'info');
 });
 $('context-remove').onclick = run(async () => {
-  if (await contextAction(async id => { await api(`/api/meetings/${id}/context-pack`, { method:'DELETE' }); return null; }))
+  const id = selected, pack = contextPack; if (!pack) return;
+  const parts = [...(pack.brief ? [`the brief (${pack.brief.length.toLocaleString('en-US')} characters)`] : []), ...(pack.sources.length ? [countLabel(pack.sources.length, 'source link')] : []),
+    countLabel(pack.glossary.length, 'glossary term'), ...(glossaryDrafts.has(id) ? ['your unsaved glossary changes'] : [])];
+  const list = parts.length > 1 ? `${parts.slice(0, -1).join(', ')} and ${parts.at(-1)}` : parts[0];
+  if (!await confirmAction({ heading:'Delete meeting context?', detail:`This deletes ${list} from this meeting. It cannot be undone.`, accept:'Delete context' })) return;
+  if (await contextAction(async () => { await api(`/api/meetings/${id}/context-pack`, { method:'DELETE' }); glossaryDrafts.delete(id); return null; }))
     showMessage('Meeting context removed.', 'info');
 });
 $('documents-import').onclick = run(async () => {
@@ -1619,6 +1677,6 @@ window.addEventListener('keydown', event => {
   }
 });
 Object.defineProperty(window, 'MeetingArchiveDesktop', { value:Object.freeze({ perform:performDesktopAction, prepareToClose, enableNativeShell, snapshot:desktopSnapshot, dispatch:dispatchDesktopAction }), writable:false, configurable:false });
-window.addEventListener('beforeunload', event => { if (notesDirty) { event.preventDefault(); event.returnValue = ''; } });
+window.addEventListener('beforeunload', event => { if (notesDirty || glossaryDrafts.size) { event.preventDefault(); event.returnValue = ''; } });
 window.addEventListener('focus', () => { if (connected && (view === 'setup' || $('settings-dialog').open)) checkPermissions().catch(error => showMessage(error.message)); });
 (async () => { const fragment = new URLSearchParams(location.hash.slice(1)); const token = fragment.get('token'); if (token) history.replaceState(null,'',location.pathname); try { if (token) await authenticate(token); else await refresh(); } catch (error) { $('auth').hidden = false; showMessage(error.message); } })();

@@ -109,11 +109,12 @@
       <section class="folder-banner"><div class="folder-mark" aria-hidden="true">▱</div><div><h2>Meeting files</h2><p>Audio, picture, context, and generated content in one place.</p></div><button id="open-folder">Open in Finder ↗</button></section>
       <div class="meeting-project-row"><label for="meeting-project">Project</label><select id="meeting-project"><option value="">No project</option></select><button id="assign-project">Save assignment</button><button id="open-project" hidden>View project</button></div>
       <section class="card context-card" aria-labelledby="context-heading"><div class="label-row"><h2 id="context-heading">Meeting context</h2><span id="context-origin" class="hint"></span></div>
-        <p id="context-empty" class="hint">An agent can prepare this through MinuteShelf, or you can type terms here. Terms help the local transcriber spell names and jargon; to apply changed terms to an existing transcript, run Review &amp; analyze again.</p>
+        <p id="context-empty" class="hint">An agent can prepare this through MinuteShelf, or you can type terms here. To apply changed terms to an existing transcript, run Review &amp; analyze again.</p>
+        <p class="hint">Glossary terms help Local Qwen3-ASR (Neural Engine) spell names and jargon in English speech. Passages recognized as Chinese, and other speech providers, are transcribed without them. If the terms do not all fit, the least important are left out.</p>
         <div id="context-brief" class="context-brief" hidden></div><ul id="context-sources" class="context-sources" hidden></ul>
         <label for="context-glossary">Glossary</label><textarea id="context-glossary" rows="6" spellcheck="false" aria-describedby="context-glossary-hint" placeholder="Type names and terms, one per line"></textarea>
-        <p id="context-glossary-hint" class="hint">One term per line, spelled as it should appear in the transcript. Add | 1 to 5 after a term to set its importance (5 highest, 3 if omitted).</p>
-        <div class="label-row"><span id="context-state" class="hint" role="status"></span><div class="actions"><button id="context-remove" class="quiet" type="button" hidden>Remove context</button><button id="context-save" class="secondary" type="button">Save context</button></div></div>
+        <p id="context-glossary-hint" class="hint">One term per line, spelled as it should appear in the transcript. Add | 1 to 5 after a term to set its importance, for example ScreenCaptureKit | 5 (5 highest, 3 if there is no number). Terms that differ only in capital letters count as the same term.</p>
+        <div class="label-row"><span id="context-state" class="hint" role="status"></span><div class="actions"><button id="context-remove" class="quiet" type="button" hidden>Delete meeting context…</button><button id="context-save" class="secondary" type="button">Save context</button></div></div>
       </section>
       <section class="card document-card"><div class="label-row"><h2>Context documents</h2><span class="hint">Original files are copied</span></div><div id="document-list"></div>
         <div class="document-import"><label for="document-files">Add papers, slides, or other documents</label><input id="document-files" type="file" multiple><div class="label-row"><span id="document-state" class="hint" role="status">Up to 100 MB per file</span><button id="documents-import" class="secondary">Import documents</button></div></div>
@@ -158,6 +159,7 @@
 </dialog>
 <dialog id="analysis-review" aria-labelledby="analysis-review-heading"><h2 id="analysis-review-heading">Review analysis</h2><pre id="analysis-review-details" class="analysis-review-text"></pre><p id="analysis-review-error" role="alert"></p><div class="actions"><button id="analysis-review-cancel">Cancel</button><button id="analysis-review-confirm" class="primary">Start analysis</button></div></dialog>
 <dialog id="no-audio-dialog" aria-labelledby="no-audio-heading" aria-describedby="no-audio-detail"><h2 id="no-audio-heading">Record without audio?</h2><p id="no-audio-detail">System audio and the microphone are both off. Only the picture will be recorded.</p><div class="actions"><button id="no-audio-cancel" type="button" autofocus>Cancel</button><button id="no-audio-confirm" type="button">Record Picture Only</button></div></dialog>
+<dialog id="confirm-dialog" aria-labelledby="confirm-heading" aria-describedby="confirm-detail"><h2 id="confirm-heading"></h2><p id="confirm-detail"></p><div class="actions"><button id="confirm-cancel" type="button" autofocus>Cancel</button><button id="confirm-accept" type="button"></button></div></dialog>
 <script src="/recorder.js" defer></script>
 <script src="/analysis.js" defer></script>
 </body></html>

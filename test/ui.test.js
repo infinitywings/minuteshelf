@@ -2138,7 +2138,7 @@ test('the Files tab shows an agent context pack as text, links only web sources,
   assert.equal(ui.get('context-glossary').value, 'SINDy | 5\nKubernetes');
   assert.equal(ui.get('context-empty').hidden, true); assert.equal(ui.get('context-remove').hidden, false);
 
-  ui.get('context-glossary').value = 'SINDy | 4\nKubernetes\n\nNSF\nNSF';
+  ui.get('context-glossary').value = 'SINDy | 4\nKubernetes\n\nNSF';
   await ui.get('context-save').click();
   assert.deepEqual(puts, [{ glossary:[{ term:'SINDy', aliases:['sindy','cindy'], kind:'term', weight:4 }, { term:'Kubernetes', aliases:[], kind:'term', weight:3 },
     { term:'NSF', aliases:[], kind:'term', weight:3 }], brief:agentPack().brief }]);
@@ -2146,7 +2146,7 @@ test('the Files tab shows an agent context pack as text, links only web sources,
   assert.equal(ui.get('message').textContent, 'Meeting context saved. Run Review & analyze again to apply the terms to the transcript.');
   assert.equal(ui.get('message-bar').dataset.kind, 'info');
 
-  await ui.get('context-remove').click();
+  const removing = ui.get('context-remove').click(); await tick(); ui.get('confirm-accept').onclick(); await removing;
   assert.deepEqual(deletes, ['/api/meetings/A/context-pack']);
   assert.equal(ui.get('context-empty').hidden, false); assert.equal(ui.get('context-remove').hidden, true);
   assert.equal(ui.get('context-glossary').value, ''); assert.equal(ui.get('message').textContent, 'Meeting context removed.');
@@ -2163,7 +2163,7 @@ test('a meeting without context explains the glossary, and an invalid term is re
   assert.equal(ui.get('message').textContent, '', 'a missing pack is not an error');
   assert.equal(ui.get('context-empty').hidden, false); assert.equal(ui.get('context-remove').hidden, true);
   const html = fs.readFileSync(path.join(__dirname, '../web/recorder.html'), 'utf8');
-  assert.match(/<p id="context-empty"[^>]*>([^<]*)/.exec(html)[1], /^An agent can prepare this through MinuteShelf, or you can type terms here\. Terms help the local transcriber spell names and jargon; to apply changed terms to an existing transcript, run Review &amp; analyze again\.$/);
+  assert.match(/<p id="context-empty"[^>]*>([^<]*)/.exec(html)[1], /^An agent can prepare this through MinuteShelf, or you can type terms here\. To apply changed terms to an existing transcript, run Review &amp; analyze again\.$/);
   ui.get('context-glossary').value = 'Kubernetes\n' + 'x'.repeat(49);
   await ui.get('context-save').click();
   assert.equal(puts.length, 0); assert.match(ui.get('message').textContent, /Glossary line 2/);
@@ -2355,4 +2355,87 @@ test('a slow access read that started before a change cannot undo the saved chan
   assert.equal(box.checked, false);
   slow.resolve({ read:true, updatedAt:null }); await refreshing; await tick();
   assert.equal(box.checked, false, 'the older read is discarded');
+});
+
+// The glossary editor keeps the operator's draft and never silently replaces
+// context that changed underneath it.
+function contextHarness(initial = agentPack()) {
+  const server = { pack:initial, puts:[], deletes:0, loading:null };
+  const ui = harness((url, options) => {
+    if (url === '/api/meetings/A' || url === '/api/meetings/B') return meeting(url.slice(-1));
+    if (url === '/api/status') return statusFixture;
+    if (url === '/api/meetings') return [catalogMeeting('A'), catalogMeeting('B')];
+    if (url === '/api/projects') return [];
+    if (url === '/api/meetings/A/context-pack' && options.method === 'PUT') { const body = JSON.parse(options.body); server.puts.push(body); server.pack = { ...server.pack, ...body, origin:{ by:'operator', agent:null, proposalId:null, upcomingId:null }, updatedAt:'2026-12-16T13:00:00Z' }; return { pack:server.pack }; }
+    if (url === '/api/meetings/A/context-pack' && options.method === 'DELETE') { server.deletes++; server.pack = null; return { deleted:true }; }
+    throw new Error(url);
+  }, { contextPack:url => url.includes('/A/') ? (server.loading ? server.loading.promise : { pack:server.pack }) : { pack:null } });
+  const type = text => { ui.get('context-glossary').value = text; ui.get('context-glossary').oninput(); };
+  return { ui, server, type };
+}
+
+test('the glossary is not editable until the meeting context has loaded', async () => {
+  const { ui, server } = contextHarness(); server.loading = deferred();
+  const opening = ui.run("openMeeting('A')"); await tick(); await tick();
+  assert.equal(ui.get('context-glossary').disabled, true); assert.match(ui.get('context-state').textContent, /Loading meeting context/);
+  server.loading.resolve({ pack:agentPack() }); await opening; await tick();
+  assert.equal(ui.get('context-glossary').disabled, false); assert.equal(ui.get('context-glossary').value, 'SINDy | 5\nKubernetes');
+});
+
+test('an unsaved glossary survives polling and a visit to another meeting', async () => {
+  const { ui, server, type } = contextHarness();
+  await ui.run("openMeeting('A')"); await tick();
+  type('SINDy | 5\nKubernetes\nNSF');
+  assert.equal(ui.get('context-state').textContent, 'Unsaved changes');
+  server.pack = { ...agentPack(), brief:'A newer brief from Codex.', origin:{ by:'agent', agent:'codex', proposalId:'p2', upcomingId:null }, updatedAt:'2026-12-16T12:30:00Z' };
+  await ui.run('refresh()'); await tick();
+  assert.equal(ui.get('context-glossary').value, 'SINDy | 5\nKubernetes\nNSF', 'polling keeps the draft');
+  assert.equal(ui.get('context-brief').textContent, 'A newer brief from Codex.', 'the newer brief is shown');
+  assert.match(ui.get('context-state').textContent, /changed since you started editing/);
+  await ui.run("openMeeting('B')"); await tick(); assert.equal(ui.get('context-glossary').value, '');
+  await ui.run("openMeeting('A')"); await tick();
+  assert.equal(ui.get('context-glossary').value, 'SINDy | 5\nKubernetes\nNSF', 'the draft comes back with its meeting');
+});
+
+test('saving over context that changed underneath asks first and keeps the newer brief', async () => {
+  const { ui, server, type } = contextHarness();
+  await ui.run("openMeeting('A')"); await tick();
+  type('SINDy | 5\nKubernetes\nNSF');
+  server.pack = { ...agentPack(), brief:'A newer brief from Codex.', glossary:[{ term:'Codex term', aliases:[], kind:'term', weight:3 }], origin:{ by:'agent', agent:'codex', proposalId:'p2', upcomingId:null }, updatedAt:'2026-12-16T12:30:00Z' };
+  const saving = ui.get('context-save').click(); await tick(); await tick();
+  assert.equal(ui.get('confirm-dialog').open, true);
+  assert.match(ui.get('confirm-detail').textContent, /^Prepared by Codex · .+ after you started editing\. Saving replaces its 1 glossary term with yours and keeps its latest brief and source links\.$/);
+  ui.get('confirm-cancel').onclick(); await saving;
+  assert.equal(server.puts.length, 0); assert.equal(ui.get('context-glossary').value, 'SINDy | 5\nKubernetes\nNSF');
+  const again = ui.get('context-save').click(); await tick(); await tick();
+  ui.get('confirm-accept').onclick(); await again;
+  assert.equal(server.puts.length, 1); assert.equal(server.puts[0].brief, 'A newer brief from Codex.');
+  assert.deepEqual(server.puts[0].glossary.map(entry => entry.term), ['SINDy', 'Kubernetes', 'NSF']);
+  assert.equal(ui.get('context-state').textContent, '3 terms');
+});
+
+test('deleting the meeting context asks first and names what will be lost', async () => {
+  const { ui, server } = contextHarness();
+  await ui.run("openMeeting('A')"); await tick();
+  assert.equal(ui.get('context-remove').textContent || /id="context-remove"[^>]*>([^<]*)/.exec(fs.readFileSync(path.join(__dirname, '../web/recorder.html'), 'utf8'))[1], 'Delete meeting context…');
+  let deleting = ui.get('context-remove').click(); await tick();
+  assert.equal(ui.get('confirm-dialog').open, true); assert.equal(ui.get('confirm-heading').textContent, 'Delete meeting context?');
+  assert.equal(ui.get('confirm-detail').textContent, `This deletes the brief (${agentPack().brief.length} characters), 2 source links and 2 glossary terms from this meeting. It cannot be undone.`);
+  ui.get('confirm-cancel').onclick(); await deleting; assert.equal(server.deletes, 0);
+  deleting = ui.get('context-remove').click(); await tick(); ui.get('confirm-accept').onclick(); await deleting;
+  assert.equal(server.deletes, 1); assert.equal(ui.get('message').textContent, 'Meeting context removed.');
+});
+
+test('glossary lines follow the server rules: weight 3 without a number, one term per spelling, full-width separator', async () => {
+  const { ui, server, type } = contextHarness();
+  await ui.run("openMeeting('A')"); await tick();
+  type('IoT\nSINDy\niot');
+  await ui.get('context-save').click();
+  assert.equal(server.puts.length, 0); assert.equal(ui.get('message').textContent, 'Glossary lines 1 and 3 have the same term: IoT.');
+  type('SINDy\nScreenCaptureKit｜4\nCafé');
+  await ui.get('context-save').click();
+  assert.deepEqual(server.puts.at(-1).glossary.map(entry => [entry.term, entry.weight]), [['SINDy', 3], ['ScreenCaptureKit', 4], ['Café', 3]], 'removing | 5 gives importance 3, as the hint says');
+  const html = fs.readFileSync(path.join(__dirname, '../web/recorder.html'), 'utf8');
+  const card = /<section class="card context-card"[\s\S]*?<\/section>/.exec(html)[0];
+  assert.match(card, /English speech/); assert.match(card, /Chinese/); assert.match(card, /3 if there is no number/); assert.match(card, /capital letters/);
 });
