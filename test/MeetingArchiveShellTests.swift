@@ -73,6 +73,7 @@ import WebKit
         try await quitWhileSaving()
         try await recordingWatchRunsUntilCancelled()
         try staleRecorderSnapshot()
+        try await recordingEndsOnItsOwn()
         print("MeetingArchiveShellTests: \(checks) checks passed (no UI, permissions, or user data opened).")
     }
 
@@ -130,7 +131,7 @@ import WebKit
                 var capture: [String: Any] = ["state": "recording", "audioSources": [:]]
                 if let missing { capture["pictureMissingSeconds"] = missing }
                 return [["id": "watched", "title": "Board meeting", "status": "recording", "capture": capture]]
-            }, now: { clock }, sleep: {
+            }, meeting: { _ in nil }, now: { clock }, sleep: {
                 clock.addTimeInterval(2)
                 if polls >= 12 { try await Task.sleep(nanoseconds: 60_000_000_000) } else { await Task.yield() }
             })
@@ -166,6 +167,46 @@ import WebKit
         attention.observe(active: [active(age: 0.4)], at: start.addingTimeInterval(32))
         try check(notifier.posted.count == 2 && notifier.posted.last?.identifier == "unconfirmed-stuck"
                   && notifier.posted.last?.title == "Recording confirmed again", "A fresh snapshot ends the stall notice")
+    }
+
+    // A recording that ends without the operator stopping it is announced
+    // with its reason; low free space is announced once, before the limit.
+    @MainActor static func recordingEndsOnItsOwn() async throws {
+        let start = Date(timeIntervalSince1970: 5_000_000)
+        func recording(_ id: String, free: Double = 50_000_000_000) -> [String: Any] {
+            ["id": id, "title": "Quarterly plan", "status": "recording",
+             "capture": ["state": "recording", "freeBytes": free, "audioSources": ["microphone": ["state": "live"]]]]
+        }
+        let finals: [String: [String: Any]] = [
+            "full": ["id": "full", "title": "Quarterly plan", "interruptedTail": [],
+                     "capture": ["state": "partial", "endedBy": "recorder", "endDetail": "Less than 100 MB free; recording stopped to finalize existing media"]],
+            "crashed": ["id": "crashed", "title": "Quarterly plan", "interruptedTail": ["video-000003.partial.mp4"],
+                        "capture": ["state": "recording"]],
+            "stopped": ["id": "stopped", "title": "Quarterly plan", "interruptedTail": [],
+                        "capture": ["state": "recorded", "endedBy": "operator"]]]
+        let notifier = FakeNotifier(), attention = RecordingAttention(notifier: notifier)
+        var polls: [[[String: Any]]] = [
+            [recording("full", free: 2_500_000_000), recording("crashed"), recording("stopped")],
+            [recording("full", free: 1_500_000_000), recording("crashed"), recording("stopped")],
+            [recording("full", free: 1_400_000_000), recording("crashed"), recording("stopped")],
+            [], []]
+        var clock = start, read: [String] = []
+        await RecordingWatch.run(attention: attention, active: { polls.isEmpty ? nil : polls.removeFirst() },
+            meeting: { id in read.append(id); return finals[id] }, now: { clock }, sleep: {
+                clock.addTimeInterval(2)
+                if polls.isEmpty { withUnsafeCurrentTask { $0?.cancel() } }
+            })
+        let storage = notifier.posted.filter { $0.identifier == "storage-full" }
+        try check(storage.count == 1 && storage[0].title == "Storage is running low" && storage[0].body.contains("1.5 GB"),
+                  "Free space below 2 GB is announced once, with the amount: \(storage.map(\.body))")
+        try check(read == ["crashed", "full", "stopped"], "Each ended recording is read once")
+        let full = notifier.posted.first { $0.identifier == "ended-full" }
+        try check(full?.title == "Recording stopped unexpectedly" && full?.body.contains("Less than 100 MB free") == true
+                  && full?.body.contains("Quarterly plan") == true, "A recording ended by the recorder is announced with its reason")
+        let crashed = notifier.posted.first { $0.identifier == "ended-crashed" }
+        try check(crashed?.body.contains("without saving its final status") == true && crashed?.body.contains("recover") == true,
+                  "A recorder that vanished is announced, with the recovery it needs")
+        try check(!notifier.posted.contains { $0.identifier == "ended-stopped" }, "An operator's Stop is not announced as unexpected")
     }
 
     final class FakeNotifier: RecordingNotifier {

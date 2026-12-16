@@ -146,7 +146,7 @@ struct Options {
         if command == "open-settings" && !["screen", "microphone"].contains(permission) { throw failure("Use --permission screen or --permission microphone") }
         if ["record", "preview"].contains(command) && windowID == 0 && displayID == 0 { throw failure("An explicit window or display is required") }
         if fixtureScenario != "normal" && (command != "fixture" || !["clock-reorder", "frame-gaps", "frame-health", "capture-diagnostics", "zero-pts-stop",
-            "video-stream-error", "video-target-gone", "audio-stream-error", "audio-stream-lost", "commit-backlog", "callback-silence", "media-queue-hang", "microphone-silent"].contains(fixtureScenario)) { throw failure("Invalid synthetic fixture scenario") }
+            "video-stream-error", "video-target-gone", "audio-stream-error", "audio-stream-lost", "commit-backlog", "callback-silence", "media-queue-hang", "microphone-silent", "low-disk"].contains(fixtureScenario)) { throw failure("Invalid synthetic fixture scenario") }
     }
 }
 
@@ -293,6 +293,11 @@ final class ArchiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     var statusRequested = false
     var stopWatchdogArmed = false
     var finalStatusWritten = false
+    // Why the recording ended, for its final status: who asked it to stop
+    // ("operator" or "signal"; nil when the recorder ended it), and the first
+    // error that ended it. Guarded by controlLock.
+    var stopRequestedBy: String?
+    var endDetail: String?
     var commandsInFlight: Set<String> = [] // controlQueue only
     var stopTimeout: Double { fixtureMode ? 5 : 15 }
     let finishing = DispatchGroup()
@@ -648,7 +653,7 @@ final class ArchiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         for sig in [SIGINT, SIGTERM] {
             signal(sig, SIG_IGN)
             let source = DispatchSource.makeSignalSource(signal: sig, queue: controlQueue)
-            source.setEventHandler { [weak self] in self?.requestStop() }
+            source.setEventHandler { [weak self] in self?.requestStop(by: "signal") }
             source.resume(); signalSources.append(source)
         }
     }
@@ -682,7 +687,16 @@ final class ArchiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
             }
         }
     }
-    func requestStop() { armStopWatchdog(); queue.async { self.stop() } }
+    func requestStop(by requester: String = "operator") {
+        controlLock.lock(); if stopRequestedBy == nil && !stopping { stopRequestedBy = requester }; controlLock.unlock()
+        armStopWatchdog(); queue.async { self.stop() }
+    }
+    // Any queue, under controlLock: how the recording ended, for its final status.
+    func endFields() -> [String: Any] {
+        var fields: [String: Any] = ["endedBy": stopRequestedBy ?? "recorder"]
+        if let endDetail = endDetail { fields["endDetail"] = endDetail }
+        return fields
+    }
     // Any queue. Once armed, the recorder exits within stopTimeout even if
     // stopCapture or a segment's finishWriting never completes.
     func armStopWatchdog() {
@@ -701,7 +715,7 @@ final class ArchiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         emit(["event": "error", "reason": "stop-timeout", "detail": detail])
         emit(["event": "stopped", "clean": false, "needsRecovery": true, "endPTS": ptsObject(end)])
         var status: [String: Any] = ["state": "needs-recovery", "pid": getpid(), "hostID": hostID, "detail": detail,
-            "updatedAt": ISO8601DateFormatter().string(from: Date()), "endPTS": ptsObject(end)]
+            "updatedAt": ISO8601DateFormatter().string(from: Date()), "endPTS": ptsObject(end)].merging(endFields()) { $1 }
         if let diagnostics = latestStatus["diagnostics"] { status["diagnostics"] = diagnostics }
         try? atomicJSON(status, at: directory.appendingPathComponent("capture-status.json"))
         controlLock.unlock()
@@ -922,6 +936,12 @@ final class ArchiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         try atomicJSON(status, at: directory.appendingPathComponent("capture-status.json"))
     }
     func updateStatus() throws {
+        let attrs = try FileManager.default.attributesOfFileSystem(forPath: directory.path)
+        var free = (attrs[.systemFreeSize] as? NSNumber)?.int64Value ?? Int64.max
+        if fixtureMode && options.fixtureScenario == "low-disk" {
+            // Test-only: 1.5 GB free, then below the 100 MB limit after 3 s.
+            free = CMTimeGetSeconds(CMTimeSubtract(CMClockGetTime(CMClockGetHostTimeClock()), diagnosticStart)) < 3 ? 1_500_000_000 : 50_000_000
+        }
         let audioSources = audioSourceStatus()
         let status: [String: Any] = ["pid": getpid(), "hostID": hostID,
             "state": stopping ? "finalizing" : (!hasStarted ? "starting" : (paused ? "paused" : "recording")),
@@ -929,7 +949,7 @@ final class ArchiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
             "windowID": options.windowID, "displayID": options.displayID,
             "micEnabled": micEnabled, "micAuthorized": options.microphone, "systemAudio": options.systemAudio,
             "width": width, "height": height, "fixture": fixtureMode,
-            "audioSources": audioSources, "levels": audioSources.mapValues { $0["level"] ?? 0 },
+            "audioSources": audioSources, "levels": audioSources.mapValues { $0["level"] ?? 0 }, "freeBytes": free,
             "videoAvailable": hasUsableVideo, "videoState": videoState, "videoWarning": videoWarning,
             "diagnostics": diagnosticSnapshot(reason: "status"),
             "lastWrittenPTS": lastWrittenPTS.mapValues { ptsObject($0) },
@@ -942,8 +962,6 @@ final class ArchiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         pictureLostAt = missing ? (pictureLostAt ?? videoGapStart ?? now) : nil
         controlLock.unlock()
         persistDiagnostics(reason: "periodic")
-        let attrs = try FileManager.default.attributesOfFileSystem(forPath: directory.path)
-        let free = (attrs[.systemFreeSize] as? NSNumber)?.int64Value ?? Int64.max
         if free < 2_000_000_000 && !warnedLowDisk {
             warnedLowDisk = true
             emit(["event": "warning", "detail": "Less than 2 GB free; no archives will be deleted automatically", "freeBytes": free])
@@ -1209,7 +1227,10 @@ final class ArchiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
                     if let error = error {
                         self.hasError = true
                         emit(["event": "error", "detail": error.localizedDescription])
-                        if !self.stopping { self.stop() }
+                        if !self.stopping {
+                            self.controlLock.lock(); if self.endDetail == nil { self.endDetail = error.localizedDescription }; self.controlLock.unlock()
+                            self.stop()
+                        }
                     }
                     self.finishing.leave()
                 }
@@ -1292,6 +1313,7 @@ final class ArchiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     }
     func abort(_ detail: String) {
         guard !stopping else { return }
+        controlLock.lock(); if endDetail == nil { endDetail = detail }; controlLock.unlock()
         hasError = true
         emit(["event": "error", "detail": detail])
         stop()
@@ -1322,7 +1344,7 @@ final class ArchiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
                     self.heartbeat?.cancel()
                     try? atomicJSON(["state": self.hasError ? "partial" : "recorded", "pid": getpid(), "hostID": self.hostID,
                         "updatedAt": ISO8601DateFormatter().string(from: Date()), "endPTS": ptsObject(end),
-                        "diagnostics": self.diagnosticSnapshot(reason: "stopped")],
+                        "diagnostics": self.diagnosticSnapshot(reason: "stopped")].merging(self.endFields()) { $1 },
                         at: self.directory.appendingPathComponent("capture-status.json"))
                     try? eventFile?.synchronize()
                     exit(self.hasError ? 1 : 0)

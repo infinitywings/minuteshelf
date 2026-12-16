@@ -175,6 +175,10 @@ final class UserRecordingNotifier: NSObject, RecordingNotifier, UNUserNotificati
         recordingWatch = Task { [weak self] in
             await RecordingWatch.run(attention: RecordingAttention(notifier: UserRecordingNotifier()),
                 active: { guard let self, self.server.isRunning else { return nil }; return try? await self.activeRecordings() },
+                meeting: { id in
+                    guard let self, id.range(of: "^[a-z0-9-]{1,100}$", options: .regularExpression) != nil else { return nil }
+                    return (try? await self.request("api/meetings/\(id)"))?["manifest"] as? [String: Any]
+                },
                 sleep: { try await Task.sleep(nanoseconds: 2_000_000_000) })
         }
     }

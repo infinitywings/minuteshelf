@@ -69,10 +69,21 @@ protocol RecordingNotifier: AnyObject {
     private var watches: [String: [String: Watch]] = [:]
     private var known: Set<String>?
     private var authorizationRequested = false
+    // Recordings seen recording or paused, so their end can be checked.
+    private var ongoing: Set<String> = []
+    private var lowStorageNotified: Set<String> = []
+    // The recorder's 2 GB low-space warning: about 30 minutes of recording at
+    // the default 6 Mbit/s video plus PCM audio before it stops at 100 MB.
+    static let lowStorageBytes = 2_000_000_000.0
     init(notifier: RecordingNotifier) { self.notifier = notifier }
     // `active` is the api/status `active` list: manifests with a `capture` status.
-    func observe(active: [[String: Any]], at now: Date) {
+    // Returns the IDs of recordings that were recording and have now ended;
+    // pass each one's manifest to `ended` to report how it ended.
+    @discardableResult func observe(active: [[String: Any]], at now: Date) -> [String] {
         let ids = Set(active.compactMap { $0["id"] as? String })
+        let finished = ongoing.subtracting(ids)
+        ongoing.subtract(finished); lowStorageNotified.formIntersection(ids)
+        defer { notifyLowStorage(active) }
         // Permission is requested only when a recording starts while the app is
         // open, a moment the user has just chosen; never at launch.
         if let known, !ids.subtracting(known).isEmpty, !authorizationRequested {
@@ -85,6 +96,7 @@ protocol RecordingNotifier: AnyObject {
             guard let id = recording["id"] as? String else { continue }
             var parts = watches[id] ?? [:]
             defer { watches[id] = parts }
+            if ["recording", "paused"].contains(recording["status"] as? String) { ongoing.insert(id) }
             // Time spent paused or preparing is not time without sound.
             guard recording["status"] as? String == "recording" else {
                 for key in parts.keys { parts[key]?.troubleSince = nil }
@@ -141,6 +153,35 @@ protocol RecordingNotifier: AnyObject {
                 parts[source] = watch
             }
         }
+        return finished.sorted()
+    }
+    // A recording the operator did not stop is announced; a Stop is not.
+    func ended(_ manifest: [String: Any]) {
+        guard let id = manifest["id"] as? String else { return }
+        let title = manifest["title"] as? String ?? "Meeting"
+        let capture = manifest["capture"] as? [String: Any] ?? [:]
+        guard capture["endedBy"] as? String != "operator" else { return }
+        let reason: String
+        if let detail = capture["endDetail"] as? String, !detail.isEmpty { reason = detail.hasSuffix(".") ? detail : detail + "." }
+        else if capture["endedBy"] as? String == "signal" { reason = "macOS asked the recorder to quit." }
+        else { reason = "The recorder ended without saving its final status." }
+        let recovery = capture["state"] as? String == "needs-recovery" || !((manifest["interruptedTail"] as? [Any])?.isEmpty ?? true)
+        notifier.post(identifier: "ended-" + id, title: "Recording stopped unexpectedly",
+            body: "MinuteShelf is no longer recording “\(title)”. \(reason) "
+                + (recovery ? "Unfinished media was kept: open the meeting in MinuteShelf to recover it." : "What was recorded until then is saved.")
+                + " Start a new recording to continue.")
+    }
+    private func notifyLowStorage(_ active: [[String: Any]]) {
+        for recording in active {
+            guard let id = recording["id"] as? String, !lowStorageNotified.contains(id),
+                  let free = ((recording["capture"] as? [String: Any])?["freeBytes"] as? NSNumber)?.doubleValue,
+                  free < Self.lowStorageBytes else { continue }
+            lowStorageNotified.insert(id)
+            let title = recording["title"] as? String ?? "Meeting"
+            notifier.post(identifier: "storage-" + id, title: "Storage is running low",
+                body: "Only \(ByteCountFormatter.string(fromByteCount: Int64(max(0, free)), countStyle: .file)) is free on the disk that holds the archive. "
+                    + "Recording of “\(title)” stops on its own when less than 100 MB is free. Free up space now.")
+        }
     }
     private func update(_ watch: inout Watch, lost: Bool, returned: Bool, now: Date, loss: () -> Void, back: () -> Void) {
         if lost, !watch.reported, watch.lastLossNotice.map({ now.timeIntervalSince($0) >= Self.minimumInterval }) ?? true {
@@ -174,10 +215,16 @@ protocol RecordingNotifier: AnyObject {
 // Polls recording health until the task is cancelled when the app terminates.
 // A Quit the operator cancels must leave it running, so nothing else ends it.
 @MainActor enum RecordingWatch {
+    // `meeting` reads one meeting's manifest, to learn how a recording ended.
     static func run(attention: RecordingAttention, active: () async -> [[String: Any]]?,
+                    meeting: (String) async -> [String: Any]?,
                     now: () -> Date = Date.init, sleep: () async throws -> Void) async {
         while !Task.isCancelled {
-            if let list = await active() { attention.observe(active: list, at: now()) }
+            if let list = await active() {
+                for id in attention.observe(active: list, at: now()) {
+                    if let manifest = await meeting(id) { attention.ended(manifest) }
+                }
+            }
             try? await sleep()
         }
     }

@@ -219,6 +219,28 @@ try {
     assert(last.audioSources.system.stateSeconds < last.wall - 2, 'system audio reports its live time without the pause');
     report.checks.waitingStateSeconds = { passed: true, microphoneStateSeconds: mic, wallSeconds: last.wall };
   }
+  if (!only || only === 'ending') {
+    // The final status says who ended the recording, so the app can tell an
+    // operator's Stop from a recording that ended on its own.
+    const stopped = await fixture('normal', 2);
+    assert.equal(stopped.final.state, 'recorded');
+    assert.equal(stopped.final.endedBy, 'operator', 'a Stop command is recorded as the operator ending the recording');
+    assert.equal(stopped.final.endDetail, undefined);
+    assert(stopped.statuses.every(status => status.state !== 'recording' || Number.isFinite(status.freeBytes)), 'status reports free space');
+    // Free space falls below the recorder's 100 MB limit 3 s after the start.
+    const full = await fixture('low-disk', 10);
+    assert.equal(full.exitCode, 1, 'the recorder stops on its own');
+    assert(full.statuses.some(status => status.state === 'recording' && status.freeBytes === 1500000000), 'status reports the low free space before the limit');
+    assert(full.events.some(event => event.event === 'warning' && /Less than 2 GB free/.test(event.detail)));
+    assert.equal(full.final.state, 'partial');
+    assert.equal(full.final.endedBy, 'recorder', 'a recording ended by the recorder is not attributed to the operator');
+    assert.match(full.final.endDetail, /Less than 100 MB free/);
+    // The selected window is gone and no audio was selected: nothing remains.
+    const gone = await fixture('video-target-gone', 10, []);
+    assert.equal(gone.final.endedBy, 'recorder');
+    assert.match(gone.final.endDetail, /No available audio source remains/);
+    report.checks.endedByIsRecorded = { passed: true, lowDisk: full.final.endDetail, targetGone: gone.final.endDetail };
+  }
   if (!only || only === 'backlog') {
     // Defect 3: three video segments still committing. Video pauses as a gap;
     // the recording and its audio continue.
