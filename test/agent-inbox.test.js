@@ -305,6 +305,78 @@ test('a context folder or pack that is a link is never read, used or deleted, ev
   assert.deepEqual(meetingGlossary(f.store.dir(f.other.id)), []);
 });
 
+test('a pack that cannot be read or validated is never replaced by an agent', t => {
+  const f = fixture(t), file = packs.packFile(f.store.dir(f.meeting.id), true);
+  // Damaged JSON, and an operator's pack that reads but has one invalid field.
+  const operator = JSON.stringify({ schemaVersion: 1, glossary: [{ term: 'x'.repeat(49) }], brief: 'Operator notes', sources: [], origin: { by: 'operator' }, updatedAt: '2026-12-01T00:00:00.000Z' });
+  for (const content of ['{damaged', operator]) {
+    fs.writeFileSync(file, content);
+    const id = f.submit('context', { target: { meetingId: f.meeting.id }, glossary: [{ term: 'Agent' }] });
+    f.inbox.processPending();
+    assert.equal(f.receipt(id).status, 'rejected');
+    assert.match(f.receipt(id).reasons[0], /current context pack cannot be read/);
+    assert.equal(fs.readFileSync(file, 'utf8'), content, 'the file is kept as it was');
+  }
+});
+
+test('an old proposal never overwrites a newer pack after its receipt could not be written', t => {
+  const f = fixture(t);
+  const older = f.submit('context', { target: { meetingId: f.meeting.id }, glossary: [{ term: 'Older' }] });
+  const newer = f.submit('context', { target: { meetingId: f.meeting.id }, glossary: [{ term: 'Newer' }] });
+  const past = Date.now() / 1000 - 10;
+  fs.utimesSync(path.join(f.pending, `${older}.json`), past, past); fs.utimesSync(path.join(f.pending, `${newer}.json`), past + 1, past + 1);
+  fs.chmodSync(f.done, 0o500); // The older one applies, then its receipt fails.
+  try { f.inbox.processPending(); } finally { fs.chmodSync(f.done, 0o700); }
+  assert.deepEqual(f.meetingPack(f.meeting.id).glossary.map(e => e.term), ['Older']);
+  assert.equal(fs.existsSync(path.join(f.pending, `${newer}.json`)), true, 'the newer one waits for the older one');
+  for (let i = 0; i < 3 && fs.readdirSync(f.pending).length; i++) { f.inbox.now = () => Date.now() + (i + 1) * 3600e3; f.inbox.processPending(); }
+  assert.deepEqual([f.receipt(older).status, f.receipt(newer).status], ['applied', 'applied']);
+  assert.deepEqual(f.meetingPack(f.meeting.id).glossary.map(e => e.term), ['Newer']);
+});
+
+test('failing entries cannot starve the queue: permanent failures are rejected, temporary ones wait and give up', t => {
+  const f = fixture(t), past = Date.now() / 1000 - 100;
+  const broken = f.make('Broken context');
+  fs.mkdirSync(packs.packFile(f.store.dir(broken.id), true)); // pack.json is a folder: a permanent shape failure
+  const stuck = f.make('Read-only');
+  const doomed = Array.from({ length: 5 }, (_, i) => f.submit('context', { target: { meetingId: broken.id }, glossary: [{ term: `d${i}` }] }));
+  const waiting = Array.from({ length: 5 }, (_, i) => f.submit('context', { target: { meetingId: stuck.id }, glossary: [{ term: `w${i}` }] }));
+  const folder = path.join(f.pending, `${proposalId('claude-code', 'folder')}.json`); fs.mkdirSync(folder);
+  [...doomed, ...waiting].forEach((id, i) => fs.utimesSync(path.join(f.pending, `${id}.json`), past + i, past + i));
+  fs.utimesSync(folder, past - 1, past - 1);
+  const healthy = f.submit('context', { target: { meetingId: f.meeting.id }, glossary: [{ term: 'Healthy' }] });
+  const readOnly = path.join(f.store.dir(stuck.id), 'context');
+  fs.chmodSync(readOnly, 0o500);
+  try {
+    for (let i = 0; i < 4; i++) f.inbox.processPending();
+    for (const id of doomed) assert.match(f.receipt(id).reasons[0], /not a regular file/);
+    assert.equal(f.receipt(proposalId('claude-code', 'folder')).status, 'rejected');
+    assert.equal(fs.existsSync(folder), false, 'a folder in its place is removed');
+    assert.equal(f.receipt(healthy).status, 'applied', 'a healthy proposal behind failing ones is applied');
+    assert.equal(fs.existsSync(path.join(f.done, `${waiting[0]}.json`)), false, 'a temporary failure is retried, not rejected at once');
+    // A temporary failure that persists gives up after a bounded number of attempts, one proposal at a time.
+    let ticks = 0;
+    for (; ticks < 100 && fs.readdirSync(f.pending).length; ticks++) { f.inbox.now = () => Date.now() + (ticks + 1) * 3600e3; f.inbox.processPending(); }
+    for (const id of waiting) assert.match(f.receipt(id).reasons[0], /could not apply this proposal after 8 attempts \(EACCES\)/);
+    assert.ok(ticks <= 8 * waiting.length, `${ticks} ticks`);
+    assert.deepEqual(fs.readdirSync(f.pending), []);
+  } finally { fs.chmodSync(readOnly, 0o700); }
+});
+
+test('context for an upcoming meeting waits while the meeting itself is still being created', t => {
+  const f = fixture(t), now = Date.now() / 1000;
+  const create = f.submit('upcoming-meeting', { title: 'Prepared' });
+  const context = f.submit('context', { target: { upcomingId: idForProposal(create) }, glossary: GLOSSARY });
+  // Same or earlier time: the context is looked at first.
+  fs.utimesSync(path.join(f.pending, `${context}.json`), now - 5, now - 5); fs.utimesSync(path.join(f.pending, `${create}.json`), now - 5, now - 5);
+  fs.utimesSync(path.join(f.pending, `${context}.json`), now - 6, now - 6);
+  f.inbox.processPending();
+  f.inbox.processPending();
+  assert.equal(f.receipt(create).status, 'applied');
+  assert.equal(f.receipt(context).status, 'applied');
+  assert.deepEqual(f.runtime.upcoming.pack(idForProposal(create)).glossary.map(e => e.term), ['SINDy', 'Alice Zhang']);
+});
+
 test('the inbox does no work while a recording is starting, running or being saved', t => {
   const f = fixture(t);
   const id = f.submit('upcoming-meeting', { title: 'Waits for the recording' });

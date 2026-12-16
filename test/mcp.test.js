@@ -660,10 +660,22 @@ test('the proposal write stays inside the real inbox folder and never follows or
   fs.mkdirSync(pending, { recursive: true });
   const { proposalId } = require('../server/agent-inbox'), id = proposalId('unknown-agent', 'req-1');
   fs.symlinkSync(path.join(context.outside, 'secret.md'), path.join(pending, `${id}.json`));
-  await server.call('propose_context', contextArgs());
+  result = await server.call('propose_context', contextArgs());
+  assert.equal(result.isError, true, 'nothing was queued, so it does not report success');
+  assert.match(text(result), /already holds another proposal file/);
   assert.equal(fs.readFileSync(path.join(context.outside, 'secret.md'), 'utf8'), 'OUTSIDE-SECRET notes');
   assert.ok(fs.lstatSync(path.join(pending, `${id}.json`)).isSymbolicLink());
   assert.deepEqual(fs.readdirSync(pending), [`${id}.json`], 'no temporary file is left behind');
+
+  // A damaged file, or another proposal, already at the name: a collision, not success.
+  const damaged = proposalId('unknown-agent', 'req-damaged'), other = proposalId('unknown-agent', 'req-other');
+  fs.writeFileSync(path.join(pending, `${damaged}.json`), '{not json');
+  fs.writeFileSync(path.join(pending, `${other}.json`), JSON.stringify({ schemaVersion: 1, id: other, kind: 'upcoming-meeting', clientRequestId: 'req-other', agent: { name: 'unknown-agent' }, createdAt: '2026-12-01T00:00:00.000Z', payload: { title: 'x' } }));
+  for (const request of ['req-damaged', 'req-other']) {
+    result = await server.call('propose_context', contextArgs({ client_request_id: request }));
+    assert.equal(result.isError, true, request);
+    assert.match(text(result), /already (holds another proposal file|used for a different proposal)/);
+  }
 
   // A full inbox refuses more proposals.
   for (let i = 0; i < 200; i++) fs.writeFileSync(path.join(pending, `p-${String(i).padStart(32, '0')}.json`), '{}');

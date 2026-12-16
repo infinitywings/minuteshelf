@@ -31,6 +31,11 @@ const MAX_PENDING = 200;
 // - maxReceipts: the newest receipts kept; each is under 16 KB.
 const LIMITS = Object.freeze({ quotaBytes: 64 * 1024 * 1024, minFreeBytes: 5 * 1024 ** 3, maxOpenUpcoming: 200, maxReceipts: 2000, maxPending: MAX_PENDING });
 const PER_TICK = 5;
+// A proposal that fails for a reason that may pass (a disk or permission error)
+// is retried after 2, 4, 8 ... seconds, at most 10 minutes apart, and rejected
+// after MAX_ATTEMPTS. One that can never apply is rejected at once.
+const MAX_ATTEMPTS = 8;
+const backoffMs = attempts => Math.min(2000 * 2 ** (attempts - 1), 10 * 60 * 1000);
 // Directory entries one tick looks at. The MCP server keeps at most MAX_PENDING
 // proposals there, so this only matters when something else fills the folder.
 const MAX_SCAN = 1000;
@@ -52,6 +57,8 @@ function agentOf(name) { return /claude/i.test(name) ? 'claude-code' : /codex/i.
 const accessOff = id => `Agent access is off for the meeting ${id}. The operator controls this in MinuteShelf.`;
 class Rejection extends Error { constructor(reasons) { super(reasons[0]); this.reasons = reasons; } }
 const reject = (...reasons) => { throw new Rejection(reasons); };
+// Not yet: the proposal stays pending and is looked at again next tick.
+class Deferral extends Error {}
 
 function parseEnvelope(value, fileId) {
   if (!object(value)) reject('The proposal is not a JSON object.');
@@ -74,6 +81,12 @@ function oneLine(value, max, label) {
 
 // What a receipt keeps of its proposal: what get_proposal and a retry need, and a
 // digest of the payload instead of the payload (the MCP server compares digests).
+// What a proposal changes, so proposals for the same target apply in order.
+function targetOf(proposal) {
+  if (proposal.kind === 'upcoming-meeting') return `upcoming:${idForProposal(proposal.id)}`;
+  const target = object(proposal.payload.target) ? proposal.payload.target : {};
+  return typeof target.meetingId === 'string' ? `meeting:${target.meetingId}` : typeof target.upcomingId === 'string' ? `upcoming:${target.upcomingId}` : null;
+}
 const digest = payload => crypto.createHash('sha256').update(JSON.stringify(payload)).digest('hex');
 function summary(proposal, id) {
   if (!proposal) return { id };
@@ -92,7 +105,10 @@ class AgentInbox {
     Object.assign(this, { store, lifecycle, agentAccess, upcoming, projects, busy, freeBytes, log });
     this.root = path.join(dataDir, 'agent-inbox');
     this.pending = path.join(this.root, 'pending'); this.done = path.join(this.root, 'done');
-    this.timer = null; this.lastPrune = 0;
+    this.timer = null; this.lastPrune = 0; this.now = () => Date.now();
+    // In memory: proposals that failed for a reason that may pass, by ID ({ attempts, retryAt, target }),
+    // and entries that cannot be removed. After a restart, the stable order retries them first again.
+    this.failures = new Map(); this.stuck = new Set();
   }
   ensure() {
     for (const directory of [this.root, this.pending, this.done]) { fs.mkdirSync(directory, { recursive: true, mode: 0o700 }); packs.realDirectory(directory); }
@@ -117,16 +133,46 @@ class AgentInbox {
   }
 
   // Oldest first, a bounded number per call: the work per tick stays small.
+  // Entries waiting to be retried, or deferred, do not take a place, so failing
+  // entries never hold up the rest. While a proposal for a target waits to be
+  // retried, newer proposals for that target wait too: an older pack must
+  // never replace a newer one.
   processPending(limit = PER_TICK) {
     this.ensure();
-    const files = this.scanPending();
+    const files = this.scanPending().filter(item => !this.stuck.has(item.id)), now = this.now();
     files.sort((a, b) => a.mtimeMs - b.mtimeMs || a.id.localeCompare(b.id));
     if (files.length) this.trimReceipts();
-    const results = [], room = files.length ? this.room() : null;
-    for (const item of files.slice(0, Math.min(limit, MAX_PENDING))) {
-      try { results.push(this.processOne(item, room)); } catch (error) { this.log(`${item.id}: ${error.message}`); }
+    const results = [], room = files.length ? this.room() : null, owners = new Map();
+    for (const item of files) {
+      const target = this.failures.get(item.id)?.target;
+      if (target && !owners.has(target)) owners.set(target, item.id);
+    }
+    for (const item of files) {
+      if (results.length >= Math.min(limit, MAX_PENDING)) break;
+      if (this.failures.get(item.id)?.retryAt > now) continue;
+      let result;
+      try { result = this.processOne(item, room, owners); }
+      catch (error) { if (!(error instanceof Deferral)) this.failed(item, error, owners, now); continue; }
+      this.failures.delete(item.id);
+      if (owners.get(item.target) === item.id) owners.delete(item.target);
+      results.push(result);
     }
     return results;
+  }
+  failed(item, error, owners, now) {
+    const failure = this.failures.get(item.id) || { attempts: 0, target: null };
+    failure.attempts++; failure.target = item.target || failure.target;
+    if (failure.target && !owners.has(failure.target)) owners.set(failure.target, item.id);
+    this.log(`${item.id}: ${error.message}`);
+    if (failure.attempts >= MAX_ATTEMPTS) {
+      try {
+        this.finish(item, item.proposal || null, { status: 'rejected', reasons: [`MinuteShelf could not apply this proposal after ${MAX_ATTEMPTS} attempts (${error.code || error.message}).`], result: {} });
+        this.failures.delete(item.id); owners.delete(failure.target);
+        return;
+      } catch (receiptError) { this.log(`${item.id}: ${receiptError.message}`); }
+    }
+    failure.retryAt = now + backoffMs(failure.attempts);
+    this.failures.set(item.id, failure);
   }
   // Free disk space and what applied proposals already keep (receipts and open
   // upcoming meetings), measured once per tick. The MCP server counts waiting
@@ -168,28 +214,42 @@ class AgentInbox {
     } finally { directory.closeSync(); }
     return files;
   }
-  processOne({ id, file, stat }, room = this.room()) {
-    const receiptFile = path.join(this.done, `${id}.json`);
-    if (fs.existsSync(receiptFile)) { fs.rmSync(file, { force: true }); return { id, status: 'already-processed' }; }
+  processOne(item, room, owners = new Map()) {
+    const { id, file, stat } = item, receiptFile = path.join(this.done, `${id}.json`);
+    if (fs.existsSync(receiptFile)) { this.remove(item); return { id, status: 'already-processed' }; }
     let proposal = null, outcome;
     try {
       if (!stat.isFile()) reject('The proposal is not a regular file.');
       if (stat.size > MAX_BYTES) reject(`The proposal is larger than ${MAX_BYTES / 1024} KB.`);
       let value;
       try { value = JSON.parse(this.readRegular(file)); } catch (error) { if (error instanceof Rejection) throw error; reject('The proposal is not valid JSON.'); }
-      proposal = parseEnvelope(value, id);
+      proposal = item.proposal = parseEnvelope(value, id);
+      item.target = targetOf(proposal);
+      if (owners.has(item.target) && owners.get(item.target) !== id) throw new Deferral();
       this.checkRoom(proposal, room, stat.size);
       outcome = { status: 'applied', reasons: [], result: {}, ...this.apply(proposal) };
       room.bytes += stat.size;
       if (proposal.kind === 'upcoming-meeting') room.openUpcoming++;
     } catch (error) {
-      if (!(error instanceof Rejection)) throw error; // Unexpected failure: keep the pending file and retry later.
-      outcome = { status: 'rejected', reasons: error.reasons, result: {} };
+      // A refusal from the app's own checks (a status code) can never pass: reject it.
+      // Anything else (a disk or permission error) keeps the file for a retry.
+      if (error instanceof Rejection) outcome = { status: 'rejected', reasons: error.reasons, result: {} };
+      else if (Number.isInteger(error.statusCode) && error.statusCode < 500) outcome = { status: 'rejected', reasons: error.reasons || [error.message], result: {} };
+      else throw error;
     }
-    const receipt = { ...summary(proposal, id), receipt: { ...outcome, reasons: outcome.reasons.slice(0, 20).map(reason => reason.slice(0, 500)), processedAt: new Date().toISOString() } };
-    atomicWrite(receiptFile, JSON.stringify(receipt, null, 2) + '\n');
-    fs.rmSync(file, { force: true });
-    return { id, ...receipt.receipt };
+    return { id, ...this.finish(item, proposal, outcome) };
+  }
+  // The receipt first, then the pending entry: a crash in between only leaves an entry to remove.
+  finish(item, proposal, outcome) {
+    const receipt = { ...summary(proposal, item.id), receipt: { ...outcome, reasons: outcome.reasons.slice(0, 20).map(reason => reason.slice(0, 500)), processedAt: new Date().toISOString() } };
+    atomicWrite(path.join(this.done, `${item.id}.json`), JSON.stringify(receipt, null, 2) + '\n');
+    this.remove(item);
+    return receipt.receipt;
+  }
+  // A file, or an empty folder in its place. Anything that cannot be removed is skipped from then on.
+  remove({ id, file }) {
+    try { fs.rmSync(file, { force: true }); return; } catch {}
+    try { fs.rmdirSync(file); } catch (error) { this.stuck.add(id); this.log(`${id}: cannot remove the pending entry: ${error.message}`); }
   }
   readRegular(file) {
     const descriptor = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
@@ -238,7 +298,7 @@ class AgentInbox {
       const id = target.meetingId;
       if (typeof id !== 'string' || !MEETING_ID.test(id)) reject('The target meeting ID is invalid.');
       const directory = this.meetingDirectory(id);
-      const current = this.readCurrent(() => packs.readPack(packs.packFile(directory, true)));
+      const current = this.readCurrent(() => packs.readPack(packs.packFile(directory, true)), 'meeting');
       if (current?.origin.proposalId === proposal.id) return { result: { meetingId: id } }; // Replay after a crash.
       this.refuseOperatorEdit(current, 'meeting');
       packs.writePack(directory, packs.makePack(parsed.value, origin));
@@ -248,9 +308,14 @@ class AgentInbox {
       const id = target.upcomingId;
       if (typeof id !== 'string' || !UPCOMING_ID.test(id)) reject('The target upcoming meeting ID is invalid.');
       let upcoming;
-      try { upcoming = this.upcoming.get(id); } catch { reject(`No upcoming meeting has the ID ${id}.`); }
+      try { upcoming = this.upcoming.get(id); }
+      catch (error) {
+        // Its creation is still waiting: the context waits for it, whatever the file times say.
+        if (error.statusCode === 404 && fs.existsSync(path.join(this.pending, `p-${id.slice(2)}.json`))) throw new Deferral();
+        reject(`No upcoming meeting has the ID ${id}.`);
+      }
       if (upcoming.state !== 'open') reject(`The upcoming meeting ${id} is ${upcoming.state}; add context to the recorded meeting instead.`);
-      const current = this.readCurrent(() => this.upcoming.pack(id));
+      const current = this.readCurrent(() => this.upcoming.pack(id), 'upcoming meeting');
       if (current?.origin.proposalId === proposal.id) return { result: { upcomingId: id } };
       this.refuseOperatorEdit(current, 'upcoming meeting');
       this.upcoming.writePack(id, packs.makePack(parsed.value, { ...origin, upcomingId: id }));
@@ -258,9 +323,11 @@ class AgentInbox {
     }
     reject('The target must name meeting_id or upcoming_id.');
   }
-  readCurrent(read) {
-    // A damaged pack is replaced; an operator's pack never is.
-    try { return read(); } catch (error) { if (error.statusCode === 422) return null; throw error; }
+  // The current pack, or null when there is none. A pack that cannot be read or
+  // validated may be the operator's work: it is never replaced by an agent.
+  readCurrent(read, what) {
+    try { return read(); }
+    catch (error) { reject(`The ${what}'s current context pack cannot be read (${error.message}). MinuteShelf does not replace it: the operator can repair or remove it in MinuteShelf.`); }
   }
   refuseOperatorEdit(current, what) {
     if (current?.origin.by === 'operator') reject(`The operator edited this ${what}'s context pack in MinuteShelf, so agent proposals do not replace it. Ask the operator to change it in the app, or to delete it there first.`);

@@ -311,15 +311,22 @@ const digest = payload => crypto.createHash('sha256').update(JSON.stringify(payl
 const samePayload = (proposal, payload) => object(proposal.payload) ? JSON.stringify(proposal.payload) === JSON.stringify(payload) : proposal.payloadDigest === digest(payload);
 function propose(context, kind, clientRequestId, payload) {
   const { data } = context, agent = agentIdentity(context.client), id = proposalIdFor(agent.name, clientRequestId);
-  const existing = proposalState(data, id);
-  if (existing) {
-    if (existing.proposal.kind !== kind || !samePayload(existing.proposal, payload)) {
+  const check = state => {
+    if (state && (state.proposal.kind !== kind || !samePayload(state.proposal, payload))) {
       throw new ToolError(`client_request_id ${clientRequestId} was already used for a different proposal (${id}). Use a new client_request_id for new content.`);
     }
-  } else {
+    return state;
+  };
+  let existing = check(proposalState(data, id));
+  if (!existing) {
     const content = JSON.stringify({ schemaVersion: 1, id, kind, clientRequestId, agent, createdAt: new Date().toISOString(), payload }) + '\n';
     if (Buffer.byteLength(content) > MAX_PROPOSAL) throw new ToolError(`The proposal is larger than ${MAX_PROPOSAL / 1024} KB. Shorten the brief or the glossary.`);
-    data.createPending(`${id}.json`, content, { kind, freeBytes: context.freeBytes });
+    // Not published: another call published first, or something else holds the name.
+    // Success only when what is there now is this same proposal.
+    if (!data.createPending(`${id}.json`, content, { kind, freeBytes: context.freeBytes })) {
+      existing = check(proposalState(data, id));
+      if (!existing) throw new ToolError(`The inbox already holds another proposal file named ${id}.json that MinuteShelf cannot read, so nothing was queued. Use a new client_request_id.`);
+    }
   }
   const running = appRunning(data);
   return { proposalId: id, status: existing ? existing.status : 'pending', ...(existing ? { repeated: true } : {}),
