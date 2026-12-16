@@ -168,15 +168,22 @@ final class UserRecordingNotifier: NSObject, RecordingNotifier, UNUserNotificati
     private var ready = false, closingWindow = false, quitting = false, allowTermination = false, smokeFinished = false
     private var searchNavigationInFlight = false
     private let smoke = CommandLine.arguments.contains("--smoke-test")
-    // Polls recording health whether or not the window is visible.
-    private func watchRecordings() async {
-        let attention = RecordingAttention(notifier: UserRecordingNotifier())
-        while !Task.isCancelled && !quitting {
-            if server.isRunning, let active = try? await activeRecordings() { attention.observe(active: active, at: Date()) }
-            try? await Task.sleep(nanoseconds: 2_000_000_000)
+    // Polls recording health whether or not the window is visible, until the
+    // app terminates; a cancelled Quit leaves it running.
+    private var recordingWatch: Task<Void, Never>?
+    private func watchRecordings() {
+        recordingWatch = Task { [weak self] in
+            await RecordingWatch.run(attention: RecordingAttention(notifier: UserRecordingNotifier()),
+                active: { guard let self, self.server.isRunning else { return nil }; return try? await self.activeRecordings() },
+                meeting: { id in
+                    guard let self, id.range(of: "^[a-z0-9-]{1,100}$", options: .regularExpression) != nil else { return nil }
+                    return (try? await self.request("api/meetings/\(id)"))?["manifest"] as? [String: Any]
+                },
+                sleep: { try await Task.sleep(nanoseconds: 2_000_000_000) })
         }
     }
     func applicationWillTerminate(_ notification: Notification) {
+        recordingWatch?.cancel()
         nativeShell?.stopCodexConnection()
     }
     func applicationDidBecomeActive(_ notification: Notification) {
@@ -220,7 +227,7 @@ final class UserRecordingNotifier: NSObject, RecordingNotifier, UNUserNotificati
                 components.fragment = "token=" + value.token
                 self.web.load(URLRequest(url: components.url!))
                 self.window.subtitle = ""
-                if !self.smoke { Task { await self.watchRecordings() } }
+                if !self.smoke { self.watchRecordings() }
             } catch {
                 self.window.subtitle = "Could not start the local service"
                 if self.smoke { self.finishSmoke(error: error) }
@@ -307,8 +314,7 @@ final class UserRecordingNotifier: NSObject, RecordingNotifier, UNUserNotificati
             menuItem.title = MicrophoneControl.title(recording: nativeShell?.snapshot?.activeRecording?.micEnabled == true)
         }
         if [#selector(toggleRecordingMic), #selector(toggleRecordingPause), #selector(stopRecording)].contains(menuItem.action) {
-            guard ready, !quitting, !closingWindow, let snapshot = nativeShell.snapshot, snapshot.connected, !snapshot.busy,
-                  let recording = snapshot.activeRecording, ["recording", "paused"].contains(recording.status) else { return false }
+            guard ready, server.isRunning, let recording = RecordingCommands.target(nativeShell.snapshot) else { return false }
             return menuItem.action != #selector(toggleRecordingMic) || recording.microphoneSelected
         }
         if [#selector(newMeeting), #selector(save), #selector(search), #selector(settings)].contains(menuItem.action) { return ready && !quitting && !closingWindow }
@@ -331,15 +337,15 @@ final class UserRecordingNotifier: NSObject, RecordingNotifier, UNUserNotificati
     @objc func showWindow(_ sender: Any?) { window?.makeKeyAndOrderFront(sender); NSApp.activate(ignoringOtherApps: true) }
     @objc private func newMeeting() { guard nativeShell.snapshot?.activeRecording == nil else { return }; perform("new") }
     @objc private func toggleRecordingMic() {
-        guard let active = nativeShell.snapshot?.activeRecording, active.microphoneSelected, ["recording", "paused"].contains(active.status) else { return }
+        guard let active = RecordingCommands.target(nativeShell.snapshot), active.microphoneSelected else { return }
         perform("mic", payload: ["id": active.id, "enabled": !active.micEnabled])
     }
     @objc private func toggleRecordingPause() {
-        guard let active = nativeShell.snapshot?.activeRecording, ["recording", "paused"].contains(active.status) else { return }
+        guard let active = RecordingCommands.target(nativeShell.snapshot) else { return }
         perform(active.status == "paused" ? "resume" : "pause", payload: ["id": active.id])
     }
     @objc private func stopRecording() {
-        guard let active = nativeShell.snapshot?.activeRecording, ["recording", "paused"].contains(active.status) else { return }
+        guard let active = RecordingCommands.target(nativeShell.snapshot) else { return }
         perform("stop", payload: ["id": active.id])
     }
     @objc private func search() { perform("search") }
@@ -350,7 +356,9 @@ final class UserRecordingNotifier: NSObject, RecordingNotifier, UNUserNotificati
         nativeShell.showSettings(tab: tab)
     }
     private func perform(_ action: String, payload: [String: Any] = [:]) {
-        guard ready, !quitting, !closingWindow,
+        // Recording commands are never held back by a quit or window close in progress.
+        let recordingCommand = ["pause", "resume", "stop", "mic"].contains(action)
+        guard ready, recordingCommand || (!quitting && !closingWindow),
               ["library", "meeting", "meeting-rename", "meeting-trash", "meeting-restore", "project", "new-project", "new", "save", "search", "settings-refresh", "settings-request-permission", "settings-open-permission", "pause", "resume", "stop", "mic"].contains(action) else { return }
         // Typing can produce many text changes before draft saving/navigation
         // finishes. One transition to the native library is enough. Never
@@ -486,11 +494,21 @@ final class UserRecordingNotifier: NSObject, RecordingNotifier, UNUserNotificati
                         prompt.buttons.last?.keyEquivalent = "\u{1b}"
                         guard prompt.runModal() == .alertFirstButtonReturn else { return false }
                     }
-                    try await RecordingQuitFlow(
+                    let unfinished = try await RecordingQuitFlow(
                         activeRecordings: { try await self.activeRecordings() },
                         stop: { id in _ = try await self.request("api/meetings/\(id)/stop", method: "POST") },
                         showProgress: { self.window.subtitle = $0 },
-                        sleep: { try await Task.sleep(nanoseconds: 500_000_000) }).run(active)
+                        sleep: { try await Task.sleep(nanoseconds: 500_000_000) },
+                        meeting: { id in (try? await self.request("api/meetings/\(id)"))?["manifest"] as? [String: Any] }).run(active)
+                    if !unfinished.isEmpty {
+                        window.subtitle = ""
+                        let prompt = NSAlert(); prompt.alertStyle = .warning
+                        prompt.messageText = "The recording needs recovery"
+                        prompt.informativeText = "Saving did not finish for " + unfinished.map { "“\($0)”" }.joined(separator: ", ")
+                            + ". Unfinished media was kept. Open the meeting to recover it now, or recover it the next time you open MinuteShelf."
+                        prompt.addButton(withTitle: "Keep MinuteShelf Open"); prompt.addButton(withTitle: "Quit")
+                        guard prompt.runModal() == .alertSecondButtonReturn else { return false }
+                    }
                 }
             }
             try await server.shutdown(); return true

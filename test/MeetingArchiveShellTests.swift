@@ -71,6 +71,11 @@ import WebKit
         try audioLossNotifications()
         try recordingBarAppearance()
         try await quitWhileSaving()
+        try await recordingWatchRunsUntilCancelled()
+        try staleRecorderSnapshot()
+        try recordingCommandsIgnoreUnrelatedWork()
+        try pendingRecordingCommands()
+        try await recordingEndsOnItsOwn()
         print("MeetingArchiveShellTests: \(checks) checks passed (no UI, permissions, or user data opened).")
     }
 
@@ -99,10 +104,14 @@ import WebKit
             },
             showProgress: { progress.append($0) },
             sleep: { clock.addTimeInterval(0.5) },
-            now: { clock })
+            now: { clock },
+            // The paused recording's save timed out and left media to recover.
+            meeting: { id in ["id": id, "title": id == "held" ? "Held meeting" : "Other", "capture": ["state": id == "held" ? "needs-recovery" : "recorded"],
+                              "interruptedTail": id == "held" ? ["microphone-000002.partial.wav"] : []] })
         try check(RecordingQuitFlow.needsConfirmation(active), "Recording and paused meetings need confirmation before quitting")
         try check(!RecordingQuitFlow.needsConfirmation([["id": "saving", "status": "finalizing"]]), "A recording being saved needs no stop confirmation")
-        try await flow.run(active)
+        let unfinished = try await flow.run(active)
+        try check(unfinished == ["Held meeting"], "Quit reports every stopped recording that needs recovery: \(unfinished)")
         try check(stopped == ["live", "held"], "Quit stops only recordings that are starting, recording or paused")
         try check(progress.last == "Saving the recording…", "Quit shows that it is waiting for the save")
         try check(active.isEmpty && polls == 3, "Quit waits until every recording is saved")
@@ -113,6 +122,143 @@ import WebKit
         do { try await stuck.run(active); try check(false, "A save that never finishes must not quit") }
         catch { try check(error.localizedDescription.contains("still being saved"), "A slow save keeps the app open with an explanation") }
         try check(stopped.isEmpty && progress == ["Saving the recording…"], "A finalizing-only quit sends no stop and shows the saving state")
+    }
+
+    // The health watch has no quit state: it keeps polling, and so keeps
+    // notifying, until the app terminates and cancels it.
+    @MainActor static func recordingWatchRunsUntilCancelled() async throws {
+        let notifier = FakeNotifier(), attention = RecordingAttention(notifier: notifier)
+        var clock = Date(timeIntervalSince1970: 3_000_000), polls = 0
+        let watch = Task {
+            await RecordingWatch.run(attention: attention, active: {
+                polls += 1
+                // The picture goes missing at the third poll and stays missing.
+                let missing = polls >= 3 ? Double(polls - 3) * 2 : nil
+                var capture: [String: Any] = ["state": "recording", "audioSources": [:]]
+                if let missing { capture["pictureMissingSeconds"] = missing }
+                return [["id": "watched", "title": "Board meeting", "status": "recording", "capture": capture]]
+            }, meeting: { _ in nil }, now: { clock }, sleep: {
+                clock.addTimeInterval(2)
+                if polls >= 12 { try await Task.sleep(nanoseconds: 60_000_000_000) } else { await Task.yield() }
+            })
+        }
+        while polls < 12 { await Task.yield() }
+        try check(notifier.posted.count == 1 && notifier.posted[0].identifier == "picture-watched",
+                  "The watch keeps polling and notifies a loss that starts after earlier polls")
+        watch.cancel(); await watch.value
+        try check(polls == 12, "Cancelling the watch at termination ends it")
+    }
+
+    // A media queue that stops answering leaves the last audio snapshot in the
+    // status. From 5 seconds nothing in it is confirmed: no notice may say a
+    // source continues, and the stall has a notice of its own.
+    @MainActor static func staleRecorderSnapshot() throws {
+        func active(age: Double?, mic: String = "live") -> [String: Any] {
+            var capture: [String: Any] = ["state": "recording",
+                "audioSources": ["microphone": ["state": mic], "system": ["state": "live"]]]
+            // The recorder counts a blocked media queue as missing picture.
+            if let age { capture["mediaQueueAgeSeconds"] = age; if age > 2 { capture["pictureMissingSeconds"] = age } }
+            return ["id": "stuck", "title": "Budget review", "status": "recording", "capture": capture]
+        }
+        let start = Date(timeIntervalSince1970: 4_000_000)
+        let notifier = FakeNotifier(), attention = RecordingAttention(notifier: notifier)
+        for second in stride(from: 0.0, through: 8.0, by: 2) { attention.observe(active: [active(age: second)], at: start.addingTimeInterval(second)) }
+        try check(notifier.posted.isEmpty, "A media snapshot younger than 10 seconds does not notify yet")
+        for second in stride(from: 10.0, through: 30.0, by: 2) { attention.observe(active: [active(age: second, mic: "stalled")], at: start.addingTimeInterval(second)) }
+        try check(notifier.posted.count == 1, "A stalled recorder notifies once, not once per source: \(notifier.posted.map(\.title))")
+        try check(notifier.posted.first?.identifier == "unconfirmed-stuck", "The stall has its own notice")
+        try check(notifier.posted.first?.body.contains("MinuteShelf cannot confirm that the meeting “Budget review” is still being recorded.") == true,
+                  "The notice says the recording cannot be confirmed")
+        try check(!notifier.posted.contains { $0.body.contains("continue") }, "A stale snapshot never claims that anything continues")
+        attention.observe(active: [active(age: 0.4)], at: start.addingTimeInterval(32))
+        try check(notifier.posted.count == 2 && notifier.posted.last?.identifier == "unconfirmed-stuck"
+                  && notifier.posted.last?.title == "Recording confirmed again", "A fresh snapshot ends the stall notice")
+    }
+
+    // A recording that ends without the operator stopping it is announced
+    // with its reason; low free space is announced once, before the limit.
+    @MainActor static func recordingEndsOnItsOwn() async throws {
+        let start = Date(timeIntervalSince1970: 5_000_000)
+        func recording(_ id: String, free: Double = 50_000_000_000) -> [String: Any] {
+            ["id": id, "title": "Quarterly plan", "status": "recording",
+             "capture": ["state": "recording", "freeBytes": free, "audioSources": ["microphone": ["state": "live"]]]]
+        }
+        let finals: [String: [String: Any]] = [
+            "full": ["id": "full", "title": "Quarterly plan", "interruptedTail": [],
+                     "capture": ["state": "partial", "endedBy": "recorder", "endDetail": "Less than 100 MB free; recording stopped to finalize existing media"]],
+            "crashed": ["id": "crashed", "title": "Quarterly plan", "interruptedTail": ["video-000003.partial.mp4"],
+                        "capture": ["state": "recording"]],
+            "stopped": ["id": "stopped", "title": "Quarterly plan", "interruptedTail": [],
+                        "capture": ["state": "recorded", "endedBy": "operator"]],
+            "unsaved": ["id": "unsaved", "title": "Quarterly plan", "interruptedTail": ["video-000001.partial.mp4"],
+                        "capture": ["state": "needs-recovery", "endedBy": "operator"]]]
+        let notifier = FakeNotifier(), attention = RecordingAttention(notifier: notifier)
+        var polls: [[[String: Any]]] = [
+            [recording("full", free: 2_500_000_000), recording("crashed"), recording("stopped"), recording("unsaved")],
+            [recording("full", free: 1_500_000_000), recording("crashed"), recording("stopped"), recording("unsaved")],
+            [recording("full", free: 1_400_000_000), recording("crashed"), recording("stopped"), recording("unsaved")],
+            [], []]
+        var clock = start, read: [String] = []
+        await RecordingWatch.run(attention: attention, active: { polls.isEmpty ? nil : polls.removeFirst() },
+            meeting: { id in read.append(id); return finals[id] }, now: { clock }, sleep: {
+                clock.addTimeInterval(2)
+                if polls.isEmpty { withUnsafeCurrentTask { $0?.cancel() } }
+            })
+        let storage = notifier.posted.filter { $0.identifier == "storage-full" }
+        try check(storage.count == 1 && storage[0].title == "Storage is running low" && storage[0].body.contains("1.5 GB"),
+                  "Free space below 2 GB is announced once, with the amount: \(storage.map(\.body))")
+        try check(read == ["crashed", "full", "stopped", "unsaved"], "Each ended recording is read once")
+        let full = notifier.posted.first { $0.identifier == "ended-full" }
+        try check(full?.title == "Recording stopped unexpectedly" && full?.body.contains("Less than 100 MB free") == true
+                  && full?.body.contains("Quarterly plan") == true, "A recording ended by the recorder is announced with its reason")
+        let crashed = notifier.posted.first { $0.identifier == "ended-crashed" }
+        try check(crashed?.body.contains("without saving its final status") == true && crashed?.body.contains("recover") == true,
+                  "A recorder that vanished is announced, with the recovery it needs")
+        try check(!notifier.posted.contains { $0.identifier == "ended-stopped" }, "An operator's Stop is not announced as unexpected")
+        let unsaved = notifier.posted.first { $0.identifier == "ended-unsaved" }
+        try check(unsaved?.title == "Recording needs recovery" && unsaved?.body.contains("recover") == true,
+                  "A Stop whose save did not finish says the recording needs recovery")
+    }
+
+    // Stop, Pause/Resume and the microphone depend only on the connection and
+    // the recording's state: unrelated work in the page never disables them.
+    @MainActor static func recordingCommandsIgnoreUnrelatedWork() throws {
+        func snapshot(busy: Bool = false, connected: Bool = true, status: String = "recording") -> ArchiveShellSnapshot {
+            ArchiveShellSnapshot(["version": 1, "view": "home", "projects": [], "meetings": [], "busy": busy, "connected": connected,
+                "activeRecording": ["id": "live", "title": "Standup", "status": status, "micEnabled": true, "microphoneSelected": true]])!
+        }
+        try check(RecordingCommands.target(snapshot(busy: true))?.id == "live", "A busy page (a meeting load, rename or permission check) does not block recording commands")
+        try check(RecordingCommands.target(snapshot(status: "paused"))?.id == "live", "A paused recording can be resumed or stopped")
+        try check(RecordingCommands.target(snapshot(connected: false)) == nil, "Without the local service no recording command is offered")
+        for status in ["starting", "finalizing"] {
+            try check(RecordingCommands.target(snapshot(status: status)) == nil, "A recording that is \(status) offers no command")
+        }
+    }
+
+    // A recording command the page is still sending is shown, and not sent
+    // twice; a recording message is never replaced by an unrelated one.
+    @MainActor static func pendingRecordingCommands() throws {
+        func snapshot(pending: String?, message: String = "", kind: String = "") -> ArchiveShellSnapshot {
+            var active: [String: Any] = ["id": "live", "title": "Standup", "status": "recording", "micEnabled": true, "microphoneSelected": true]
+            if let pending { active["pendingCommand"] = pending }
+            return ArchiveShellSnapshot(["version": 1, "view": "home", "projects": [], "meetings": [], "connected": true,
+                                         "activeRecording": active, "message": message, "messageKind": kind])!
+        }
+        try check(snapshot(pending: "stop").activeRecording?.pendingCommand == "stop", "The snapshot carries the pending command")
+        try check(snapshot(pending: nil).activeRecording?.pendingCommand == nil, "No pending command when absent")
+        try check(RecordingCommands.target(snapshot(pending: "stop")) == nil, "No recording command is sent while one is pending")
+        let labels = ["stop": "Stop requested…", "pause": "Pause requested…", "resume": "Resume requested…", "mic": "Microphone change requested…"]
+        for (command, label) in labels {
+            try check(RecordingCommands.pendingLabel(command) == label, "The bar shows \(label)")
+        }
+        var line = ArchiveMessageLine()
+        line.apply(snapshot(pending: nil, message: "Recording error: the recorder did not answer", kind: "recording"))
+        try check(line.text == "Recording error: the recorder did not answer" && line.isError, "A recording message is shown as an error")
+        line.apply(snapshot(pending: nil, message: "Notes saved", kind: "info"))
+        try check(line.text == "Recording error: the recorder did not answer" && line.isError, "A later message does not replace a recording message")
+        line.apply(snapshot(pending: nil))
+        line.apply(snapshot(pending: nil, message: "Notes saved", kind: "info"))
+        try check(line.text == "Notes saved" && !line.isError, "Once the page clears the recording message, later messages show")
     }
 
     final class FakeNotifier: RecordingNotifier {
@@ -228,6 +374,15 @@ import WebKit
         try check(silent.posted.first?.title == "Microphone is not being recorded", "A microphone that never delivers sound notifies")
         try check(silent.posted.first?.body.contains("The picture continues to record.") == true && silent.posted.first?.body.contains("System audio") == false,
                   "A source that was not selected is not mentioned")
+        // The recorder's stateSeconds counts trouble that began before the app
+        // first saw the recording, for example after the app was relaunched.
+        let late = FakeNotifier(), relaunched = RecordingAttention(notifier: late)
+        var long = active(mic: "waiting", system: nil)
+        var capture = long["capture"] as! [String: Any]
+        capture["audioSources"] = ["microphone": ["state": "waiting", "stateSeconds": 42.0]]
+        long["capture"] = capture
+        relaunched.observe(active: [long], at: at(0))
+        try check(late.posted.first?.title == "Microphone is not being recorded", "A source waiting for 42 seconds notifies at the first poll")
     }
 
     // The recording bar warning is readable small text in light and dark mode,

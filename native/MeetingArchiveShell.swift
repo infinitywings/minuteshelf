@@ -39,6 +39,8 @@ struct ArchiveRecordingState: Equatable {
     let micEnabled: Bool
     let microphoneSelected: Bool
     let warning: String
+    // "stop", "pause", "resume" or "mic" while the page is sending it.
+    var pendingCommand: String? = nil
 }
 // Posts and requests permission for user notifications; injected so tests
 // never show a real notification or permission prompt.
@@ -54,6 +56,8 @@ protocol RecordingNotifier: AnyObject {
 // window hidden.
 @MainActor final class RecordingAttention {
     static let lossThreshold = 10.0
+    // From this age of the recorder's media snapshot, no source is confirmed.
+    static let staleSnapshot = 5.0
     // A flapping source gets at most one loss notice per interval.
     static let minimumInterval = 120.0
     // `waiting` means no buffer has arrived since the recorder started. Sources
@@ -67,10 +71,21 @@ protocol RecordingNotifier: AnyObject {
     private var watches: [String: [String: Watch]] = [:]
     private var known: Set<String>?
     private var authorizationRequested = false
+    // Recordings seen recording or paused, so their end can be checked.
+    private var ongoing: Set<String> = []
+    private var lowStorageNotified: Set<String> = []
+    // The recorder's 2 GB low-space warning: about 30 minutes of recording at
+    // the default 6 Mbit/s video plus PCM audio before it stops at 100 MB.
+    static let lowStorageBytes = 2_000_000_000.0
     init(notifier: RecordingNotifier) { self.notifier = notifier }
     // `active` is the api/status `active` list: manifests with a `capture` status.
-    func observe(active: [[String: Any]], at now: Date) {
+    // Returns the IDs of recordings that were recording and have now ended;
+    // pass each one's manifest to `ended` to report how it ended.
+    @discardableResult func observe(active: [[String: Any]], at now: Date) -> [String] {
         let ids = Set(active.compactMap { $0["id"] as? String })
+        let finished = ongoing.subtracting(ids)
+        ongoing.subtract(finished); lowStorageNotified.formIntersection(ids)
+        defer { notifyLowStorage(active) }
         // Permission is requested only when a recording starts while the app is
         // open, a moment the user has just chosen; never at launch.
         if let known, !ids.subtracting(known).isEmpty, !authorizationRequested {
@@ -83,6 +98,7 @@ protocol RecordingNotifier: AnyObject {
             guard let id = recording["id"] as? String else { continue }
             var parts = watches[id] ?? [:]
             defer { watches[id] = parts }
+            if ["recording", "paused"].contains(recording["status"] as? String) { ongoing.insert(id) }
             // Time spent paused or preparing is not time without sound.
             guard recording["status"] as? String == "recording" else {
                 for key in parts.keys { parts[key]?.troubleSince = nil }
@@ -90,8 +106,25 @@ protocol RecordingNotifier: AnyObject {
             }
             let capture = recording["capture"] as? [String: Any] ?? [:]
             let title = recording["title"] as? String ?? "Meeting"
+            // The heartbeat runs apart from the media queue. When that queue
+            // stops answering, the picture and audio values are its last
+            // snapshot: nothing in them is confirmed, so they are not read.
+            let snapshotAge = (capture["mediaQueueAgeSeconds"] as? NSNumber)?.doubleValue ?? 0
+            update(&parts["recorder", default: Watch()], lost: snapshotAge >= Self.lossThreshold, returned: snapshotAge < Self.staleSnapshot, now: now) {
+                notifier.post(identifier: "unconfirmed-" + id, title: "Recording not confirmed",
+                    body: "MinuteShelf cannot confirm that the meeting “\(title)” is still being recorded. Its recorder has not reported on the picture or sound for \(Int(snapshotAge)) seconds."
+                        + " To keep what was recorded, choose Stop and Save in the MinuteShelf menu bar item, then start a new recording.")
+            } back: {
+                notifier.post(identifier: "unconfirmed-" + id, title: "Recording confirmed again",
+                    body: "MinuteShelf's recorder is reporting on “\(title)” again.")
+            }
+            guard snapshotAge < Self.staleSnapshot else {
+                for key in parts.keys where key != "recorder" { parts[key]?.troubleSince = nil }
+                continue
+            }
             let missing = (capture["pictureMissingSeconds"] as? NSNumber)?.doubleValue
-            let sources = (capture["audioSources"] as? [String: Any] ?? [:]).compactMapValues { ($0 as? [String: Any])?["state"] as? String }
+            let entries = (capture["audioSources"] as? [String: Any] ?? [:]).compactMapValues { $0 as? [String: Any] }
+            let sources = entries.compactMapValues { $0["state"] as? String }
             func others(than part: String) -> String { Self.otherParts(excluding: part, pictureMissing: missing != nil, sources: sources) }
             update(&parts["picture", default: Watch()], lost: missing.map { $0 >= Self.lossThreshold } ?? false, returned: missing == nil, now: now) {
                 notifier.post(identifier: "picture-" + id, title: "Meeting picture is not being recorded",
@@ -108,7 +141,10 @@ protocol RecordingNotifier: AnyObject {
                 watch.troubleSince = Self.audioTrouble.contains(state) ? (watch.troubleSince ?? now) : nil
                 // Turning the microphone off is the user's choice, not a return.
                 if state == "off" { watch.reported = false }
-                let lost = watch.troubleSince.map { now.timeIntervalSince($0) >= Self.lossThreshold } ?? false
+                // The recorder's stateSeconds covers time before this app saw the
+                // state; the local start covers a change between trouble states.
+                let recorded = Self.audioTrouble.contains(state) ? (entries[source]?["stateSeconds"] as? NSNumber)?.doubleValue ?? 0 : 0
+                let lost = max(recorded, watch.troubleSince.map { now.timeIntervalSince($0) } ?? 0) >= Self.lossThreshold
                 update(&watch, lost: lost, returned: state == "live", now: now) {
                     notifier.post(identifier: identifier, title: "\(name) is not being recorded",
                         body: "MinuteShelf is not receiving \(name.lowercased()) sound for “\(title)”. " + others(than: source))
@@ -118,6 +154,47 @@ protocol RecordingNotifier: AnyObject {
                 }
                 parts[source] = watch
             }
+        }
+        return finished.sorted()
+    }
+    // The save did not finish (stop timeout) or left .partial media behind.
+    static func needsRecovery(_ manifest: [String: Any]) -> Bool {
+        (manifest["capture"] as? [String: Any])?["state"] as? String == "needs-recovery"
+            || !((manifest["interruptedTail"] as? [Any])?.isEmpty ?? true)
+    }
+    // A recording the operator did not stop is announced. A Stop is announced
+    // only when its save left media that needs recovery.
+    func ended(_ manifest: [String: Any]) {
+        guard let id = manifest["id"] as? String else { return }
+        let title = manifest["title"] as? String ?? "Meeting"
+        let capture = manifest["capture"] as? [String: Any] ?? [:]
+        let recovery = Self.needsRecovery(manifest)
+        guard capture["endedBy"] as? String != "operator" else {
+            if recovery {
+                notifier.post(identifier: "ended-" + id, title: "Recording needs recovery",
+                    body: "“\(title)” was stopped, but saving did not finish. Unfinished media was kept: open the meeting in MinuteShelf to recover it.")
+            }
+            return
+        }
+        let reason: String
+        if let detail = capture["endDetail"] as? String, !detail.isEmpty { reason = detail.hasSuffix(".") ? detail : detail + "." }
+        else if capture["endedBy"] as? String == "signal" { reason = "macOS asked the recorder to quit." }
+        else { reason = "The recorder ended without saving its final status." }
+        notifier.post(identifier: "ended-" + id, title: "Recording stopped unexpectedly",
+            body: "MinuteShelf is no longer recording “\(title)”. \(reason) "
+                + (recovery ? "Unfinished media was kept: open the meeting in MinuteShelf to recover it." : "What was recorded until then is saved.")
+                + " Start a new recording to continue.")
+    }
+    private func notifyLowStorage(_ active: [[String: Any]]) {
+        for recording in active {
+            guard let id = recording["id"] as? String, !lowStorageNotified.contains(id),
+                  let free = ((recording["capture"] as? [String: Any])?["freeBytes"] as? NSNumber)?.doubleValue,
+                  free < Self.lowStorageBytes else { continue }
+            lowStorageNotified.insert(id)
+            let title = recording["title"] as? String ?? "Meeting"
+            notifier.post(identifier: "storage-" + id, title: "Storage is running low",
+                body: "Only \(ByteCountFormatter.string(fromByteCount: Int64(max(0, free)), countStyle: .file)) is free on the disk that holds the archive. "
+                    + "Recording of “\(title)” stops on its own when less than 100 MB is free. Free up space now.")
         }
     }
     private func update(_ watch: inout Watch, lost: Bool, returned: Bool, now: Date, loss: () -> Void, back: () -> Void) {
@@ -147,6 +224,50 @@ protocol RecordingNotifier: AnyObject {
         return [sentence(continuing, " continues to record.", " continue to record."),
                 sentence(missing, " is also not being recorded.", " are also not being recorded."),
                 sentence(off, " is off.", " are off.")].compactMap { $0 }.joined(separator: " ")
+    }
+}
+// Polls recording health until the task is cancelled when the app terminates.
+// A Quit the operator cancels must leave it running, so nothing else ends it.
+@MainActor enum RecordingWatch {
+    // `meeting` reads one meeting's manifest, to learn how a recording ended.
+    static func run(attention: RecordingAttention, active: () async -> [[String: Any]]?,
+                    meeting: (String) async -> [String: Any]?,
+                    now: () -> Date = Date.init, sleep: () async throws -> Void) async {
+        while !Task.isCancelled {
+            if let list = await active() {
+                for id in attention.observe(active: list, at: now()) {
+                    if let manifest = await meeting(id) { attention.ended(manifest) }
+                }
+            }
+            try? await sleep()
+        }
+    }
+}
+// Stop, Pause/Resume and the microphone depend only on the connection and the
+// recording's state. Unrelated page work (`busy`), a meeting sheet or a quit in
+// progress never disables them: the page runs recording commands on their own queue.
+enum RecordingCommands {
+    // The recording a command applies to, or nil when none can be sent now.
+    static func target(_ snapshot: ArchiveShellSnapshot?) -> ArchiveRecordingState? {
+        guard let snapshot, snapshot.connected, let active = snapshot.activeRecording,
+              ["recording", "paused"].contains(active.status), active.pendingCommand == nil else { return nil }
+        return active
+    }
+    static let pendingLabels = ["stop": "Stop requested…", "pause": "Pause requested…",
+                                "resume": "Resume requested…", "mic": "Microphone change requested…"]
+    static func pendingLabel(_ command: String) -> String? { pendingLabels[command] }
+}
+// The library's message line. A recording message stays until the page clears
+// its message; a later unrelated message never replaces it.
+struct ArchiveMessageLine {
+    private(set) var text = ""
+    private(set) var isError = false
+    private var recording: String?
+    mutating func apply(_ snapshot: ArchiveShellSnapshot) {
+        if snapshot.messageIsRecording { recording = snapshot.message }
+        else if snapshot.message.isEmpty { recording = nil }
+        if let recording { text = recording; isError = true }
+        else { text = snapshot.message; isError = snapshot.messageIsError }
     }
 }
 // One name for the microphone control in the bar, the app menu and VoiceOver.
@@ -186,10 +307,13 @@ final class AppearanceFillView: NSView {
     var sleep: () async throws -> Void
     var now: () -> Date = Date.init
     var timeout: TimeInterval = 30
+    // Reads one meeting's manifest after it is saved.
+    var meeting: (String) async -> [String: Any]? = { _ in nil }
     static func needsConfirmation(_ active: [[String: Any]]) -> Bool {
         active.contains { stoppable.contains($0["status"] as? String ?? "") }
     }
-    func run(_ active: [[String: Any]]) async throws {
+    // Returns the titles of the saved recordings whose media needs recovery.
+    @discardableResult func run(_ active: [[String: Any]]) async throws -> [String] {
         let toStop = active.filter { Self.stoppable.contains($0["status"] as? String ?? "") }
         if !toStop.isEmpty { showProgress("Stopping and saving the recording…") }
         for recording in toStop {
@@ -206,6 +330,12 @@ final class AppearanceFillView: NSView {
             }
             try await sleep()
         }
+        var unfinished: [String] = []
+        for recording in active {
+            guard let id = recording["id"] as? String, let manifest = await meeting(id), RecordingAttention.needsRecovery(manifest) else { continue }
+            unfinished.append(manifest["title"] as? String ?? "Meeting")
+        }
+        return unfinished
     }
 }
 struct ArchiveShellSnapshot {
@@ -223,6 +353,7 @@ struct ArchiveShellSnapshot {
     let notesDirty: Bool
     let message: String
     let messageIsError: Bool
+    let messageIsRecording: Bool
     let permissions: [String: String]
     let settingsError: String
     let settingsChecking: Bool
@@ -252,7 +383,8 @@ struct ArchiveShellSnapshot {
         if let recording = value["activeRecording"] as? [String: Any], let id = recording["id"] as? String {
             activeRecording = ArchiveRecordingState(id: id, title: recording["title"] as? String ?? "Meeting",
                 status: recording["status"] as? String ?? "starting", micEnabled: recording["micEnabled"] as? Bool ?? false,
-                microphoneSelected: recording["microphoneSelected"] as? Bool ?? false, warning: recording["warning"] as? String ?? "")
+                microphoneSelected: recording["microphoneSelected"] as? Bool ?? false, warning: recording["warning"] as? String ?? "",
+                pendingCommand: (recording["pendingCommand"] as? String).flatMap { RecordingCommands.pendingLabels[$0] != nil ? $0 : nil })
         } else { activeRecording = nil }
         archivePath = value["archivePath"] as? String ?? ""
         freeBytes = (value["freeBytes"] as? NSNumber)?.doubleValue
@@ -261,6 +393,7 @@ struct ArchiveShellSnapshot {
         notesDirty = value["notesDirty"] as? Bool ?? false
         message = value["message"] as? String ?? ""
         messageIsError = value["messageKind"] as? String != "info"
+        messageIsRecording = value["messageKind"] as? String == "recording"
         let settings = value["settings"] as? [String: Any] ?? [:]
         permissions = settings["permissions"] as? [String: String] ?? [:]
         settingsError = settings["error"] as? String ?? ""
@@ -363,6 +496,7 @@ private final class ArchiveProjectDisclosure: NSButton { var projectId = "" }
     private(set) var snapshotReceived = false
     private var interactionEnabled = false
     private var meetingSheetOpen = false
+    private var messageLine = ArchiveMessageLine()
     private weak var renameTitleField: NSTextField?
     private weak var renameSaveButton: NSButton?
     private var quitLocked = false
@@ -612,11 +746,15 @@ private final class ArchiveProjectDisclosure: NSButton { var projectId = "" }
         connectionLabel.textColor = snapshot.connected ? .secondaryLabelColor : .systemOrange
         storageLabel.stringValue = snapshot.freeBytes.map { ByteCountFormatter.string(fromByteCount: Int64(max(0, $0)), countStyle: .file) + " available" } ?? "Local archive"
         storageLabel.toolTip = snapshot.archivePath
-        // The page marks transient confirmations as info; only errors are red.
-        errorLabel.textColor = snapshot.message.isEmpty || snapshot.messageIsError ? .systemRed : .secondaryLabelColor
-        errorLabel.stringValue = snapshot.message.isEmpty && !snapshot.connected ? "The local service is disconnected. Your saved recordings remain on this Mac." : snapshot.message
+        // The page marks transient confirmations as info; only errors and
+        // recording messages are red.
+        messageLine.apply(snapshot)
+        errorLabel.textColor = messageLine.text.isEmpty || messageLine.isError ? .systemRed : .secondaryLabelColor
+        errorLabel.stringValue = messageLine.text.isEmpty && !snapshot.connected ? "The local service is disconnected. Your saved recordings remain on this Mac." : messageLine.text
         updateLibrary(); updateRecordingBar(); updateSettings(); refreshControls()
     }
+    // interactionEnabled is false once the local service has stopped.
+    private var recordingTarget: ArchiveRecordingState? { interactionEnabled ? RecordingCommands.target(snapshot) : nil }
     private var canAct: Bool { interactionEnabled && !quitLocked && !meetingSheetOpen && snapshot?.connected == true && snapshot?.busy != true }
     func setInteractionEnabled(_ enabled: Bool) { interactionEnabled = enabled; refreshControls() }
     func setDataDirectory(_ directory: URL) {
@@ -673,8 +811,8 @@ private final class ArchiveProjectDisclosure: NSButton { var projectId = "" }
         newButton.isEnabled = canAct && snapshot?.activeRecording == nil; emptyNewButton.isEnabled = newButton.isEnabled
         settingsButton.isEnabled = interactionEnabled && !quitLocked
         sidebarButton.isEnabled = !quitLocked
-        let active = snapshot?.activeRecording
-        let controllable = canAct && active.map { ["recording", "paused"].contains($0.status) } == true
+        let active = recordingTarget
+        let controllable = active != nil
         pauseButton.isEnabled = controllable; stopButton.isEnabled = controllable
         micButton.isEnabled = controllable && active?.microphoneSelected == true
         let permissionsEnabled = canAct && snapshot?.settingsChecking != true
@@ -711,7 +849,8 @@ private final class ArchiveProjectDisclosure: NSButton { var projectId = "" }
         recordingBar.isHidden = false; recordingHeight.constant = active.warning.isEmpty ? 62 : 92
         recordingTitle.stringValue = active.title
         let status = statusLabel(active.status)
-        recordingStatus.stringValue = status + (active.microphoneSelected ? " · Microphone " + (active.micEnabled ? "on" : "off") : " · Microphone not recorded")
+        recordingStatus.stringValue = (active.pendingCommand.flatMap(RecordingCommands.pendingLabel) ?? status)
+            + (active.microphoneSelected ? " · Microphone " + (active.micEnabled ? "on" : "off") : " · Microphone not recorded")
         recordingStatus.textColor = active.status == "recording" ? .systemRed : .secondaryLabelColor
         recordingWarning.stringValue = active.warning; recordingWarning.isHidden = active.warning.isEmpty; recordingWarning.toolTip = active.warning
         micButton.title = MicrophoneControl.title(recording: active.micEnabled); micButton.isHidden = !active.microphoneSelected
@@ -927,15 +1066,15 @@ private final class ArchiveProjectDisclosure: NSButton { var projectId = "" }
     @objc private func openSettings() { guard interactionEnabled, !quitLocked else { return }; onSettings?() }
     @objc private func toggleSidebar() { guard !quitLocked else { return }; split.toggleSidebar(nil) }
     @objc private func togglePause() {
-        guard canAct, let active = snapshot?.activeRecording, ["paused", "recording"].contains(active.status) else { return }
+        guard let active = recordingTarget else { return }
         onAction?(active.status == "paused" ? "resume" : "pause", ["id": active.id])
     }
     @objc private func toggleMic() {
-        guard canAct, let active = snapshot?.activeRecording, active.microphoneSelected, ["paused", "recording"].contains(active.status) else { return }
+        guard let active = recordingTarget, active.microphoneSelected else { return }
         onAction?("mic", ["id": active.id, "enabled": !active.micEnabled])
     }
     @objc private func stopRecording() {
-        guard canAct, let active = snapshot?.activeRecording, ["paused", "recording"].contains(active.status) else { return }
+        guard let active = recordingTarget else { return }
         onAction?("stop", ["id": active.id])
     }
     // Without a tab, Settings opens on the tab last shown, as ⌘, does on macOS.

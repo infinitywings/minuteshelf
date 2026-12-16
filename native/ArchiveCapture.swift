@@ -146,7 +146,7 @@ struct Options {
         if command == "open-settings" && !["screen", "microphone"].contains(permission) { throw failure("Use --permission screen or --permission microphone") }
         if ["record", "preview"].contains(command) && windowID == 0 && displayID == 0 { throw failure("An explicit window or display is required") }
         if fixtureScenario != "normal" && (command != "fixture" || !["clock-reorder", "frame-gaps", "frame-health", "capture-diagnostics", "zero-pts-stop",
-            "video-stream-error", "video-target-gone", "audio-stream-error", "audio-stream-lost", "commit-backlog", "callback-silence", "media-queue-hang"].contains(fixtureScenario)) { throw failure("Invalid synthetic fixture scenario") }
+            "video-stream-error", "video-target-gone", "audio-stream-error", "audio-stream-lost", "commit-backlog", "callback-silence", "media-queue-hang", "microphone-silent", "low-disk"].contains(fixtureScenario)) { throw failure("Invalid synthetic fixture scenario") }
     }
 }
 
@@ -293,6 +293,11 @@ final class ArchiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     var statusRequested = false
     var stopWatchdogArmed = false
     var finalStatusWritten = false
+    // Why the recording ended, for its final status: who asked it to stop
+    // ("operator" or "signal"; nil when the recorder ended it), and the first
+    // error that ended it. Guarded by controlLock.
+    var stopRequestedBy: String?
+    var endDetail: String?
     var commandsInFlight: Set<String> = [] // controlQueue only
     var stopTimeout: Double { fixtureMode ? 5 : 15 }
     let finishing = DispatchGroup()
@@ -648,7 +653,7 @@ final class ArchiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         for sig in [SIGINT, SIGTERM] {
             signal(sig, SIG_IGN)
             let source = DispatchSource.makeSignalSource(signal: sig, queue: controlQueue)
-            source.setEventHandler { [weak self] in self?.requestStop() }
+            source.setEventHandler { [weak self] in self?.requestStop(by: "signal") }
             source.resume(); signalSources.append(source)
         }
     }
@@ -682,7 +687,16 @@ final class ArchiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
             }
         }
     }
-    func requestStop() { armStopWatchdog(); queue.async { self.stop() } }
+    func requestStop(by requester: String = "operator") {
+        controlLock.lock(); if stopRequestedBy == nil && !stopping { stopRequestedBy = requester }; controlLock.unlock()
+        armStopWatchdog(); queue.async { self.stop() }
+    }
+    // Any queue, under controlLock: how the recording ended, for its final status.
+    func endFields() -> [String: Any] {
+        var fields: [String: Any] = ["endedBy": stopRequestedBy ?? "recorder"]
+        if let endDetail = endDetail { fields["endDetail"] = endDetail }
+        return fields
+    }
     // Any queue. Once armed, the recorder exits within stopTimeout even if
     // stopCapture or a segment's finishWriting never completes.
     func armStopWatchdog() {
@@ -701,7 +715,7 @@ final class ArchiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         emit(["event": "error", "reason": "stop-timeout", "detail": detail])
         emit(["event": "stopped", "clean": false, "needsRecovery": true, "endPTS": ptsObject(end)])
         var status: [String: Any] = ["state": "needs-recovery", "pid": getpid(), "hostID": hostID, "detail": detail,
-            "updatedAt": ISO8601DateFormatter().string(from: Date()), "endPTS": ptsObject(end)]
+            "updatedAt": ISO8601DateFormatter().string(from: Date()), "endPTS": ptsObject(end)].merging(endFields()) { $1 }
         if let diagnostics = latestStatus["diagnostics"] { status["diagnostics"] = diagnostics }
         try? atomicJSON(status, at: directory.appendingPathComponent("capture-status.json"))
         controlLock.unlock()
@@ -829,7 +843,8 @@ final class ArchiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
                     self.consume(sample!, type: .screen)
                 }
                 for (source, channels, frequency) in [(SCStreamOutputType.microphone, 1, 440.0), (SCStreamOutputType.audio, 2, 220.0)] where self.fixtureAudioFlowing {
-                    if source == .microphone && !self.options.microphone { continue }
+                    // A selected microphone that never delivers a buffer.
+                    if source == .microphone && (!self.options.microphone || self.options.fixtureScenario == "microphone-silent") { continue }
                     if source == .audio && !self.options.systemAudio { continue }
                     let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48000, channels: AVAudioChannelCount(channels), interleaved: true)!
                     let frames = 48000 / self.options.fps
@@ -853,10 +868,19 @@ final class ArchiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         }
         timer.resume()
     }
+    // Media queue. How long each source has been in its state, in recording
+    // time: the clock stands still before the start and while paused, and a
+    // state interrupted by a pause continues counting after Resume.
+    var sourceStates: [String: (state: String, seconds: Double)] = [:]
+    var sourceStatesSampledAt: CMTime?
     // Per selected audio source: whether buffers are arriving now, the age of
-    // the last written buffer, and a level that is zero unless live.
+    // the last written buffer, how long it has been in its state, and a level
+    // that is zero unless live.
     func audioSourceStatus() -> [String: [String: Any]] {
         let now = CMClockGetTime(CMClockGetHostTimeClock())
+        let counting = hasStarted && !paused
+        let elapsed = counting ? sourceStatesSampledAt.map { max(0, CMTimeGetSeconds(CMTimeSubtract(now, $0))) } ?? 0 : 0
+        sourceStatesSampledAt = counting ? now : nil
         var result: [String: [String: Any]] = [:]
         for source in ["system", "microphone"] where source == "system" ? options.systemAudio : options.microphone {
             let age = lastWrittenHost[source].map { CMTimeGetSeconds(CMTimeSubtract(now, $0)) }
@@ -867,7 +891,13 @@ final class ArchiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
             else if case .reconnecting? = audioLink { state = "restarting" }
             else if let age = age { state = age < 1.5 ? "live" : "stalled" }
             else { state = "waiting" }
-            var entry: [String: Any] = ["state": state, "level": state == "live" ? level[source] ?? 0 : 0]
+            var seconds = 0.0
+            if state != "paused" {
+                let previous = sourceStates[source]
+                seconds = previous?.state == state ? previous!.seconds + elapsed : 0
+                sourceStates[source] = (state, seconds)
+            }
+            var entry: [String: Any] = ["state": state, "stateSeconds": seconds, "level": state == "live" ? level[source] ?? 0 : 0]
             if let age = age { entry["lastWriteAgeSeconds"] = age }
             result[source] = entry
         }
@@ -892,11 +922,26 @@ final class ArchiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
             let age = CMTimeGetSeconds(CMTimeSubtract(now, refreshed))
             status["mediaQueueAgeSeconds"] = age
             if age > 2 && status["state"] as? String == "recording" { missing = max(missing ?? 0, age) }
+            // The menu-bar title is otherwise set from the blocked media queue
+            // and would keep saying that recording continues.
+            if age >= 5 && status["state"] as? String == "recording" {
+                DispatchQueue.main.async {
+                    self.controls?.item.button?.title = "⚠ Recording · Not Confirmed"
+                    self.controls?.item.button?.setAccessibilityLabel("MinuteShelf: Recording not confirmed")
+                    self.controls?.item.button?.toolTip = "MinuteShelf cannot confirm that the meeting is still being recorded. Choose Stop and Save to keep what was recorded."
+                }
+            }
         }
         if let missing = missing { status["pictureMissingSeconds"] = missing }
         try atomicJSON(status, at: directory.appendingPathComponent("capture-status.json"))
     }
     func updateStatus() throws {
+        let attrs = try FileManager.default.attributesOfFileSystem(forPath: directory.path)
+        var free = (attrs[.systemFreeSize] as? NSNumber)?.int64Value ?? Int64.max
+        if fixtureMode && options.fixtureScenario == "low-disk" {
+            // Test-only: 1.5 GB free, then below the 100 MB limit after 3 s.
+            free = CMTimeGetSeconds(CMTimeSubtract(CMClockGetTime(CMClockGetHostTimeClock()), diagnosticStart)) < 3 ? 1_500_000_000 : 50_000_000
+        }
         let audioSources = audioSourceStatus()
         let status: [String: Any] = ["pid": getpid(), "hostID": hostID,
             "state": stopping ? "finalizing" : (!hasStarted ? "starting" : (paused ? "paused" : "recording")),
@@ -904,7 +949,7 @@ final class ArchiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
             "windowID": options.windowID, "displayID": options.displayID,
             "micEnabled": micEnabled, "micAuthorized": options.microphone, "systemAudio": options.systemAudio,
             "width": width, "height": height, "fixture": fixtureMode,
-            "audioSources": audioSources, "levels": audioSources.mapValues { $0["level"] ?? 0 },
+            "audioSources": audioSources, "levels": audioSources.mapValues { $0["level"] ?? 0 }, "freeBytes": free,
             "videoAvailable": hasUsableVideo, "videoState": videoState, "videoWarning": videoWarning,
             "diagnostics": diagnosticSnapshot(reason: "status"),
             "lastWrittenPTS": lastWrittenPTS.mapValues { ptsObject($0) },
@@ -917,19 +962,21 @@ final class ArchiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         pictureLostAt = missing ? (pictureLostAt ?? videoGapStart ?? now) : nil
         controlLock.unlock()
         persistDiagnostics(reason: "periodic")
-        let attrs = try FileManager.default.attributesOfFileSystem(forPath: directory.path)
-        let free = (attrs[.systemFreeSize] as? NSNumber)?.int64Value ?? Int64.max
         if free < 2_000_000_000 && !warnedLowDisk {
             warnedLowDisk = true
             emit(["event": "warning", "detail": "Less than 2 GB free; no archives will be deleted automatically", "freeBytes": free])
         }
         if free < 100_000_000 && !stopping { abort("Less than 100 MB free; recording stopped to finalize existing media") }
-        let audioInterrupted = audioSources.values.contains { ["restarting", "unavailable", "stalled"].contains($0["state"] as? String) }
+        // The shared rule: a source in trouble for 10 seconds of recording time.
+        let audioInterrupted = audioSources.values.contains {
+            ["waiting", "stalled", "restarting", "unavailable"].contains($0["state"] as? String) && ($0["stateSeconds"] as? Double ?? 0) >= 10
+        }
         let title = stopping ? "◌ Saving" : (!hasStarted ? "◌ Preparing to Record" : (paused ? "Ⅱ Recording Paused" : (!hasUsableVideo ? "⚠ Recording · Video Unavailable"
             : (audioInterrupted ? "⚠ Recording · Audio Interrupted" : (micEnabled ? "● Recording · Mic On" : "● Recording · Mic Off")))))
-        let warning = videoWarning, micOn = micEnabled
+        let warning = videoWarning, micOn = micEnabled, saving = stopping
         DispatchQueue.main.async {
             self.controls?.showMicrophone(recording: micOn)
+            self.controls?.showSaving(saving)
             self.controls?.item.button?.title = title
             self.controls?.item.button?.setAccessibilityLabel("MinuteShelf: " + title)
             self.controls?.item.button?.toolTip = warning.isEmpty ? "MinuteShelf recording controls" : "MinuteShelf: " + warning
@@ -1181,7 +1228,10 @@ final class ArchiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
                     if let error = error {
                         self.hasError = true
                         emit(["event": "error", "detail": error.localizedDescription])
-                        if !self.stopping { self.stop() }
+                        if !self.stopping {
+                            self.controlLock.lock(); if self.endDetail == nil { self.endDetail = error.localizedDescription }; self.controlLock.unlock()
+                            self.stop()
+                        }
                     }
                     self.finishing.leave()
                 }
@@ -1264,6 +1314,7 @@ final class ArchiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     }
     func abort(_ detail: String) {
         guard !stopping else { return }
+        controlLock.lock(); if endDetail == nil { endDetail = detail }; controlLock.unlock()
         hasError = true
         emit(["event": "error", "detail": detail])
         stop()
@@ -1294,7 +1345,7 @@ final class ArchiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
                     self.heartbeat?.cancel()
                     try? atomicJSON(["state": self.hasError ? "partial" : "recorded", "pid": getpid(), "hostID": self.hostID,
                         "updatedAt": ISO8601DateFormatter().string(from: Date()), "endPTS": ptsObject(end),
-                        "diagnostics": self.diagnosticSnapshot(reason: "stopped")],
+                        "diagnostics": self.diagnosticSnapshot(reason: "stopped")].merging(self.endFields()) { $1 },
                         at: self.directory.appendingPathComponent("capture-status.json"))
                     try? eventFile?.synchronize()
                     exit(self.hasError ? 1 : 0)
@@ -1308,6 +1359,7 @@ final class RecorderControls: NSObject {
     let item: NSStatusItem
     weak var capture: ArchiveCapture?
     private var micItem: NSMenuItem?
+    private var pauseItem: NSMenuItem?
     init(capture: ArchiveCapture) {
         self.capture = capture
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -1325,6 +1377,7 @@ final class RecorderControls: NSObject {
             let entry = NSMenuItem(title: title, action: action, keyEquivalent: key)
             entry.target = self; menu.addItem(entry)
             if action == #selector(toggleMic) { micItem = entry; entry.isEnabled = capture.options.microphone }
+            if action == #selector(togglePause) { pauseItem = entry }
         }
         item.menu = menu
         showMicrophone(recording: capture.micEnabled)
@@ -1334,8 +1387,31 @@ final class RecorderControls: NSObject {
         let title = recording ? "Stop Recording Microphone" : "Record Microphone"
         micItem?.title = title; micItem?.setAccessibilityLabel(title)
     }
-    @objc func toggleMic() { capture?.queue.async { [weak self] in try? self?.capture?.control(["command": "mic", "enabled": !(self?.capture?.micEnabled ?? false)]) } }
-    @objc func togglePause() { capture?.queue.async { [weak self] in try? self?.capture?.control(["command": self?.capture?.paused == true ? "resume" : "pause"]) } }
+    // Main thread. While the recording is saved, pause and the microphone
+    // can no longer change, so they are not offered.
+    func showSaving(_ saving: Bool) {
+        pauseItem?.isEnabled = !saving
+        micItem?.isEnabled = !saving && (capture?.options.microphone ?? false)
+    }
+    @objc func toggleMic() { run("The microphone setting did not change") { try $0.control(["command": "mic", "enabled": !$0.micEnabled]) } }
+    @objc func togglePause() { run("The recording was not paused or resumed") { try $0.control(["command": $0.paused ? "resume" : "pause"]) } }
+    // Applies a menu command on the media queue. A refused or failed command
+    // is shown to the operator instead of being dropped.
+    private func run(_ failureTitle: String, _ command: @escaping (ArchiveCapture) throws -> Void) {
+        capture?.queue.async { [weak self] in
+            guard let capture = self?.capture else { return }
+            do { try command(capture) } catch {
+                let detail = error.localizedDescription
+                DispatchQueue.main.async {
+                    let alert = NSAlert(); alert.alertStyle = .warning
+                    alert.messageText = failureTitle
+                    alert.informativeText = detail + "\nThe menu bar item shows the current recording state."
+                    NSApp.activate(ignoringOtherApps: true); alert.runModal()
+                }
+            }
+            capture.refreshStatus()
+        }
+    }
     @objc func stop() { capture?.requestStop() }
 }
 
