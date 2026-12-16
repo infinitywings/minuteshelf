@@ -2439,3 +2439,34 @@ test('glossary lines follow the server rules: weight 3 without a number, one ter
   const card = /<section class="card context-card"[\s\S]*?<\/section>/.exec(html)[0];
   assert.match(card, /English speech/); assert.match(card, /Chinese/); assert.match(card, /3 if there is no number/); assert.match(card, /capital letters/);
 });
+
+// A recording the operator did not stop says why on its meeting page until
+// dismissed, and low storage during a recording is in its health line.
+test('a recording that ended without Stop shows why on its page until dismissed', () => {
+  const ui = harness(), value = meeting('A');
+  value.manifest.capture = { endedBy:'recorder', endDetail:'Less than 100 MB free; recording stopped to finalize existing media' };
+  ui.load(value);
+  assert.equal(ui.get('ended-notice').hidden, false);
+  assert.equal(ui.get('ended-text').textContent, 'This recording stopped without you stopping it. Less than 100 MB free; recording stopped to finalize existing media. What was recorded until then is saved.');
+  ui.get('ended-dismiss').onclick();
+  assert.equal(ui.get('ended-notice').hidden, true);
+  ui.run('renderMeeting(fixture, false)'); assert.equal(ui.get('ended-notice').hidden, true, 'a poll does not bring it back');
+  const signal = meeting('B'); signal.manifest.capture = { endedBy:'signal' }; signal.manifest.interruptedTail = ['video-3.mp4.partial']; ui.load(signal);
+  assert.equal(ui.get('ended-text').textContent, 'This recording stopped without you stopping it. macOS asked the recorder to quit. Unfinished media was kept: use Recover unfinished media.');
+  const stopped = meeting('C'); stopped.manifest.capture = { endedBy:'operator' }; ui.load(stopped);
+  assert.equal(ui.get('ended-notice').hidden, true);
+  ui.load(value); assert.equal(ui.get('ended-notice').hidden, true, 'dismissed stays dismissed');
+});
+
+test('low storage during a recording is in the health line, also when paused', () => {
+  const ui = harness(), value = meeting('A');
+  value.manifest.status = 'recording'; value.manifest.selection = { window:{ app:'Test', title:'Test' }, microphone:false, systemAudio:true };
+  value.manifest.capture = { videoAvailable:true, freeBytes:1.5e9, audioSources:{ system:{ state:'live' } } };
+  ui.load(value);
+  assert.equal(ui.get('capture-warning').hidden, false);
+  assert.equal(ui.get('capture-warning').textContent, 'Low storage: 1.5 GB free. Recording stops on its own when less than 100 MB is free.');
+  value.manifest.status = 'paused'; ui.load(value);
+  assert.match(ui.get('capture-warning').textContent, /^Low storage: 1\.5 GB free/);
+  value.manifest.status = 'recording'; value.manifest.capture.freeBytes = 5e9; ui.load(value);
+  assert.equal(ui.get('capture-warning').hidden, true);
+});

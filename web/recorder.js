@@ -282,11 +282,15 @@ function audioMeterText(capture, source, label, enabled) {
 }
 // One line naming each failing source of a running recording. Paused sources
 // and sources the user turned off are choices, not faults.
+// The recorder stops by itself below 100 MB free and warns below 2 GB.
+const lowStorageBytes = 2e9;
 function recordingHealthWarning(manifest) {
   if (!['recording','paused'].includes(manifest?.status)) return '';
   const capture = manifest.capture || {}, issues = [];
-  if (staleMedia(capture)) return `Cannot confirm that the meeting is still being recorded: no update from the recorder for ${Math.floor(capture.mediaQueueAgeSeconds)} s`;
-  if (manifest.status !== 'recording') return '';
+  const storage = Number(capture.freeBytes) < lowStorageBytes ? `Low storage: ${(Math.max(0, capture.freeBytes) / 1e9).toFixed(1)} GB free. Recording stops on its own when less than 100 MB is free.` : '';
+  if (staleMedia(capture)) return [`Cannot confirm that the meeting is still being recorded: no update from the recorder for ${Math.floor(capture.mediaQueueAgeSeconds)} s`, storage].filter(Boolean).join(' · ');
+  if (manifest.status !== 'recording') return storage;
+  if (storage) issues.push(storage);
   const audio = [['Microphone', 'microphone', manifest.selection?.microphone && capture.micEnabled], ['System audio', 'system', manifest.selection?.systemAudio]].filter(([, , enabled]) => enabled);
   if (capture.videoAvailable === false) issues.push('Picture missing');
   for (const [label, source] of audio) {
@@ -828,7 +832,7 @@ function renderMeeting(value, initial) {
   $('target').textContent = `${sourceLabel} · ${m.preset.fps} fps · ${m.audioScope === 'all-system' ? 'System audio: on' : 'System audio: off'}`;
   $('stop').hidden = !active; $('pause').hidden = !active; $('pause').textContent = m.status === 'paused' ? 'Resume' : 'Pause';
   $('mic-toggle').hidden = !active || !m.capture?.micAuthorized; $('mic-toggle').textContent = m.capture?.micEnabled ? 'Stop Recording Microphone' : 'Record Microphone';
-  renderRecordingCommand();
+  renderRecordingCommand(); renderEndedNotice(m);
   $('recover').hidden = live || !m.interruptedTail?.length;
   $('bookmark').disabled = !active;
   $('clock').textContent = `Duration ${seconds(m.durationSeconds)}`;
@@ -865,6 +869,22 @@ function renderMeeting(value, initial) {
   if (initial) { meetingPlayback = hasMeetingAudio() ? null : {status:'video-only'}; renderPlaybackState(); }
   if (meetingTab === 'playback' && !meetingPlayback) void ensureMeetingPlayback(true).catch(e => showMessage(e.message));
 }
+// A recording that ended without the operator's Stop says why on its page
+// until dismissed (as the native notification does). Dismissals are kept.
+const endedDismissed = new Set((() => { try { return JSON.parse(localStorage.getItem('endedDismissed') || '[]'); } catch { return []; } })());
+function renderEndedNotice(m) {
+  const by = m.capture?.endedBy, show = !!by && by !== 'operator' && !['starting','recording','paused','finalizing'].includes(m.status) && !endedDismissed.has(m.id);
+  $('ended-notice').hidden = !show; $('ended-notice').dataset.id = show ? m.id : '';
+  if (!show) return;
+  const detail = String(m.capture.endDetail || '').trim();
+  const reason = detail ? (/[.!?]$/.test(detail) ? detail : `${detail}.`) : by === 'signal' ? 'macOS asked the recorder to quit.' : 'The recorder ended without saving its final status.';
+  $('ended-text').textContent = `This recording stopped without you stopping it. ${reason} ${m.interruptedTail?.length ? 'Unfinished media was kept: use Recover unfinished media.' : 'What was recorded until then is saved.'}`;
+}
+$('ended-dismiss').onclick = () => {
+  const id = $('ended-notice').dataset.id; if (!id) return;
+  endedDismissed.add(id); try { localStorage.setItem('endedDismissed', JSON.stringify([...endedDismissed].slice(-200))); } catch { /* Kept for this session. */ }
+  $('ended-notice').hidden = true;
+};
 // While a recording command for the open meeting is in flight its buttons are
 // disabled, and a Stop shows at once instead of waiting for the save.
 function renderRecordingCommand() {

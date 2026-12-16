@@ -1002,7 +1002,7 @@ video {
   overflow: auto;
   margin-top: 15px;
 }
-#message-bar:not([hidden]) {
+#message-bar:not([hidden]), .ended-notice:not([hidden]) {
   display: flex;
   align-items: center;
   gap: 12px;
@@ -1019,7 +1019,7 @@ video {
   background: var(--surface-secondary);
   border-color: var(--border);
 }
-#message { flex: 1; margin: 0; }
+#message, #ended-text { flex: 1; margin: 0; }
 #auth-form {
   display: flex;
   gap: 10px;
