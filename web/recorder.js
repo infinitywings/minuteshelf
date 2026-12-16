@@ -660,6 +660,7 @@ async function openMeeting(id) {
     artifactState = null; exportSignature = ''; $('archive-path').textContent = 'Loading meeting folder…';
     $('document-list').replaceChildren(); $('artifact-list').replaceChildren(); $('export-files').replaceChildren(); $('document-state').textContent = 'Up to 100 MB per file';
     $('document-files').value = ''; agentAccessRevision++; renderAgentAccess(null);
+    $('export-state').textContent = 'Loading files…'; $('export-cancel').hidden = true; $('export-cancel').dataset.job = ''; $('export-media').disabled = true;
     renderMeeting(value, true); setMeetingLoading(false); focusHeading(); window.scrollTo(0, 0);
     window.meetingAnalysis?.open(id);
     contextLoaded = false; renderContextPack(null);
@@ -807,7 +808,7 @@ function renderMeeting(value, initial) {
   current = value; const m = value.manifest;
   showView('meeting'); $('heading').textContent = m.title;
   const active = ['recording','paused'].includes(m.status), live = active || m.status === 'finalizing';
-  $('export-media').disabled = live || m.status === 'starting' || artifactState?.exports.some(e => e.purpose !== 'playback' && ['processing','queued'].includes(e.status));
+  $('export-media').disabled = exportBlocked() || artifactState.exports.some(e => e.purpose !== 'playback' && ['processing','queued'].includes(e.status));
   const project = localProjects.find(p => p.id === value.projectId);
   $('meeting-date').textContent = new Date(m.createdAt).toLocaleString('en-US', {month:'long',day:'numeric',hour:'2-digit',minute:'2-digit'});
   $('meeting-duration').textContent = seconds(m.durationSeconds);
@@ -1238,7 +1239,9 @@ async function loadAgentAccess(id = selected, revision = meetingLoadRevision) {
 }
 async function loadArtifacts(id = selected, revision = meetingLoadRevision) {
   void loadAgentAccess(id, revision);
-  const data = await api(`/api/meetings/${id}/artifacts`);
+  let data;
+  try { data = await api(`/api/meetings/${id}/artifacts`); }
+  catch (error) { if (selected === id && revision === meetingLoadRevision && !artifactState) $('export-state').textContent = 'Files could not be loaded. Use Refresh files to try again.'; throw error; }
   if (selected !== id || revision !== meetingLoadRevision) return;
   artifactState = data; $('archive-path').textContent = data.folder;
   updateList('document-list', [id, data.documents], root => {
@@ -1254,15 +1257,20 @@ async function loadArtifacts(id = selected, revision = meetingLoadRevision) {
   }, 'artifacts-refresh');
   renderExports(data.exports);
 }
+// The server refuses an export while any recording is in progress.
+const liveStates = ['starting','recording','paused','finalizing'];
+function recordingInProgress() { return !!desktopStatus?.active?.some(m => liveStates.includes(m.status)) || liveStates.includes(current?.manifest.status); }
+function exportBlocked() { return !artifactState || recordingInProgress(); }
 function renderExports(jobs) {
   // Playback preparation is not an export; it waits in the same queue.
   const userJobs = jobs.filter(job => job.purpose !== 'playback');
-  if (current) $('export-media').disabled = ['starting','recording','paused','finalizing'].includes(current.manifest.status) || userJobs.some(e => ['processing','queued'].includes(e.status));
+  if (current) $('export-media').disabled = exportBlocked() || userJobs.some(e => ['processing','queued'].includes(e.status));
   if (artifactState) artifactState.exports = jobs;
   exportSignature = JSON.stringify(jobs.map(j => [j.id, j.status, j.files?.length]));
   const latest = userJobs[0];
   const labels = { queued:latest?.pid ? 'Starting export' : 'Waiting for another job to finish', processing:'Exporting', ready:'Saved', failed:'Export failed', interrupted:'Export interrupted. Try again.', cancelled:'Export cancelled' };
-  $('export-state').textContent = latest ? `${labels[latest.status] || latest.status}${latest.status === 'processing' ? ` · ${Math.round((latest.progress || 0) * 100)}%` : ''}${latest.error ? ` · ${latest.error}` : ''}` : 'No export yet';
+  $('export-state').textContent = recordingInProgress() && !userJobs.some(e => ['processing','queued'].includes(e.status)) ? 'Export is available after the active recording is saved.'
+    : latest ? `${labels[latest.status] || latest.status}${latest.status === 'processing' ? ` · ${Math.round((latest.progress || 0) * 100)}%` : ''}${latest.error ? ` · ${latest.error}` : ''}` : 'No export yet';
   const running = userJobs.find(job => ['queued','processing'].includes(job.status));
   $('export-cancel').hidden = !running; $('export-cancel').dataset.job = running?.id || '';
   const exportedFiles = jobs.flatMap(job => (job.files || []).filter(item => artifactState?.entries.some(e => e.path === item.path)).map(item => [item.path, job.createdAt]));

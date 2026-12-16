@@ -1987,7 +1987,7 @@ test('web text uses the shared names for audio, picture, the microphone control 
   assert.equal(ui.get('mic-toggle').getAttribute('aria-label'), null, 'the visible title is the accessible name');
   value.manifest.capture.micEnabled = false; ui.load(value);
   assert.equal(ui.get('mic-toggle').textContent, 'Record Microphone');
-  ui.run(`artifactState = { entries:[], exports:[] }; renderExports([])`);
+  ui.load(meeting('saved')); ui.run(`artifactState = { entries:[], exports:[] }; renderExports([])`);
   assert.equal(ui.get('export-state').textContent, 'No export yet');
 });
 
@@ -2486,4 +2486,21 @@ test('bookmark text can be typed only for a running recording and stays with its
   sent.resolve({}); await adding.catch(() => {});
   assert.deepEqual(posts, [['/api/meetings/A/bookmark', 'Revisit the budget']]);
   assert.equal(ui.get('bookmark-text').value, 'A second thought', 'a finished request clears only the text it sent');
+});
+
+// ui 51: Files never shows another meeting's export state.
+test('Files resets export state for each meeting and explains an export blocked by another recording', async () => {
+  const ui = harness(url => { if (url === '/api/meetings/A' || url === '/api/meetings/B') return meeting(url.slice(-1)); throw new Error(url); }, {
+    artifacts:url => url.includes('/A/') ? { folder:'/a', documents:[], entries:[{ path:'exports/a.mp4' }], generatedContentAvailable:false,
+      exports:[{ id:'e1', status:'processing', progress:0.5, createdAt:'2026-12-16T10:00:00Z', files:[] }] } : { httpStatus:500, error:'Disk error' } });
+  await ui.run("openMeeting('A')"); await tick();
+  assert.match(ui.get('export-state').textContent, /^Exporting/); assert.equal(ui.get('export-cancel').hidden, false);
+  await ui.run("openMeeting('B')"); await tick();
+  assert.doesNotMatch(ui.get('export-state').textContent, /Exporting/);
+  assert.equal(ui.get('export-state').textContent, 'Files could not be loaded. Use Refresh files to try again.');
+  assert.equal(ui.get('export-cancel').hidden, true); assert.equal(ui.get('export-cancel').dataset.job, '');
+  assert.equal(ui.get('export-media').disabled, true);
+  ui.run("desktopStatus = { active:[{ id:'R', status:'recording' }] }; renderExports([])");
+  assert.equal(ui.get('export-media').disabled, true);
+  assert.equal(ui.get('export-state').textContent, 'Export is available after the active recording is saved.');
 });
