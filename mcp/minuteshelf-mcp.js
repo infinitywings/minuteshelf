@@ -176,8 +176,8 @@ function meetingIds(data) {
 // files): only a missing access file (ENOENT) means readable. Otherwise it must
 // be a regular file, not a link, holding { schemaVersion: 1, read: true|false };
 // anything else, or any error reading it, is off.
-function accessOff(data, id) {
-  const folder = data.inside(['meetings', id]); if (!folder) return false;
+function accessOff(data, id, area = 'meetings') {
+  const folder = data.inside([area, id]); if (!folder) return false;
   let descriptor;
   try { descriptor = fs.openSync(path.join(folder, 'agent-access.json'), fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW); }
   catch (error) { return error.code !== 'ENOENT'; }
@@ -187,6 +187,13 @@ function accessOff(data, id) {
     const value = JSON.parse(fs.readFileSync(descriptor, 'utf8'));
     return !(object(value) && value.schemaVersion === 1 && typeof value.read === 'boolean' && value.read);
   } catch { return true; } finally { fs.closeSync(descriptor); }
+}
+
+// A meeting in Recently Deleted keeps its access file: deleting a meeting with
+// access off must not reveal it either.
+function meetingOff(data, id) {
+  if (typeof id !== 'string' || !MEETING_ID.test(id)) return false;
+  return data.exists(['meetings', id]) ? accessOff(data, id) : data.exists(['trash', id]) && accessOff(data, id, 'trash');
 }
 
 function latestRun(data, id) {
@@ -368,6 +375,8 @@ function dataResult(value, sources) {
 }
 const plainResult = value => ({ content: [{ type: 'text', text: JSON.stringify(value) }] });
 const offResult = id => plainResult({ meetingId: id, agentAccess: 'off', message: 'The operator switched off agent access for this meeting in MinuteShelf. Nothing else about it is available.' });
+// The meeting a context proposal is for: in a waiting proposal, its payload; in a receipt, its target or result.
+const proposalMeeting = proposal => [proposal.payload?.target?.meetingId, proposal.target?.meetingId, proposal.receipt?.result?.meetingId].find(id => typeof id === 'string') || null;
 
 function decodeCursor(cursor) {
   if (cursor === undefined) return 0;
@@ -605,6 +614,8 @@ const TOOLS = [
       }
       for (const item of args.sources || []) if (item.retrieved_at !== undefined && !Number.isFinite(Date.parse(item.retrieved_at))) throw new ToolError('sources.retrieved_at is not a date. Use ISO 8601.');
       if (!args.glossary.length && !args.brief_markdown?.trim()) throw new ToolError('Give glossary terms, a brief_markdown, or both.');
+      if (meetingOff(context.data, args.meeting_id)) return plainResult({ meetingId: args.meeting_id, agentAccess: 'off',
+        message: 'The operator switched off agent access for this meeting in MinuteShelf. Nothing was queued, and nothing else about it is available.' });
       return plainResult(propose(context, 'context', args.client_request_id, {
         target: args.meeting_id !== undefined ? { meetingId: args.meeting_id } : { upcomingId: args.upcoming_id },
         glossary: args.glossary.map(e => ({ term: e.term.trim(), aliases: (e.aliases || []).map(a => a.trim()), kind: e.kind ?? 'term', weight: e.weight ?? 3 })),
@@ -618,7 +629,10 @@ const TOOLS = [
     run(args, { data }) {
       const state = proposalState(data, args.proposal_id);
       if (!state) throw new ToolError(`No proposal has the ID ${args.proposal_id}. Receipts are kept for 30 days, at most the newest 2000.`);
-      const { proposal, status } = state, receipt = proposal.receipt || {};
+      const { proposal, status } = state, receipt = proposal.receipt || {}, meetingId = proposalMeeting(proposal);
+      // Its outcome or reasons could tell what the operator did with the meeting.
+      if (meetingOff(data, meetingId)) return plainResult({ proposalId: args.proposal_id, kind: str(proposal.kind, 40), meetingId, agentAccess: 'off',
+        message: 'The operator switched off agent access for this meeting in MinuteShelf. Nothing else about it, or about this proposal, is available.' });
       return plainResult({ proposalId: args.proposal_id, kind: str(proposal.kind, 40), status, createdAt: str(proposal.createdAt, 40),
         ...(status === 'pending' ? { appRunning: appRunning(data), message: 'MinuteShelf has not processed this proposal yet. It does when the app is running.' }
           : { reasons: strings(receipt.reasons, 1000, 50), result: { upcomingId: str(receipt.result?.upcomingId, 40), meetingId: str(receipt.result?.meetingId, 100) }, processedAt: str(receipt.processedAt, 40) }) });

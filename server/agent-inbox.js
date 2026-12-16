@@ -12,6 +12,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { atomicWrite } = require('./archive-store');
+const { readSidecar, FILE: ACCESS_FILE } = require('./agent-access');
 const packs = require('./context-pack');
 const { idForProposal, ID: UPCOMING_ID } = require('./upcoming');
 
@@ -48,6 +49,7 @@ function proposalId(agentName, clientRequestId) {
 // Self-reported by the agent at MCP initialize; for display, not trust.
 function agentOf(name) { return /claude/i.test(name) ? 'claude-code' : /codex/i.test(name) ? 'codex' : null; }
 
+const accessOff = id => `Agent access is off for the meeting ${id}. The operator controls this in MinuteShelf.`;
 class Rejection extends Error { constructor(reasons) { super(reasons[0]); this.reasons = reasons; } }
 const reject = (...reasons) => { throw new Rejection(reasons); };
 
@@ -269,14 +271,19 @@ class AgentInbox {
     try { stat = fs.lstatSync(directory); }
     catch (error) {
       if (error.code !== 'ENOENT') throw error;
-      if (fs.existsSync(path.join(this.lifecycle.root, id))) reject(`The meeting ${id} is in Recently Deleted.`);
+      const trashed = path.join(this.lifecycle.root, id);
+      if (fs.existsSync(trashed)) {
+        // Deleting a meeting does not reveal it: with access off, only that is said.
+        if (!readSidecar(path.join(trashed, ACCESS_FILE)).read) reject(accessOff(id));
+        reject(`The meeting ${id} is in Recently Deleted.`);
+      }
       reject(`No meeting has the ID ${id}.`);
     }
     if (!stat.isDirectory() || stat.isSymbolicLink()) reject(`The meeting ${id} is not a regular local archive.`);
     try { this.store.manifest(id); } catch { reject(`The meeting ${id} has no readable manifest.`); }
     let access;
     try { access = this.agentAccess.read(id); } catch { access = { read: false }; }
-    if (!access.read) reject(`Agent access is off for the meeting ${id}. The operator controls this in MinuteShelf.`);
+    if (!access.read) reject(accessOff(id));
     return directory;
   }
   // Receipts older than 30 days, and the oldest beyond the newest maxReceipts; at most once an hour.

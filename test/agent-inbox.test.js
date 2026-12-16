@@ -131,8 +131,11 @@ test('the inbox applies an upcoming meeting and context packs, writes receipts a
 
 test('the inbox rejects what it cannot trust, with plain reasons, and changes nothing', t => {
   const f = fixture(t);
-  const trashed = f.make('Trashed');
+  const trashed = f.make('Trashed'), trashedOff = f.make('Trashed with access off');
   f.runtime.lifecycle.trash(trashed.id);
+  // Access off, then deleted: the reason does not reveal that it was deleted.
+  fs.writeFileSync(path.join(f.store.dir(trashedOff.id), 'agent-access.json'), JSON.stringify({ schemaVersion: 1, read: false }));
+  f.runtime.lifecycle.trash(trashedOff.id);
   fs.writeFileSync(path.join(f.store.dir(f.other.id), 'agent-access.json'), JSON.stringify({ schemaVersion: 1, read: false, updatedAt: new Date().toISOString() }));
   const valid = { glossary: GLOSSARY, brief: 'b' };
   const cases = [
@@ -140,6 +143,7 @@ test('the inbox rejects what it cannot trust, with plain reasons, and changes no
     [f.submit('context', { target: { meetingId: f.meeting.id }, ...valid }, { change: v => ({ ...v, schemaVersion: 2 }) }), /schema version: 2/],
     [f.submit('context', { target: { meetingId: '2026-01-01t00-00-00-000z-00000000' }, ...valid }), /No meeting has the ID/],
     [f.submit('context', { target: { meetingId: trashed.id }, ...valid }), /Recently Deleted/],
+    [f.submit('context', { target: { meetingId: trashedOff.id }, ...valid }), /^Agent access is off for the meeting/],
     [f.submit('context', { target: { meetingId: f.other.id }, ...valid }), /Agent access is off/],
     [f.submit('context', { target: { upcomingId: 'u-00000000000000000000000000000000' }, ...valid }), /No upcoming meeting/],
     [f.submit('context', { target: { meetingId: '../../etc' }, ...valid }), /target meeting ID is invalid/],

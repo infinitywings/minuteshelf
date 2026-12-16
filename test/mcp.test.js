@@ -379,6 +379,37 @@ test('the app and the MCP server read every agent-access file the same way: only
   }
 });
 
+test('proposal outcomes say nothing about a meeting whose agent access is off now', async t => {
+  const context = fixture(t), server = start(t, context.link), inbox = path.join(context.root, 'agent-inbox');
+  await server.request('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'claude-code', version: '2.1.296' } });
+  const { proposalId } = require('../server/agent-inbox');
+  const trashed = '2026-11-12t12-00-00-000z-55555555';
+  write(path.join(context.root, 'trash', trashed, 'manifest.json'), manifest(trashed, 'HIDDEN-TRASHED', '2026-11-12T12:00:00.000Z'));
+  write(path.join(context.root, 'trash', trashed, 'agent-access.json'), { schemaVersion: 1, read: false });
+  const receipt = (id, target, reasons) => write(path.join(inbox, 'done', `${id}.json`), { schemaVersion: 1, id, kind: 'context', clientRequestId: 'x', agent: { name: 'claude-code', version: '1' },
+    createdAt: '2026-12-01T00:00:00.000Z', target, payloadDigest: '0'.repeat(64), receipt: { status: 'rejected', reasons, processedAt: '2026-12-01T00:00:01.000Z', result: { meetingId: target.meetingId } } });
+  const edited = proposalId('claude-code', 'edited'), deleted = proposalId('claude-code', 'deleted'), waiting = proposalId('claude-code', 'waiting');
+  receipt(edited, { meetingId: ID.hidden }, ["HIDDEN-REASON: the operator edited this meeting's context pack"]);
+  receipt(deleted, { meetingId: trashed }, [`HIDDEN-REASON: the meeting ${trashed} is in Recently Deleted.`]);
+  write(path.join(inbox, 'pending', `${waiting}.json`), { schemaVersion: 1, id: waiting, kind: 'context', clientRequestId: 'waiting', agent: { name: 'claude-code', version: '1' },
+    createdAt: '2026-12-01T00:00:00.000Z', payload: { target: { meetingId: ID.damagedAccess }, glossary: [{ term: 'HIDDEN-TERM' }] } });
+  for (const [id, meetingId] of [[edited, ID.hidden], [deleted, trashed], [waiting, ID.damagedAccess]]) {
+    const result = await server.call('get_proposal', { proposal_id: id });
+    assert.equal(result.isError, false);
+    assert.deepEqual(data(result), { proposalId: id, kind: 'context', meetingId, agentAccess: 'off',
+      message: 'The operator switched off agent access for this meeting in MinuteShelf. Nothing else about it, or about this proposal, is available.' });
+    assert.doesNotMatch(text(result), /HIDDEN|Recently Deleted|status/);
+  }
+  // A proposal for a switched-off meeting is not queued, and a retry does not reveal an old outcome.
+  const before = pendingFiles(context.root);
+  for (const args of [contextArgs({ meeting_id: ID.hidden, client_request_id: 'edited' }), contextArgs({ meeting_id: ID.linkedAccess, client_request_id: 'new-one' })]) {
+    const result = await server.call('propose_context', args);
+    assert.equal(data(result).agentAccess, 'off');
+    assert.doesNotMatch(text(result), /status|rejected|HIDDEN/);
+  }
+  assert.deepEqual(pendingFiles(context.root), before);
+});
+
 test('get_transcript pages every line once, filters by time and source, and states the notice once', async t => {
   const server = start(t, fixture(t).link);
   const ids = []; let cursor, pages = 0;
