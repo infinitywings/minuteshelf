@@ -269,25 +269,40 @@ test('while the start request is in flight the review cannot be cancelled and sa
   assert.match(ui.get('analysis-review-error').textContent, /Save the API key/);
 });
 
-// A pasted transcript: the page knows the request limit and what processing
-// keeps, and says so before anything is sent.
-test('a pasted transcript too large for one request is refused before anything is sent', async () => {
-  const ui = harness(({ method }) => method === 'GET' ? state() : preview());
-  await ui.open('A'); ui.get('analysis-transcript').value = '会议'.repeat(200000); ui.get('analysis-transcript').oninput();
-  assert.match(ui.get('analysis-transcript-limit').textContent, /too long to send/);
+// A pasted transcript: the limits come from the server's upload review, the
+// transcript itself is sent only with the confirmation, and long plain text
+// is kept whole (the server splits it into lines).
+const limits = { transcriptCharacters: 800000, segmentCharacters: 16000, requestBytes: 4 * 1024 * 1024 };
+test('a pasted transcript over the limits the review reports is refused before analysis starts', async () => {
+  const ui = harness(({ method }) => method === 'GET' ? state() : preview({ limits }));
+  await ui.open('A');
+  ui.get('analysis-transcript').value = 'a'.repeat(800001); ui.get('analysis-transcript').oninput();
+  assert.equal(ui.get('analysis-transcript-limit').textContent, '800,001 characters.', 'before the first review the page knows no limit of its own');
   await ui.get('analysis-start').click();
-  assert.equal(ui.requests.some(r => r.method === 'POST'), false);
-  assert.match(ui.get('analysis-state').textContent, /^The pasted transcript is too long to send: 1,172 KB of the 1,024 KB one request can carry\./);
+  const previews = ui.requests.filter(r => r.method === 'POST' && r.url.endsWith('/analysis-preview'));
+  assert.equal(previews.length, 1); assert.equal('transcript' in previews[0].body, false, 'the review request does not carry the transcript');
+  assert.equal(ui.requests.some(r => r.method === 'POST' && r.url.endsWith('/analysis')), false);
+  assert.equal(ui.get('analysis-review').open, false);
+  assert.equal(ui.get('analysis-state').textContent, 'A pasted transcript can have at most 800,000 characters; this one has 800,001.');
+  ui.get('analysis-transcript').oninput();
+  assert.match(ui.get('analysis-transcript-limit').textContent, /^800,001 characters\. A pasted transcript can have at most 800,000 characters/, 'the field now names the limit');
+  ui.get('analysis-transcript').value = JSON.stringify([{ text: 'x'.repeat(16001), startMs: 0, endMs: 1000 }]); ui.get('analysis-transcript').oninput();
+  assert.match(ui.get('analysis-transcript-limit').textContent, /Transcript line 1 is longer than 16,000 characters\. Split it into shorter lines\./);
+  await ui.get('analysis-start').click();
+  assert.equal(ui.requests.some(r => r.method === 'POST' && r.url.endsWith('/analysis')), false);
 });
 
-test('plain text longer than processing keeps is named in the field and in the review', async () => {
-  const ui = harness(({ method }) => method === 'GET' ? state() : preview());
+test('long plain text is kept whole: no warning in the field or the review, and it is sent as pasted', async () => {
+  const ui = harness(({ method, url }) => method === 'GET' ? state() : url.endsWith('/analysis-preview') ? preview({ limits }) : job({ id: 'run-new' }));
   await ui.open('A'); ui.get('analysis-transcript').value = 'a'.repeat(20000); ui.get('analysis-transcript').oninput();
-  assert.equal(ui.get('analysis-transcript-limit').textContent, '20,000 characters. Only the first 16,000 characters of plain text are used. Paste JSON segments of at most 16,000 characters each to keep everything.');
   await ui.get('analysis-start').click();
-  assert.match(ui.get('analysis-review-details').textContent, /Pasted transcript: 20,000 characters\. Only the first 16,000 characters of plain text are used\./);
-  ui.get('analysis-transcript').value = JSON.stringify([{ text:'short', startMs:0, endMs:1000 }]); ui.get('analysis-transcript').oninput();
-  assert.match(ui.get('analysis-transcript-limit').textContent, /^\d+ characters\.$/);
+  assert.equal(ui.get('analysis-transcript-limit').textContent, '20,000 characters.');
+  assert.match(ui.get('analysis-review-details').textContent, /Pasted transcript: 20,000 characters\.\n/);
+  assert.doesNotMatch(ui.get('analysis-review-details').textContent + ui.get('analysis-transcript-limit').textContent, /16,000|cut|first/);
+  await ui.get('analysis-review-confirm').click();
+  assert.equal(ui.requests.find(r => r.method === 'POST' && r.url.endsWith('/analysis')).body.transcript.length, 20000);
+  ui.get('analysis-transcript').value = ''; ui.get('analysis-transcript').oninput();
+  assert.equal(ui.get('analysis-transcript-limit').textContent, 'Up to 800,000 characters. JSON segments up to 16,000 characters each.');
 });
 
 test('passages the transcriber flagged for review are marked where the result is read', async () => {
