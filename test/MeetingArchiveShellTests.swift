@@ -71,6 +71,7 @@ import WebKit
         try audioLossNotifications()
         try recordingBarAppearance()
         try await quitWhileSaving()
+        try await recordingWatchRunsUntilCancelled()
         print("MeetingArchiveShellTests: \(checks) checks passed (no UI, permissions, or user data opened).")
     }
 
@@ -113,6 +114,31 @@ import WebKit
         do { try await stuck.run(active); try check(false, "A save that never finishes must not quit") }
         catch { try check(error.localizedDescription.contains("still being saved"), "A slow save keeps the app open with an explanation") }
         try check(stopped.isEmpty && progress == ["Saving the recording…"], "A finalizing-only quit sends no stop and shows the saving state")
+    }
+
+    // The health watch has no quit state: it keeps polling, and so keeps
+    // notifying, until the app terminates and cancels it.
+    @MainActor static func recordingWatchRunsUntilCancelled() async throws {
+        let notifier = FakeNotifier(), attention = RecordingAttention(notifier: notifier)
+        var clock = Date(timeIntervalSince1970: 3_000_000), polls = 0
+        let watch = Task {
+            await RecordingWatch.run(attention: attention, active: {
+                polls += 1
+                // The picture goes missing at the third poll and stays missing.
+                let missing = polls >= 3 ? Double(polls - 3) * 2 : nil
+                var capture: [String: Any] = ["state": "recording", "audioSources": [:]]
+                if let missing { capture["pictureMissingSeconds"] = missing }
+                return [["id": "watched", "title": "Board meeting", "status": "recording", "capture": capture]]
+            }, now: { clock }, sleep: {
+                clock.addTimeInterval(2)
+                if polls >= 12 { try await Task.sleep(nanoseconds: 60_000_000_000) } else { await Task.yield() }
+            })
+        }
+        while polls < 12 { await Task.yield() }
+        try check(notifier.posted.count == 1 && notifier.posted[0].identifier == "picture-watched",
+                  "The watch keeps polling and notifies a loss that starts after earlier polls")
+        watch.cancel(); await watch.value
+        try check(polls == 12, "Cancelling the watch at termination ends it")
     }
 
     final class FakeNotifier: RecordingNotifier {

@@ -168,15 +168,18 @@ final class UserRecordingNotifier: NSObject, RecordingNotifier, UNUserNotificati
     private var ready = false, closingWindow = false, quitting = false, allowTermination = false, smokeFinished = false
     private var searchNavigationInFlight = false
     private let smoke = CommandLine.arguments.contains("--smoke-test")
-    // Polls recording health whether or not the window is visible.
-    private func watchRecordings() async {
-        let attention = RecordingAttention(notifier: UserRecordingNotifier())
-        while !Task.isCancelled && !quitting {
-            if server.isRunning, let active = try? await activeRecordings() { attention.observe(active: active, at: Date()) }
-            try? await Task.sleep(nanoseconds: 2_000_000_000)
+    // Polls recording health whether or not the window is visible, until the
+    // app terminates; a cancelled Quit leaves it running.
+    private var recordingWatch: Task<Void, Never>?
+    private func watchRecordings() {
+        recordingWatch = Task { [weak self] in
+            await RecordingWatch.run(attention: RecordingAttention(notifier: UserRecordingNotifier()),
+                active: { guard let self, self.server.isRunning else { return nil }; return try? await self.activeRecordings() },
+                sleep: { try await Task.sleep(nanoseconds: 2_000_000_000) })
         }
     }
     func applicationWillTerminate(_ notification: Notification) {
+        recordingWatch?.cancel()
         nativeShell?.stopCodexConnection()
     }
     func applicationDidBecomeActive(_ notification: Notification) {
@@ -220,7 +223,7 @@ final class UserRecordingNotifier: NSObject, RecordingNotifier, UNUserNotificati
                 components.fragment = "token=" + value.token
                 self.web.load(URLRequest(url: components.url!))
                 self.window.subtitle = ""
-                if !self.smoke { Task { await self.watchRecordings() } }
+                if !self.smoke { self.watchRecordings() }
             } catch {
                 self.window.subtitle = "Could not start the local service"
                 if self.smoke { self.finishSmoke(error: error) }

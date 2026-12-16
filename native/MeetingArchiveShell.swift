@@ -149,6 +149,17 @@ protocol RecordingNotifier: AnyObject {
                 sentence(off, " is off.", " are off.")].compactMap { $0 }.joined(separator: " ")
     }
 }
+// Polls recording health until the task is cancelled when the app terminates.
+// A Quit the operator cancels must leave it running, so nothing else ends it.
+@MainActor enum RecordingWatch {
+    static func run(attention: RecordingAttention, active: () async -> [[String: Any]]?,
+                    now: () -> Date = Date.init, sleep: () async throws -> Void) async {
+        while !Task.isCancelled {
+            if let list = await active() { attention.observe(active: list, at: now()) }
+            try? await sleep()
+        }
+    }
+}
 // One name for the microphone control in the bar, the app menu and VoiceOver.
 // The menu-bar recorder (ArchiveCapture.swift) uses the same two strings.
 enum MicrophoneControl {
