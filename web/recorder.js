@@ -16,6 +16,7 @@ const audioIndexes = new Map();
 let permissionState = null, permissionTask = null, archiveRoot = '', settingsReturnFocus = null, closeTask = null, composingText = false;
 let nativeShell = false, desktopStatus = null, desktopSettingsError = null, desktopStateSignature = '';
 let desktopCommandQueue = Promise.resolve(), pendingDesktopCommands = 0;
+let recordingCommandQueue = Promise.resolve(), pendingRecordingCommands = 0;
 let catalogRefreshRevision = 0;
 let meetingMutationInFlight = false;
 const renderedLists = new WeakMap();
@@ -43,7 +44,7 @@ function reportPollingError(error) { if (error.message !== dismissedPollingError
 function desktopSnapshot() {
   const active = desktopStatus?.active?.[0];
   return {
-    version:1, nativeShell, view, connected, busy:pendingDesktopCommands > 0 || meetingLoading || !!closeTask,
+    version:1, nativeShell, view, connected, busy:pendingDesktopCommands > 0 || pendingRecordingCommands > 0 || meetingLoading || !!closeTask,
     selectedMeetingId:selected, selectedProjectId:view === 'project' ? projectViewId : view === 'meeting' ? current?.projectId || null : null,
     projects:localProjects.map(p => ({ id:p.id, name:p.name })),
     meetings:meetingCatalog.map(m => ({ id:m.id, title:m.title, createdAt:m.createdAt, status:m.status,
@@ -130,8 +131,24 @@ async function desktopCaptureAction(action, payload) {
   await post(`/api/meetings/${payload.id}/${action}`, action === 'mic' ? { enabled:payload.enabled } : {});
   await refresh();
 }
+// Recording commands have their own queue. An input-method composition, a
+// quit or close lock, a meeting load or a permission request never refuses
+// or delays Stop, Pause or the microphone; only the keyboard shortcut waits
+// for a composition to end.
+const recordingActions = ['pause','resume','stop','mic'];
+function dispatchRecordingCommand({ action, payload }) {
+  if (!connected) return Promise.resolve(false);
+  pendingRecordingCommands++; publishDesktopState();
+  const result = recordingCommandQueue.then(async () => {
+    try { await desktopCaptureAction(action, payload); return true; }
+    catch (error) { showMessage(error.message); return false; }
+  }).finally(() => { pendingRecordingCommands--; publishDesktopState(); });
+  recordingCommandQueue = result.then(() => undefined, () => undefined);
+  return result;
+}
 function dispatchDesktopAction(action, payload = {}) {
   const command = validatedDesktopCommand(action, payload);
+  if (command && recordingActions.includes(command.action)) return dispatchRecordingCommand(command);
   if (!command || !connected || composingText || document.body.inert || closeTask) return Promise.resolve(false);
   // Permission prompts and links must follow the current click, never a stale
   // duplicate queued while another dialog or native action is still in flight.
@@ -150,7 +167,6 @@ function dispatchDesktopAction(action, payload = {}) {
       else if (action === 'settings-refresh') { await refreshSettings(); return !desktopSettingsError; }
       else if (action === 'settings-request-permission' || action === 'settings-open-permission') return await settingsPermissionAction(action, payload.permission);
       else if (action === 'save') { if (!notesMeetingId || meetingLoading || view !== 'meeting') return false; await flushNotes(); }
-      else await desktopCaptureAction(action, payload);
       return true;
     } catch (error) { showMessage(error.message); return false; }
   }).finally(() => { pendingDesktopCommands--; publishDesktopState(); });

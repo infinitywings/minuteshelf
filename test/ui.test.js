@@ -849,6 +849,62 @@ test('native microphone shortcut targets the active recording while an older mee
   assert.equal(requests[0][0], '/api/status'); assert.equal(ui.run('selected'), 'B');
 });
 
+// Stop, Pause and the microphone must work whatever else the window is doing:
+// typing with an input method, a quit or close lock, or a slow navigation or
+// permission request ahead of them. Only the keyboard shortcut waits for a
+// composition to finish.
+function recordingControlHarness(blockers = {}) {
+  const requests = [], active = liveRecording('A');
+  const ui = harness((url, options) => {
+    requests.push([url, options.method || 'GET']);
+    if (blockers[url]) return blockers[url].promise;
+    if (url === '/api/status') return { ...statusFixture, active:[active] };
+    if (url === '/api/meetings') return [catalogMeeting('A'), catalogMeeting('B'), catalogMeeting('C')];
+    if (url === '/api/projects') return [];
+    if (url === '/api/meetings/A') return { ...meeting('A'), manifest:active };
+    if (url === '/api/meetings/B') return meeting('B');
+    if (url === '/api/permissions') return { screenRecording:'not-granted', microphone:'granted' };
+    if (/^\/api\/meetings\/A\/(stop|pause|resume|mic)$/.test(url) && options.method === 'POST') return {};
+    throw new Error(url);
+  }, { native:true });
+  ui.run(`connected=true; desktopStatus=${JSON.stringify({ ...statusFixture, active:[active] })};`);
+  ui.load(meeting('B')); ui.window.MeetingArchiveDesktop.enableNativeShell();
+  const mutations = () => requests.filter(([, method]) => method === 'POST').map(([url]) => url);
+  return { ui, requests, mutations };
+}
+
+test('native recording commands work during an input-method composition, and the shortcut does not', async () => {
+  const { ui, mutations } = recordingControlHarness();
+  ui.dispatch('compositionstart', {});
+  const shortcut = keyEvent('m', { metaKey:false, altKey:true, shiftKey:true }); ui.dispatch('keydown', shortcut); await tick();
+  assert.equal(shortcut.defaultPrevented, false); assert.deepEqual(mutations(), [], 'the shortcut must not fire into a composition');
+  for (const [action, payload] of [['mic', { id:'A', enabled:false }], ['pause', { id:'A' }], ['stop', { id:'A' }]]) {
+    assert.equal(await ui.window.MeetingArchiveDesktop.dispatch(action, payload), true, action);
+  }
+  assert.deepEqual(mutations(), ['/api/meetings/A/mic', '/api/meetings/A/pause', '/api/meetings/A/stop']);
+});
+
+test('native recording commands work while the window is locked for quit or close', async () => {
+  const { ui, mutations } = recordingControlHarness();
+  ui.document.body.inert = true;
+  assert.equal(await ui.window.MeetingArchiveDesktop.dispatch('stop', { id:'A' }), true);
+  ui.document.body.inert = false; ui.run('closeTask = new Promise(() => {});');
+  assert.equal(await ui.window.MeetingArchiveDesktop.dispatch('mic', { id:'A', enabled:false }), true);
+  assert.deepEqual(mutations(), ['/api/meetings/A/stop', '/api/meetings/A/mic']);
+});
+
+test('native Stop does not wait behind a meeting load or a permission request', async () => {
+  for (const blocked of ['/api/meetings/C', '/api/permissions/request']) {
+    const pending = deferred(), { ui, mutations } = recordingControlHarness({ [blocked]:pending });
+    const waiting = blocked === '/api/meetings/C' ? ui.window.MeetingArchiveDesktop.dispatch('meeting', { id:'C' })
+      : ui.window.MeetingArchiveDesktop.dispatch('settings-request-permission', { permission:'screen' });
+    await tick();
+    assert.equal(await ui.window.MeetingArchiveDesktop.dispatch('stop', { id:'A' }), true, blocked);
+    assert.deepEqual(mutations().filter(url => url.endsWith('/stop')), ['/api/meetings/A/stop'], `${blocked} must not delay Stop`);
+    pending.resolve(blocked === '/api/meetings/C' ? meeting('C') : { screenRecording:'granted', microphone:'granted' }); await waiting;
+  }
+});
+
 test('failed native project navigation retains the prior form and saves only to its original project', async () => {
   const writes = [], ui = harness((url, options) => {
     if (url === '/api/projects/A' && options.method === 'PUT') { const body = JSON.parse(options.body); writes.push({ url, body }); return { id:'A', ...body }; }
