@@ -784,6 +784,13 @@ function deliberateSpans(m, origin, duration) {
   if (micOffAt !== null) micOff.push([micOffAt, duration]);
   return { paused:mergeSpans(paused, duration), micOff:mergeSpans(micOff, duration) };
 }
+// An audio segment's audioSpans are the runs of samples it holds, in PTS
+// seconds: a gap inside one file is not coverage. Without them (pictures,
+// older manifests) a segment covers its first to its last time.
+function recordedSpans(s) {
+  const valid = Array.isArray(s.audioSpans) && s.audioSpans.length && s.audioSpans.every(span => Array.isArray(span) && Number.isFinite(span[0]) && Number.isFinite(span[1]) && span[1] >= span[0]);
+  return s.kind !== 'video' && valid ? s.audioSpans : [[s.startPTS.seconds, s.endPTS.seconds]];
+}
 // Seconds of the meeting covered by each recorded source's committed
 // segments, against the time that source was meant to record.
 function sourceCoverage(m) {
@@ -794,7 +801,7 @@ function sourceCoverage(m) {
     const excluded = mergeSpans(kind === 'microphone' ? [...paused, ...micOff] : paused, duration);
     const spans = mergeSpans([...(m.segments || []), ...(m.recovered || [])]
       .filter(s => s.kind === kind && Number.isFinite(s.startPTS?.seconds) && Number.isFinite(s.endPTS?.seconds))
-      .map(s => [s.startPTS.seconds - origin, s.endPTS.seconds - origin]), duration);
+      .flatMap(s => recordedSpans(s).map(([start, end]) => [start - origin, end - origin])), duration);
     return { seconds:spanLength(spans) - spanOverlap(spans, excluded), expected:duration - spanLength(excluded) };
   };
   const sources = [['Picture', 'video', true], ['Microphone', 'microphone', m.selection?.microphone], ['System audio', 'system', m.selection?.systemAudio]]

@@ -1069,6 +1069,15 @@ test('audio coverage below 95% is named; brief gaps under one second do not rais
   assert.match(longer.get('capture-warning').textContent, /Recording gaps detected/);
 });
 
+test('audio coverage counts the recorded sample spans of a segment, not its first and last time', () => {
+  const ui = harness(), value = savedMeeting({ duration:600, video:[[0, 600]], microphone:[[0, 600]], system:[[0, 600]] });
+  // The microphone segment lost 60 s inside it; the system segment has no spans and counts as before.
+  value.manifest.segments.find(s => s.kind === 'microphone').audioSpans = [[100, 300], [360, 700]];
+  ui.load(value);
+  assert.equal(ui.get('coverage').textContent, 'Picture 10:00 of 10:00 · Microphone 9:00 · System audio 10:00');
+  assert.match(ui.get('capture-warning').textContent, /Microphone was recorded for 9:00 of 10:00 \(90%\)/);
+});
+
 test('coverage is not shown while recording', () => {
   const ui = harness(), value = savedMeeting(); value.manifest.status = 'recording'; value.manifest.capture = { videoAvailable:true };
   ui.load(value);
