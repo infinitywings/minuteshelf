@@ -490,11 +490,16 @@ async function loadUpcoming(revision = meetingLoadRevision) {
   catch { list = []; }
   if (view === 'setup' && revision === meetingLoadRevision) renderUpcoming(list);
 }
+// The title and project filled in from a prepared meeting follow the
+// selection; a value the operator changed is kept, and None keeps the form.
+let upcomingFilled = { title:null, projectId:null };
 $('upcoming').onchange = () => {
   const item = upcomingMeetings.find(entry => entry.id === $('upcoming').value);
   if (item) {
-    if (item.title) $('title').value = item.title;
-    if (item.projectId && localProjects.some(p => p.id === item.projectId)) $('setup-project').value = item.projectId;
+    const title = item.title || '', projectId = item.projectId && localProjects.some(p => p.id === item.projectId) ? item.projectId : '';
+    if (!$('title').value || $('title').value === upcomingFilled.title) $('title').value = title;
+    if (!$('setup-project').value || $('setup-project').value === upcomingFilled.projectId) $('setup-project').value = projectId;
+    upcomingFilled = { title, projectId };
   }
   renderUpcomingPreview();
 };
@@ -507,7 +512,7 @@ $('upcoming-dismiss').onclick = run(async () => {
 async function newMeeting() {
   if (notesDirty) await flushNotes();
   clearPlayback(); const revision = meetingLoadRevision;
-  showView('setup'); resetPreview(); sourcesLoaded = false; $('system').checked = true; $('title').value = ''; $('setup-project').value = lastProjectId || ''; $('heading').textContent = 'New meeting'; $('title').focus(); window.scrollTo(0, 0);
+  showView('setup'); resetPreview(); sourcesLoaded = false; upcomingFilled = { title:null, projectId:null }; $('system').checked = true; $('title').value = ''; $('setup-project').value = lastProjectId || ''; $('heading').textContent = 'New meeting'; $('title').focus(); window.scrollTo(0, 0);
   renderUpcoming([], ''); void loadUpcoming(revision);
   await refresh();
   if (view === 'setup' && revision === meetingLoadRevision) await loadSources();
@@ -1466,7 +1471,10 @@ $('start').onclick = run(async () => {
   try {
     const projectId = $('setup-project').value, upcomingId = $('upcoming').value; const m = await post('/api/record/start', { title:$('title').value, target:selectedCaptureTarget(), previewID, confirmed:$('confirmed').checked,
     microphone:$('mic').checked, microphoneID:$('mic-device').value, systemAudio:$('system').checked, fps:Number($('fps').value), ...(upcomingId ? { upcomingId } : {}) });
-    if (projectId) { try { await api(`/api/meetings/${m.id}/project`, { method:'PUT', body:JSON.stringify({ projectId }) }); } catch (error) { showMessage(`Recording started, but the project assignment could not be saved: ${error.message}`, 'recording'); } }
+    if (m.upcoming?.attached === false) showMessage(`Recording started, but the prepared context could not be attached: ${m.upcoming.error || 'no reason given'}`, 'recording');
+    // The server gives the meeting the prepared meeting's project; the
+    // project on the form, including No project, is the one that counts.
+    if (projectId || upcomingId) { try { await api(`/api/meetings/${m.id}/project`, { method:'PUT', body:JSON.stringify({ projectId:projectId || null }) }); } catch (error) { showMessage(`Recording started, but the project assignment could not be saved: ${error.message}`, 'recording'); } }
     await openMeeting(m.id); await refresh();
   } catch (error) {
     // The server refuses a preview that expired or a target that is gone;

@@ -2222,3 +2222,54 @@ test('when prepared meetings cannot be listed, New meeting works as before', asy
   await ui.get('start').click();
   assert.equal(starts.length, 1); assert.equal('upcomingId' in starts[0], false);
 });
+
+// The project chosen on the form is the one the meeting gets, and a
+// prepared context that could not be attached is reported.
+function preparedStartHarness(upcomingResult) {
+  const assignments = [];
+  const ui = harness((url, options) => {
+    if (url === '/api/record/start') return { ...meeting('M').manifest, upcoming:upcomingResult };
+    if (url === '/api/meetings/M/project' && options.method === 'PUT') { assignments.push(JSON.parse(options.body).projectId); return {}; }
+    if (url === '/api/meetings/M') return meeting('M');
+    if (url === '/api/status') return statusFixture;
+    if (url === '/api/meetings') return [catalogMeeting('M')];
+    if (url === '/api/projects') return [{ id:'P', name:'Project P', meetingCount:0 }];
+    throw new Error(url);
+  }, { upcoming:() => [
+    { id:'u1', title:'Group meeting', startsAt:null, projectId:'P', participants:[], state:'open', pack:agentPack() },
+    { id:'u2', title:'Planning', startsAt:null, projectId:null, participants:[], state:'open', pack:null }] });
+  ui.run("localProjects = [{ id:'P', name:'Project P', meetingCount:0 }]; fillProjects($('setup-project'), 'No project'); view = 'setup'; connected = true;");
+  ui.run("permissionState={screenRecording:'granted',microphone:'granted'}; previewID='preview'; previewExpiresAt=Date.now()+60000; $('window').value='7'; $('confirmed').checked=true; $('system').checked=true; setStart();");
+  return { ui, assignments };
+}
+
+test('No project chosen after picking a prepared meeting with a project is sent as no project', async () => {
+  const { ui, assignments } = preparedStartHarness({ id:'u1', attached:true, contextPack:true });
+  await ui.run('loadUpcoming()');
+  ui.get('upcoming').value = 'u1'; ui.get('upcoming').onchange();
+  assert.equal(ui.get('setup-project').value, 'P');
+  ui.get('setup-project').value = '';
+  await ui.get('start').click();
+  assert.deepEqual(assignments, [null], 'the server assigns the prepared project; the form must override it');
+});
+
+test('switching to a prepared meeting without a project clears the project filled in from the previous one', async () => {
+  const { ui } = preparedStartHarness({ id:'u2', attached:true, contextPack:false });
+  await ui.run('loadUpcoming()');
+  ui.get('upcoming').value = 'u1'; ui.get('upcoming').onchange();
+  ui.get('upcoming').value = 'u2'; ui.get('upcoming').onchange();
+  assert.equal(ui.get('setup-project').value, ''); assert.equal(ui.get('title').value, 'Planning');
+  ui.get('title').value = 'My own title'; ui.get('setup-project').value = 'P';
+  ui.get('upcoming').value = 'u1'; ui.get('upcoming').onchange();
+  assert.equal(ui.get('title').value, 'My own title', 'a value the operator typed is kept');
+});
+
+test('a prepared context that could not be attached is reported after the recording starts', async () => {
+  const { ui } = preparedStartHarness({ id:'u1', attached:false, error:'The context pack is damaged.' });
+  await ui.run('loadUpcoming()');
+  ui.get('upcoming').value = 'u1'; ui.get('upcoming').onchange();
+  await ui.get('start').click();
+  assert.equal(ui.get('message').textContent, 'Recording started, but the prepared context could not be attached: The context pack is damaged.');
+  assert.equal(ui.window.MeetingArchiveDesktop.snapshot().messageKind, 'recording');
+  assert.equal(ui.run('selected'), 'M', 'the recording itself is not affected');
+});
