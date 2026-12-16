@@ -82,6 +82,19 @@ test('the pack parser accepts the contract and names every rule it refuses', () 
   }
 });
 
+test('limits apply to the stored values, so an accepted pack always reads back', () => {
+  // NFC turns each U+0958 into two code units; a percent-encoded URL is longer than the text.
+  const expands = { brief: '\u0958'.repeat(40000) };
+  assert.match(packs.parseContent(expands).reasons[0], /brief is longer than 60000/);
+  const url = { glossary: [{ term: 'x' }], sources: [{ title: 'Long', url: `https://example.com/${'é'.repeat(1000)}` }] };
+  assert.match(packs.parseContent(url).reasons[0], /url must be an http or https address of at most 2048/);
+  // Whatever parses, its pack parses again to the same value.
+  for (const input of [{ brief: '\u0958'.repeat(30000) }, { glossary: [{ term: ' Cafe\u0301 ' }], brief: ' x ', sources: [{ title: 'S', url: `https://example.com/${'é'.repeat(300)}`, retrievedAt: '2026-12-05T10:00:00+01:00' }] }]) {
+    const first = packs.parseContent(input).value, again = packs.parseContent(JSON.parse(JSON.stringify(packs.makePack(first, { by: 'agent' }))));
+    assert.deepEqual(again.value, first);
+  }
+});
+
 test('the transcriber gets terms only, highest weight first, ties in list order', () => {
   const glossary = [{ term: 'b', aliases: ['x'], kind: 'term', weight: 3 }, { term: 'a', aliases: [], kind: 'person', weight: 5 }, { term: 'c', aliases: [], kind: 'acronym', weight: 3 }, { term: 'd', aliases: [], kind: 'term', weight: 1 }];
   assert.deepEqual(packs.transcriberTerms({ glossary }), ['a', 'b', 'c', 'd']);

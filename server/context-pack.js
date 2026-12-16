@@ -53,12 +53,17 @@ function parseContent(input) {
     seen.add(folded);
     glossary.push({ term, aliases: [...new Set(aliases)], kind, weight });
   });
+  // Every limit applies to the value as stored (normalized, encoded), so a pack
+  // this parser accepts always parses again when it is read back.
   let brief = '';
   if (input.brief !== undefined && input.brief !== null) {
     if (typeof input.brief !== 'string') reasons.push('brief must be text.');
     else if (input.brief.includes('\0')) reasons.push('brief contains a NUL character.');
-    else if (input.brief.length > LIMITS.brief) reasons.push(`brief is longer than ${LIMITS.brief} characters.`);
-    else brief = input.brief.normalize('NFC').trim();
+    else if (input.brief.length > 4 * LIMITS.brief) reasons.push(`brief is longer than ${LIMITS.brief} characters.`);
+    else {
+      const text = input.brief.normalize('NFC').trim();
+      if (text.length > LIMITS.brief) reasons.push(`brief is longer than ${LIMITS.brief} characters.`); else brief = text;
+    }
   }
   const sources = [];
   const list = input.sources === undefined ? [] : input.sources;
@@ -71,8 +76,8 @@ function parseContent(input) {
     let url = null, retrievedAt = null;
     if (source.url !== undefined && source.url !== null) {
       let parsed;
-      try { parsed = typeof source.url === 'string' && source.url.length <= LIMITS.url && !CONTROL.test(source.url) ? new URL(source.url) : null; } catch {}
-      if (!parsed || !['http:', 'https:'].includes(parsed.protocol)) reasons.push(`${label}.url must be an http or https address of at most ${LIMITS.url} characters.`);
+      try { parsed = typeof source.url === 'string' && source.url.length <= 4 * LIMITS.url && !CONTROL.test(source.url) ? new URL(source.url) : null; } catch {}
+      if (!parsed || !['http:', 'https:'].includes(parsed.protocol) || parsed.href.length > LIMITS.url) reasons.push(`${label}.url must be an http or https address of at most ${LIMITS.url} characters.`);
       else url = parsed.href;
     }
     if (source.retrievedAt !== undefined && source.retrievedAt !== null) {
