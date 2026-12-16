@@ -390,6 +390,33 @@ test('context for an upcoming meeting waits while the meeting itself is still be
   assert.deepEqual(f.runtime.upcoming.pack(idForProposal(create)).glossary.map(e => e.term), ['SINDy', 'Alice Zhang']);
 });
 
+test('new meetings take the data folder\'s agent-access default, written before the meeting is visible', async t => {
+  const f = fixture(t), request = await listen(t, f), route = '/api/settings/agent-access-default';
+  const sidecar = id => JSON.parse(fs.readFileSync(path.join(f.store.dir(id), 'agent-access.json'), 'utf8'));
+  // No setting: readable, as before.
+  assert.deepEqual((await request('GET', route)).body, { read: true, updatedAt: null });
+  const open = f.make('Open by default');
+  assert.equal(sidecar(open.id).read, true);
+  // Off: written before the manifest, so no reader ever sees the meeting readable.
+  const saved = await request('PUT', route, { read: false });
+  assert.equal(saved.status, 200);
+  assert.equal(saved.body.read, false);
+  assert.deepEqual((await request('GET', route)).body, saved.body);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(f.root, 'settings', 'agent-access-default.json'), 'utf8')), { schemaVersion: 1, ...saved.body });
+  const seen = [], original = f.store.save.bind(f.store);
+  f.store.save = value => { if (!fs.existsSync(path.join(f.store.dir(value.id), 'manifest.json'))) seen.push(fs.existsSync(path.join(f.store.dir(value.id), 'agent-access.json'))); return original(value); };
+  const started = await request('POST', '/api/record/start', { title: 'Private by default' });
+  assert.deepEqual(seen, [true], 'the access file exists when the first manifest is written');
+  assert.equal(sidecar(started.body.id).read, false);
+  assert.equal((await request('GET', `/api/meetings/${started.body.id}/agent-access`)).body.read, false);
+  assert.equal(sidecar(open.id).read, true, 'existing meetings keep their own setting');
+  // Refused values, and a damaged setting counts as off.
+  assert.equal((await request('PUT', route, { read: 'no' })).status, 400);
+  fs.writeFileSync(path.join(f.root, 'settings', 'agent-access-default.json'), '{damaged');
+  assert.equal((await request('GET', route)).body.read, false);
+  assert.equal(sidecar(f.make('Damaged default').id).read, false);
+});
+
 test('the inbox does no work while a recording is starting, running or being saved', t => {
   const f = fixture(t);
   const id = f.submit('upcoming-meeting', { title: 'Waits for the recording' });

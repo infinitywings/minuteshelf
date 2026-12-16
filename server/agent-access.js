@@ -1,6 +1,8 @@
 // Per-meeting switch for what the MinuteShelf MCP server offers to agents.
 // The sidecar is part of the contract with mcp/minuteshelf-mcp.js:
 // <data>/meetings/<id>/agent-access.json = { schemaVersion: 1, read, updatedAt }.
+// New meetings take the data folder's default, in the same format:
+// <data>/settings/agent-access-default.json (missing: readable, as before).
 const fs = require('node:fs');
 const path = require('node:path');
 const { atomicWrite } = require('./archive-store');
@@ -13,6 +15,12 @@ const OFF = Object.freeze({ read: false, updatedAt: null });
 // files): only a missing file (ENOENT) means readable. Otherwise the file must
 // be a regular file, not a link, holding { schemaVersion: 1, read: true|false };
 // anything else, or any error reading it, is off.
+function save(file, read) {
+  if (typeof read !== 'boolean') throw fail('Send read as true or false.', 400);
+  const value = { schemaVersion: 1, read, updatedAt: new Date().toISOString() };
+  atomicWrite(file, JSON.stringify(value, null, 2));
+  return { read, updatedAt: value.updatedAt };
+}
 function readSidecar(file) {
   let descriptor;
   try { descriptor = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW); }
@@ -41,11 +49,16 @@ class AgentAccess {
     return directory;
   }
   read(id) { return readSidecar(path.join(this.directory(id), FILE)); }
-  write(id, read) {
-    if (typeof read !== 'boolean') throw fail('Send read as true or false.', 400);
-    const value = { schemaVersion: 1, read, updatedAt: new Date().toISOString() };
-    atomicWrite(path.join(this.directory(id), FILE), JSON.stringify(value, null, 2));
-    return { read, updatedAt: value.updatedAt };
+  write(id, read) { return save(path.join(this.directory(id), FILE), read); }
+  // The default follows the sidecar rule: missing means readable, a damaged file means off.
+  defaultFile() { return path.join(path.dirname(this.store.root), 'settings', 'agent-access-default.json'); }
+  readDefault() { return readSidecar(this.defaultFile()); }
+  writeDefault(read) {
+    fs.mkdirSync(path.dirname(this.defaultFile()), { recursive: true, mode: 0o700 });
+    return save(this.defaultFile(), read);
   }
+  // For a meeting being created: called before its manifest exists, so no
+  // reader sees the meeting before its access is decided.
+  applyDefault(directory) { save(path.join(directory, FILE), this.readDefault().read); }
 }
 module.exports = { AgentAccess, FILE, readSidecar };
