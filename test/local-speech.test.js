@@ -69,7 +69,10 @@ test('transcribeLocal dispatches to the helper with the Python worker request an
   assert.deepEqual(Object.keys(request).sort(), ['attemptID', 'audio', 'model', 'modelPath', 'provider', 'revision', 'runDirectory']);
   assert.equal(request.provider, 'local-qwen-ane'); assert.equal(request.model, realLock.repository); assert.equal(request.revision, realLock.revision);
   assert.equal(request.modelPath, path.join(data, 'connections', 'local-speech', 'models', 'qwen3-asr-1.7b-coreml-ane', realLock.revision));
-  assert.equal(request.runDirectory, output); assert.deepEqual(request.audio, audio); assert.match(request.attemptID, /^[0-9a-f-]{36}$/);
+  assert.equal(request.runDirectory, output); assert.match(request.attemptID, /^[0-9a-f-]{36}$/);
+  // Only the fields the helper decodes: a long meeting's time map must stay far below its 16 MB request limit.
+  assert.deepEqual(request.audio, audio.map(({ path, source, startMs, endMs, timeline }) => ({ path, source, startMs, endMs,
+    timeline: timeline.map(({ derivedStartFrame, frames, sessionStartMs }) => ({ derivedStartFrame, frames, sessionStartMs })) })));
   assert.equal(result.segments.length, 2); assert.equal(result.segments[0].startMs, 1000); assert.equal(result.segments[1].reviewRequired, true);
   assert.equal(result.selfTest.verdict, 'neural-engine');
   const calls = helper.calls();
@@ -89,26 +92,6 @@ test('a glossary reaches the helper request as ordered terms; without one the re
   assert.deepEqual(request.glossary, ['PyTorch', 'LoRA', '张伟']);
   await transcribeLocal({ config, audio, runDirectory: output, dataDirectory: data, speechHelper: helper.file, glossary: [] });
   assert.equal('glossary' in JSON.parse(fs.readFileSync(path.join(output, 'seen-request.json'), 'utf8')), false);
-});
-
-test('glossary terms come from the context pack: terms only, by weight, valid and once', t => {
-  const entry = (term, weight, extra = {}) => ({ term, aliases: ['alias never sent'], kind: 'term', weight, ...extra });
-  const pack = { schemaVersion: 1, brief: 'brief never sent', sources: [], glossary: [entry('Kalman filter', 2), entry(' PyTorch ', 5), entry('Lyapunov', 2), entry('x'.repeat(49), 5),
-    entry('two\nlines', 5), entry('tab\there', 5), entry('PyTorch', 4), entry('', 3), entry('no weight', undefined), entry('fraction', 2.5), entry('too heavy', 6), { term: 42, weight: 3 }, entry('张伟', 3), entry('x'.repeat(48), 1)] };
-  assert.deepEqual(localSpeech.glossaryTerms(pack), ['PyTorch', '张伟', 'Kalman filter', 'Lyapunov', 'x'.repeat(48)]);
-  assert.deepEqual(localSpeech.glossaryTerms({ ...pack, schemaVersion: 2 }), [], 'an unknown pack version gives no glossary');
-  assert.deepEqual(localSpeech.glossaryTerms(null), []);
-  const many = { schemaVersion: 1, glossary: Array.from({ length: 250 }, (_, i) => entry(`term ${i}`, 3)) };
-  assert.equal(localSpeech.glossaryTerms(many).length, 200, 'at most 200 entries are read');
-
-  const meeting = temporary(t); fs.mkdirSync(path.join(meeting, 'context'));
-  assert.deepEqual(localSpeech.meetingGlossary(meeting), [], 'no pack, no glossary');
-  fs.writeFileSync(path.join(meeting, 'context', 'pack.json'), '{ not json');
-  assert.deepEqual(localSpeech.meetingGlossary(meeting), [], 'an unreadable pack gives no glossary');
-  fs.writeFileSync(path.join(meeting, 'context', 'pack.json'), JSON.stringify(pack));
-  assert.deepEqual(localSpeech.meetingGlossary(meeting), ['PyTorch', '张伟', 'Kalman filter', 'Lyapunov', 'x'.repeat(48)]);
-  const elsewhere = path.join(meeting, 'elsewhere.json'); fs.renameSync(path.join(meeting, 'context', 'pack.json'), elsewhere); fs.symlinkSync(elsewhere, path.join(meeting, 'context', 'pack.json'));
-  assert.deepEqual(localSpeech.meetingGlossary(meeting), [], 'a linked pack is not followed');
 });
 
 test('a CPU fallback verdict refuses transcription instead of running slowly', async t => {

@@ -20,7 +20,11 @@ const idForProposal = proposalId => `u-${/^p-([a-f0-9]{32})$/.exec(proposalId)[1
 
 function read(file) {
   let value;
-  try { value = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return null; }
+  try {
+    const stat = fs.lstatSync(file);
+    if (!stat.isFile() || stat.size > 64 * 1024) return null; // A regular file of a bounded size: it is read while a recording starts.
+    value = JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch { return null; }
   if (!object(value) || value.schemaVersion !== 1 || !ID.test(value.id) || typeof value.title !== 'string' || !STATES.includes(value.state)) return null;
   return value;
 }

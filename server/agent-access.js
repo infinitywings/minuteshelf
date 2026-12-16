@@ -58,7 +58,11 @@ class AgentAccess {
     return save(this.defaultFile(), read);
   }
   // For a meeting being created: called before its manifest exists, so no
-  // reader sees the meeting before its access is decided.
-  applyDefault(directory) { save(path.join(directory, FILE), this.readDefault().read); }
+  // reader sees the meeting before its access is decided. `read` is the start
+  // request's choice, else the default. Off must hold, since a missing file
+  // means readable: failing to write it stops the recording from starting.
+  applyDefault(directory, read = this.readDefault().read) {
+    try { save(path.join(directory, FILE), read); } catch (error) { throw Object.assign(error, { stopsRecording: !read }); }
+  }
 }
 module.exports = { AgentAccess, FILE, readSidecar };

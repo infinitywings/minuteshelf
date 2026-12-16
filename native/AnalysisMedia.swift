@@ -52,9 +52,16 @@ private final class AudioChunks {
         var offset = 0
         while offset < values.count {
             if samples.isEmpty { start = seconds + Double(offset) / 16000; maps = [] }
-            let count = min(limit - samples.count, values.count - offset)
-            maps.append(["derivedStartFrame": samples.count, "frames": count, "sessionStartMs": (seconds + Double(offset) / 16000) * 1000,
-                         "sourcePath": original, "sourceFrameOffset": frameOffset + Int64((Double(offset) * rate / 16000).rounded()), "sourceSampleRate": rate])
+            let count = min(limit - samples.count, values.count - offset), sessionStartMs = (seconds + Double(offset) / 16000) * 1000
+            // One entry per continuous run, not per converted buffer: a buffer that continues the last entry's clock and
+            // file extends it. Long meetings otherwise send tens of thousands of entries to the speech helper.
+            if let last = maps.last, last["sourcePath"] as? String == original,
+               abs((last["sessionStartMs"] as! Double) + Double(last["frames"] as! Int) / 16 - sessionStartMs) < 0.001 {
+                maps[maps.count - 1]["frames"] = (last["frames"] as! Int) + count
+            } else {
+                maps.append(["derivedStartFrame": samples.count, "frames": count, "sessionStartMs": sessionStartMs,
+                             "sourcePath": original, "sourceFrameOffset": frameOffset + Int64((Double(offset) * rate / 16000).rounded()), "sourceSampleRate": rate])
+            }
             samples.append(contentsOf: values[offset..<(offset + count)]); offset += count
             expectedEnd = seconds + Double(offset) / 16000
             if samples.count == limit { try flush() }

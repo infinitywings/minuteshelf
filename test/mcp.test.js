@@ -47,7 +47,9 @@ function fixture(t, { contract = { schemaVersion: 1, appVersion: '0.0.0-test' } 
 
   const planning = path.join(root, 'meetings', ID.planning);
   write(path.join(planning, 'manifest.json'), manifest(ID.planning, 'Quarterly planning', '2026-11-01T10:00:00.000Z', {
-    segments: [{ kind: 'video', startPTS: { seconds: 100 }, endPTS: { seconds: 3700 } }, { kind: 'microphone', startPTS: { seconds: 100 }, endPTS: { seconds: 1900 } }],
+    segments: [{ kind: 'video', startPTS: { seconds: 100 }, endPTS: { seconds: 3700 } }, { kind: 'microphone', startPTS: { seconds: 100 }, endPTS: { seconds: 1900 } },
+      // System audio from 100 s to 200 s with 40 s missing inside the segment.
+      { kind: 'system', startPTS: { seconds: 100 }, endPTS: { seconds: 200 }, audioSpans: [[100, 130], [170, 200]] }],
     gaps: [{ event: 'gap', source: 'video', reason: 'frame-unavailable', pts: { seconds: 200 } }],
     bookmarks: [{ event: 'bookmark', id: 'bm-1', text: 'decision point', pts: { seconds: 160 } }] }));
   write(path.join(planning, 'user_notes.md'), 'Follow up on the 预算审批 with finance.');
@@ -280,7 +282,7 @@ test('get_meeting returns metadata, notes, bookmarks, coverage, gaps and the lat
   assert.deepEqual(meeting.notes, { evidenceId: 'n000001', text: 'Follow up on the 预算审批 with finance.' });
   assert.deepEqual(meeting.bookmarks, [{ id: 'bm-1', atMs: 60000, text: 'decision point' }]);
   assert.deepEqual(meeting.gaps, [{ event: 'gap', source: 'video', reason: 'frame-unavailable', detail: null, atMs: 100000 }]);
-  assert.deepEqual(meeting.coverageSeconds, { picture: 3600, microphone: 1800 });
+  assert.deepEqual(meeting.coverageSeconds, { picture: 3600, microphone: 1800, system: 60 }, 'audio counts its recorded sample spans, not the segment range');
   assert.equal(meeting.analysis.runId, RUN_NEW, 'the latest ready run, not the newer run still processing');
   assert.deepEqual(meeting.summary.decisions, [{ text: 'Launch moves to March.', evidence_refs: ['t000001'] }]);
   assert.deepEqual(meeting.contextDocuments.map(d => d.name), ['agenda.md']);
@@ -442,6 +444,38 @@ test('get_transcript pages every line once, filters by time and source, and stat
   assert.equal(none.isError, false);
   assert.equal(data(none).hasTranscript, false);
   assert.match(data(none).message, /Review & analyze/);
+});
+
+test('a finished transcript stays available when a later analysis stage fails, and line warnings keep their reason', async t => {
+  const context = fixture(t), standup = path.join(context.root, 'meetings', ID.standup), RUN_FAILED = '44444444-4444-4444-4444-444444444444';
+  const reason = 'Recognition reached its length limit; the text may be truncated or repeated. Check the original audio.';
+  run(standup, RUN_NEW, 'ready', '2026-11-02T13:00:00.000Z', { 'transcript.jsonl': jsonl([{ id: 't000001', source: 'system', startMs: 0, endMs: 1000, text: 'OLDER-READY-RUN' }]),
+    'summary.json': { schemaVersion: 1, overview: [{ text: 'Older summary', evidence_refs: ['t000001'] }], topics: [], decisions: [], actionItems: [], openQuestions: [], uncertainties: [] } });
+  // Speech recognition finished; the screen step then failed.
+  write(path.join(standup, 'outputs', RUN_FAILED, 'job.json'), { id: RUN_FAILED, meetingId: ID.standup, status: 'failed', stage: 'visual', error: 'Synthetic provider error',
+    completedStages: ['prepare-media', 'transcript'], createdAt: '2026-11-02T14:00:00.000Z', updatedAt: '2026-11-02T14:05:00.000Z' });
+  write(path.join(standup, 'outputs', RUN_FAILED, 'transcript.jsonl'), jsonl([{ id: 't000001', source: 'microphone', startMs: 0, endMs: 1000, text: 'NEWER-TRANSCRIPT checked line', reviewRequired: true, reviewReason: reason }]));
+  const server = start(t, context.link);
+  const lines = data(await server.call('get_transcript', { meeting_id: ID.standup }));
+  assert.equal(lines.runId, RUN_FAILED); assert.deepEqual(lines.lines.map(l => l.text), ['NEWER-TRANSCRIPT checked line']);
+  assert.equal(lines.lines[0].reviewReason, reason, 'the warning says why the line needs checking');
+  const meeting = data(await server.call('get_meeting', { meeting_id: ID.standup }));
+  assert.equal(meeting.hasTranscript, true); assert.equal(meeting.hasSummary, false);
+  assert.deepEqual({ ...meeting.analysis, message: undefined }, { runId: RUN_FAILED, completedAt: '2026-11-02T14:05:00.000Z', status: 'failed', stoppedAt: 'visual', message: undefined });
+  assert.match(meeting.analysis.message, /transcript is complete/);
+  const hit = data(await server.call('search', { query: 'NEWER-TRANSCRIPT', kinds: ['transcript'] })).hits[0];
+  assert.equal(hit.reviewRequired, true); assert.equal(hit.reviewReason, reason);
+  assert.equal(data(await server.call('search', { query: 'OLDER-READY-RUN' })).totalHits, 0, 'one run per meeting: the newest with a transcript');
+});
+
+test('get_transcript returns a run written with one source after the other in meeting-time order', async t => {
+  const context = fixture(t), standup = path.join(context.root, 'meetings', ID.standup);
+  // Runs from 0.3.1 to 0.4.0 could list every microphone line before earlier system-audio lines.
+  run(standup, RUN_NEW, 'ready', '2026-11-02T13:00:00.000Z', { 'transcript.jsonl': jsonl([
+    { id: 't000001', source: 'microphone', startMs: 3000, endMs: 4000, text: 'M1' }, { id: 't000002', source: 'microphone', startMs: 7000, endMs: 8000, text: 'M2' },
+    { id: 't000003', source: 'system', startMs: 1000, endMs: 2000, text: 'S1' }, { id: 't000004', source: 'system', startMs: 5000, endMs: 6000, text: 'S2' }]) });
+  const server = start(t, context.link);
+  assert.deepEqual(data(await server.call('get_transcript', { meeting_id: ID.standup })).lines.map(line => line.text), ['S1', 'M1', 'S2', 'M2']);
 });
 
 test('get_screens returns screen events with evidence IDs and no frame paths', async t => {
@@ -724,6 +758,23 @@ test('a retry with the same client request ID returns the same proposal and writ
   const modern = await server.request('tools/call', { name: 'propose_context', arguments: contextArgs() },
     { ...MODERN, 'io.modelcontextprotocol/clientInfo': { name: 'codex-mcp-client', version: '0.164.0' } });
   assert.equal(data(modern.result).proposalId, proposalId('codex-mcp-client', 'req-1'));
+});
+
+test('two servers racing with one client request ID and different content: one is queued, the other is told, never both', async t => {
+  const context = fixture(t);
+  for (let round = 0; round < 5; round++) {
+    const servers = [start(t, context.link), start(t, context.link)];
+    for (const server of servers) await server.request('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'racer', version: '1' } });
+    const request = `race-${round}`;
+    const results = await Promise.all(servers.map((server, i) => server.call('propose_context', contextArgs({ client_request_id: request, brief_markdown: `Writer ${i}` }))));
+    const won = results.filter(r => !r.isError), lost = results.filter(r => r.isError);
+    assert.equal(won.length, 1, `round ${round}: exactly one call reports it was queued`);
+    assert.match(text(lost[0]), /already used for a different proposal/);
+    const { id, payload } = JSON.parse(fs.readFileSync(path.join(context.root, 'agent-inbox', 'pending', `${data(won[0]).proposalId}.json`), 'utf8'));
+    assert.equal(id, data(won[0]).proposalId);
+    assert.equal(payload.brief, `Writer ${results.indexOf(won[0])}`, 'the queued file holds the winner\'s content');
+    for (const server of servers) server.child.kill();
+  }
 });
 
 test('proposal arguments are checked before anything is written', async t => {

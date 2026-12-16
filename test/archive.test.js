@@ -234,3 +234,33 @@ test('the meeting list reuses unchanged manifests and still shows new segments a
   assert.equal((await list()).segments.length, 6);
   assert.equal(JSON.parse((await request(port, `/api/meetings/${m.id}`, { headers })).body).manifest.segments.length, 6);
 });
+test('start runs whileStarting once the recorder is launched, before it reports recording, and passes agentRead to the new meeting', async t => {
+  const {root,store,manifest:old}=fixture(t), binary=path.join(root,'fake-recorder'); old.status='failed'; store.save(old);
+  // A recorder that reports "recording" after a moment, as archivecap does, and then waits to be stopped.
+  fs.writeFileSync(binary,`#!/bin/sh\nsleep 0.3\nprintf '{"pid":%s,"state":"recording","updatedAt":"%s"}' $$ "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$3/capture-status.json"\nsleep 5\n`,{mode:0o755});
+  const sessions=new SessionManager(store,defaults,binary), seen=[];
+  sessions.permissions=async()=>({screenRecording:'granted',microphone:'granted'});
+  sessions.sources=async()=>({windows:[{id:8,title:'Test',app:'Test'}],microphones:[]});
+  sessions.previews.set('p',{windowID:8,expires:Date.now()+10000});
+  store.beforeManifest=(directory,options)=>seen.push(['beforeManifest',options.agentRead]);
+  const meeting=await sessions.start({previewID:'p',windowID:8,confirmed:true,microphone:false,systemAudio:false,fps:15,agentRead:false},
+    {whileStarting:id=>seen.push(['whileStarting',id,store.status(id)?.state||null])});
+  t.after(()=>{ try { process.kill(store.status(meeting.id).pid,'SIGTERM'); } catch {} });
+  assert.deepEqual(seen,[['beforeManifest',false],['whileStarting',meeting.id,null]]);
+  assert.equal(meeting.status==='recording'||store.status(meeting.id).state==='recording',true);
+});
+test('an audio segment lists the spans its samples cover: a gap inside the segment is not recorded time', t => {
+  const {store,manifest:m}=fixture(t), raw=store.raw(m.id);
+  atomicWrite(path.join(raw,'timeline.json'),JSON.stringify({originPTS:{seconds:100}}));
+  // Ten seconds from first to last sample, with five seconds of system audio missing in the middle.
+  atomicWrite(path.join(raw,'system-000001.json'),JSON.stringify({kind:'system',file:'system-000001.wav',index:'system-000001.pts.jsonl',status:'complete',startPTS:{seconds:100},endPTS:{seconds:110},sampleRate:48000,frames:240000}));
+  fs.writeFileSync(path.join(raw,'system-000001.wav'),'audio');
+  fs.writeFileSync(path.join(raw,'system-000001.pts.jsonl'),[{frameOffset:0,frames:48000,pts:{seconds:100}},{frameOffset:48000,frames:48000,pts:{seconds:101}},
+    {frameOffset:96000,frames:96000,pts:{seconds:107}},{frameOffset:192000,frames:48000,pts:{seconds:109}}].map(r=>JSON.stringify(r)).join('\n')+'\n');
+  m.status='recorded'; store.save(m);
+  const segment=store.refresh(m.id).segments.find(s=>s.kind==='system');
+  assert.deepEqual(segment.audioSpans,[[100,102],[107,110]],'two spans, five seconds apart');
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(store.dir(m.id),'manifest.json'),'utf8')).segments[0].audioSpans,[[100,102],[107,110]],'kept in the manifest agents read');
+  fs.writeFileSync(path.join(raw,'system-000001.pts.jsonl'),'');
+  assert.equal(store.refresh(m.id).segments[0].audioSpans,undefined,'without a readable index the spans are unknown');
+});

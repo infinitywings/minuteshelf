@@ -2,10 +2,9 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { spawn, spawnSync } = require('node:child_process');
-const { atomicWrite, readJSON, jsonLines, isLive } = require('./archive-store');
+const { atomicWrite, readJSON, jsonLines, isLive, audioSpans, JITTER_SECONDS } = require('./archive-store');
 const { relativeFile } = require('./meeting-artifacts');
 const fail = (message, statusCode = 400) => Object.assign(new Error(message), { statusCode });
-const JITTER_SECONDS = 0.002;
 // The worker stops itself after 2 minutes without progress; this is the
 // server's backstop for a worker that cannot (a hung process, an old build).
 const STALL_MS = 5 * 60 * 1000, KILL_GRACE_MS = 5000;
@@ -18,25 +17,6 @@ function prune(directory) {
   }
 }
 
-// Map sample spans to PTS. Coalesce only if accumulated drift stays below 2ms;
-// pauses/discontinuities create new spans, never disappear by concatenation.
-function audioSpans(segment, records, origin) {
-  if (!(segment.sampleRate > 0) || !Number.isSafeInteger(segment.frames) || segment.frames < 1) throw fail('Audio format or frame count is missing.');
-  if (!records.length) throw fail(`Audio is missing its PTS index: ${segment.file}`);
-  const spans = []; let previousFrame = 0;
-  for (const record of records) {
-    if (!Number.isFinite(record.pts?.seconds) || !Number.isSafeInteger(record.frameOffset) || !Number.isSafeInteger(record.frames)
-      || record.frames < 1 || record.frameOffset !== previousFrame || record.frameOffset + record.frames > segment.frames) throw fail(`The audio PTS index is not contiguous: ${segment.file}`);
-    const start = record.pts.seconds - origin;
-    if (start < -JITTER_SECONDS) throw fail('Audio PTS precedes the session origin.');
-    const last = spans.at(-1), prediction = last && last.startSeconds + last.frames / segment.sampleRate;
-    if (last && Math.abs(start - prediction) <= JITTER_SECONDS) last.frames += record.frames;
-    else spans.push({ startSeconds: Math.max(0, start), frameOffset: record.frameOffset, frames: record.frames });
-    previousFrame = record.frameOffset + record.frames;
-  }
-  if (previousFrame !== segment.frames) throw fail(`The audio PTS index does not cover the complete file: ${segment.file}`);
-  return spans;
-}
 function exportPlan(archives, id, { audioSources = ['system', 'microphone'] } = {}) {
   const manifest = archives.refresh(id);
   if (isLive(archives.status(id)) || ['starting', 'recording', 'paused', 'finalizing'].includes(manifest.status)) throw fail('Stop and save the recording before exporting.', 409);

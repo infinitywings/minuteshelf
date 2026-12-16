@@ -161,10 +161,10 @@ test('the context pack glossary reaches the Neural Engine transcriber as ordered
   const pack = path.join(f.store.dir(f.meeting.id), 'context', 'pack.json'); fs.mkdirSync(path.dirname(pack), { recursive: true });
   const write = glossary => fs.writeFileSync(pack, JSON.stringify({ schemaVersion: 1, glossary, brief: 'Never sent to the transcriber.', sources: [], origin: { by: 'operator', agent: null, proposalId: null, upcomingId: null }, updatedAt: '2026-12-05T00:00:00Z' }));
   write([{ term: 'Kalman filter', aliases: ['common filter'], kind: 'term', weight: 2 }, { term: 'PyTorch', aliases: ['gecko'], kind: 'acronym', weight: 5 },
-    { term: 'Lyapunov', aliases: [], kind: 'person', weight: 2 }, { term: 'line\nbreak', aliases: [], kind: 'term', weight: 5 }]);
+    { term: 'Lyapunov', aliases: [], kind: 'person', weight: 2 }]);
   const first = start(f); await idle(f.manager);
   assert.equal(f.manager.result(f.meeting.id, first.id).job.status, 'ready');
-  assert.deepEqual(seen, [['PyTorch', 'Kalman filter', 'Lyapunov']], 'terms only, highest weight first, ties in list order, invalid terms dropped');
+  assert.deepEqual(seen, [['PyTorch', 'Kalman filter', 'Lyapunov']], 'terms only, highest weight first, ties in list order');
   const inputs = JSON.parse(fs.readFileSync(path.join(f.store.dir(f.meeting.id), 'outputs', first.id, 'inputs.json'), 'utf8'));
   assert.deepEqual(inputs.glossary, ['PyTorch', 'Kalman filter', 'Lyapunov'], 'the run records which terms were sent');
   write([{ term: 'PyTorch', aliases: [], kind: 'acronym', weight: 5 }]);
@@ -173,8 +173,95 @@ test('the context pack glossary reaches the Neural Engine transcriber as ordered
   assert.notEqual(second.fingerprint, first.fingerprint); assert.deepEqual(seen[1], ['PyTorch']);
   fs.rmSync(pack); const third = start(f); await idle(f.manager);
   assert.deepEqual(seen[2], []); assert.equal('glossary' in JSON.parse(fs.readFileSync(path.join(f.store.dir(f.meeting.id), 'outputs', third.id, 'inputs.json'), 'utf8')), false, 'no pack, no glossary field');
+  // A pack the Files tab reports as invalid is not used in part: one invalid term, and no term reaches the transcriber.
+  write([{ term: 'PyTorch', aliases: [], kind: 'acronym', weight: 5 }, { term: 'line\nbreak', aliases: [], kind: 'term', weight: 5 }]);
+  assert.equal(f.manager.pack(f.meeting.id).error, 'The context pack file is invalid: glossary[1].term must be one line without control characters.');
+  const invalid = start(f); await idle(f.manager);
+  assert.deepEqual(seen[3], [], 'an invalid pack gives no glossary');
+  assert.ok(f.manager.result(f.meeting.id, invalid.id).job.warnings.some(w => /context pack could not be read.*no glossary was used/.test(w)), 'and the run says so');
   settings.tasks.transcription = { provider: 'local-qwen', model: 'synthetic-stt', endpoint: '', authentication: 'none' }; f.setSettings(settings); write([{ term: 'PyTorch', aliases: [], kind: 'acronym', weight: 5 }]);
-  start(f); await idle(f.manager); assert.deepEqual(seen[3], [], 'other transcribers get no glossary');
+  start(f); await idle(f.manager); assert.deepEqual(seen[4], [], 'other transcribers get no glossary');
+});
+test('a retry survives an upgrade and an equivalent pack rewrite, but not a changed brief', async t => {
+  const packs = require('../server/context-pack');
+  let attempts = 0; const f = fixture(t, { generate: async () => ++attempts % 2 ? { text: 'invalid synthetic model JSON', provider: 'test', model: 'test-model' } : response() });
+  const failed = async () => { const job = start(f); await idle(f.manager); assert.equal(f.manager.jobs(f.meeting.id).find(j => j.id === job.id).status, 'failed'); return job; };
+  // A run started before 0.4.0 had no brief field in its context.
+  const old = await failed(), directory = path.join(f.store.dir(f.meeting.id), 'outputs', old.id);
+  const inputs = JSON.parse(fs.readFileSync(path.join(directory, 'inputs.json'), 'utf8')); delete inputs.context.brief;
+  const job = JSON.parse(fs.readFileSync(path.join(directory, 'job.json'), 'utf8')); job.fingerprint = revision(inputs); fs.writeFileSync(path.join(directory, 'job.json'), JSON.stringify(job));
+  start(f, { retryRunId: old.id }); await idle(f.manager);
+  assert.equal(f.manager.result(f.meeting.id, old.id).job.status, 'ready', 'an upgrade alone does not change what the analysis uses');
+  const input = preferences(); input.uploads.contextDocuments = true; f.setSettings(input);
+  const write = (brief, proposal) => packs.writePack(f.store.dir(f.meeting.id), packs.makePack(packs.parseContent({ brief, sources: [{ title: 'Thread' }] }).value, { by: 'agent', agent: 'codex', proposalId: proposal }));
+  write('Background', 'p-1'); const withBrief = await failed();
+  write('Background', 'p-2'); // The same content again, from a new proposal and at a new time.
+  start(f, { retryRunId: withBrief.id }); await idle(f.manager);
+  assert.equal(f.manager.result(f.meeting.id, withBrief.id).job.status, 'ready', 'an equivalent rewrite keeps the completed stages');
+  write('Background', 'p-3'); const third = await failed();
+  write('Changed background', 'p-4');
+  assert.throws(() => start(f, { retryRunId: third.id }), /changed/, 'a changed brief changes the summary input');
+});
+test('recognition warnings reach the summary and the brief keeps its sources and reaches every summary section', async t => {
+  const packs = require('../server/context-pack');
+  const prompts = []; const f = fixture(t, { generate: async options => { prompts.push(options.prompt); return response(); } });
+  const input = preferences(); input.uploads.contextDocuments = true; f.setSettings(input);
+  const sources = Array.from({ length: 50 }, (_, i) => ({ title: `SOURCE-${i}`, url: `https://example.com/${i}` }));
+  packs.writePack(f.store.dir(f.meeting.id), packs.makePack(packs.parseContent({ brief: 'BRIEF-START ' + 'b'.repeat(59000) + ' BRIEF-END', sources }).value, { by: 'agent', agent: 'codex' }));
+  await f.artifacts.importDocument(f.meeting.id, 'big.txt', Readable.from([Buffer.from('d'.repeat(400000))]), 400000);
+  const lines = Array.from({ length: 60 }, (_, i) => ({ source: 'system', startMs: i * 100, endMs: i * 100 + 90, text: `line ${i} ${'w'.repeat(900)}`,
+    ...(i === 3 ? { reviewRequired: true, reviewReason: 'Recognition reached its length limit; the text may be truncated or repeated.' } : {}) }));
+  const job = start(f, { transcript: JSON.stringify(lines) }); await idle(f.manager);
+  const result = f.manager.result(f.meeting.id, job.id), background = result.evidence.find(e => e.provenance?.contextPack);
+  assert.match(background.text, /BRIEF-START b+ BRIEF-END/, 'the whole brief, though documents fill the rest of the budget');
+  for (const source of sources) assert.ok(background.text.includes(source.title) && background.text.includes(source.url), `${source.title} is kept`);
+  const transcriptPrompts = prompts.filter(p => /line \d+ w/.test(p));
+  assert.ok(transcriptPrompts.length >= 3, 'a long transcript takes several summary sections');
+  for (const prompt of transcriptPrompts) assert.match(prompt, new RegExp(`"id":"${background.id}"[^}]*BRIEF-START`), 'every section sees the prepared background under its evidence ID');
+  assert.match(prompts.find(p => /line 3 w/.test(p)), /"review":"Recognition reached its length limit/, 'a flagged line carries its warning to the summary');
+  assert.match(prompts[0], /needs review/i, 'the summary is told how to treat flagged lines');
+});
+test('a two-source transcript is in meeting-time order, and its line IDs follow that order', async t => {
+  // The Neural Engine helper plans each source on its own and flushes them by source name: all microphone windows can
+  // arrive before earlier system-audio windows.
+  const arrival = [{ source: 'microphone', startMs: 3000, endMs: 4000, text: 'M1' }, { source: 'microphone', startMs: 7000, endMs: 8000, text: 'M2' },
+    { source: 'system', startMs: 1000, endMs: 2000, text: 'S1' }, { source: 'system', startMs: 5000, endMs: 6000, text: 'S2' }, { source: 'system', startMs: 7000, endMs: 7500, text: 'S3' }];
+  const f = fixture(t, { prepareMedia: async () => ({ audio: [{ path: 'audio.wav', source: 'system' }], frames: [], uncertainties: [] }),
+    transcribeLocal: async () => ({ segments: arrival, uncertainties: [] }) });
+  const settings = preferences(); settings.tasks.transcription = { provider: 'local-qwen', model: 'synthetic-stt', endpoint: '', authentication: 'none' }; f.setSettings(settings);
+  const job = start(f); await idle(f.manager);
+  const lines = f.manager.result(f.meeting.id, job.id).transcript;
+  assert.deepEqual(lines.map(l => l.text), ['S1', 'M1', 'S2', 'S3', 'M2'], 'ordered by start, then end');
+  assert.deepEqual(lines.map(l => l.id), ['t000001', 't000002', 't000003', 't000004', 't000005']);
+  const file = fs.readFileSync(path.join(f.store.dir(f.meeting.id), 'outputs', job.id, 'transcript.jsonl'), 'utf8').trim().split('\n').map(JSON.parse);
+  assert.deepEqual(file.map(l => l.text), ['S1', 'M1', 'S2', 'S3', 'M2'], 'the transcript file agents read has the same order');
+});
+test('a long pasted transcript reaches the transcript whole, in bounded lines, through the app route', async t => {
+  const { createRecorderServer } = require('../server/index');
+  const f = fixture(t), runtime = createRecorderServer({ dataDir: f.root, store: f.store, artifacts: f.artifacts, analysis: f.manager, config: defaults, token: 'import-test' });
+  await new Promise(resolve => runtime.server.listen(0, '127.0.0.1', resolve)); t.after(() => runtime.server.close());
+  const post = (route, value) => fetch(`http://127.0.0.1:${runtime.server.address().port}/api/meetings/${f.meeting.id}/${route}`,
+    { method: 'POST', headers: { Authorization: 'Bearer import-test', 'Content-Type': 'application/json' }, body: JSON.stringify(value) });
+  // 800,000 characters, the field's own limit: Chinese lines, 2.4 MB as UTF-8.
+  const line = '我们讨论了预算审批流程和下周的发布计划。'.repeat(5) + '\n', pasted = line.repeat(Math.floor(800000 / line.length)) + '结束'.repeat((800000 % line.length) / 2);
+  assert.equal(pasted.length, 800000);
+  const { settingsRevision, limits } = await (await post('analysis-preview', {})).json();
+  assert.deepEqual(limits, { transcriptCharacters: 800000, segmentCharacters: 16000, requestBytes: 4 * 1024 * 1024 }, 'the page shows the limits the server applies');
+  const started = await post('analysis', { settingsRevision, transcript: pasted });
+  assert.equal(started.status, 202, await started.clone().text());
+  await idle(f.manager);
+  const lines = f.manager.result(f.meeting.id, (await started.json()).id).transcript;
+  assert.equal(lines.map(l => l.text).join(''), pasted, 'nothing is dropped');
+  assert.ok(lines.length >= 50 && lines.every(l => l.text.length <= 16000 && l.timingAccuracy === 'whole-meeting-import' && l.startMs === 0 && l.endMs === 10000));
+  assert.ok(lines.slice(0, -1).every(l => l.text.endsWith('\n')), 'lines are cut after a line break');
+  const tooLong = await post('analysis', { settingsRevision, transcript: pasted + 'x' });
+  assert.equal(tooLong.status, 400); assert.match((await tooLong.json()).error, /800,000 characters/);
+});
+test('a structured transcript line longer than 16,000 characters is refused, not cut', () => {
+  assert.throws(() => transcriptSegments(JSON.stringify([{ text: 'x'.repeat(16001), startMs: 0, endMs: 1000 }]), 10000), /line 1 is longer than 16,000 characters/);
+  assert.equal(transcriptSegments(JSON.stringify([{ text: 'x'.repeat(16000), startMs: 0, endMs: 1000 }]), 10000)[0].text.length, 16000);
+  const unbroken = transcriptSegments('y'.repeat(40000), 10000);
+  assert.deepEqual(unbroken.map(l => l.text.length), [16000, 16000, 8000], 'text without line breaks is cut at the bound');
 });
 test('changed transcript refuses checkpoint reuse instead of mixing evidence runs', async t => {
   const f = fixture(t); const job = start(f); await idle(f.manager);

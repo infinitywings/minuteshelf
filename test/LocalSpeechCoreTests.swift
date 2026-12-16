@@ -101,6 +101,72 @@ import Foundation
             let windows = planner.append(index: 0, chunk: first, samples: aSpeech) + planner.append(index: 1, chunk: second, samples: bSpeech) + planner.finish()
             try check(windows.count == expected, "a \(gap) ms gap gives \(expected) window(s)")
         }
+
+        // Continuity follows the mapped clock, not the nominal duration. The media step joins spans up to 2 ms apart into one
+        // chunk, so three joins can move a chunk's last sample 3.8 ms from start + samples / 16 kHz.
+        func drifting(_ index: Int, startMs: Double, step: Double) -> SpeechChunk {
+            SpeechChunk(path: "audio/microphone-\(index).wav", source: "microphone", startMs: startMs, endMs: startMs + 6000,
+                        timeline: (0..<3).map { SpeechTimeMap(derivedStartFrame: $0 * 32000, frames: 32000, sessionStartMs: startMs + Double($0) * (2000 + step)) })
+        }
+        for (step, nextStartMs, expected, what) in [(1.9, 6003.8, 1, "continuous audio after a late-drifting chunk stays one stream"),
+                                                    (-1.9, 6000.5, 2, "a 4.3 ms gap after an early-drifting chunk ends the stream")] {
+            var planner = SpeechWindowPlanner()
+            aSpeech = speech(6); bSpeech = speech(6)
+            let first = drifting(0, startMs: 0, step: step), second = microphone(1, startMs: nextStartMs, frames: bSpeech.count)
+            let windows = planner.append(index: 0, chunk: first, samples: aSpeech) + planner.append(index: 1, chunk: second, samples: bSpeech) + planner.finish()
+            try check(windows.count == expected, "\(what): \(windows.count) window(s)")
+            if expected == 2 { try check(abs(windows[0].endMs - 5996.2) < 0.001, "the stream ends at the chunk's last mapped sample, not its nominal end: \(windows[0].endMs)") }
+        }
+        let late = drifting(0, startMs: 0, step: 1.9)
+        try check(abs(late.sessionMs(frame: 96000) - 6003.8) < 0.001, "the end of a late-drifting chunk keeps its mapped time instead of the nominal 6000 ms")
+    }
+
+    /// A decode that produces `tokens` then ends, as the engine's does: it fails at token index `failAt`, and stops at `limit`.
+    struct Scripted: SpeechDecoding {
+        let tokens: [Int]; var limit = 100; var failAt: Int? = nil; var error: Error = SpeechFailure("synthetic Core ML failure")
+        var generated: [Int] = [], hitLimit = false
+        mutating func advance() throws -> Bool {
+            guard generated.count < tokens.count, !hitLimit else { return false }
+            if generated.count == failAt { throw error }
+            generated.append(tokens[generated.count])
+            if generated.count >= limit { hitLimit = true; return false }
+            return true
+        }
+    }
+    /// The production decision between the plain decode and the glossary decode, on scripted decoders.
+    static func twoDecoders(terms: [String]) throws {
+        let english = [SpeechHeaderRule.languageToken, SpeechHeaderRule.english, SpeechHeaderRule.asrText]
+        let chinese = [SpeechHeaderRule.languageToken, SpeechHeaderRule.chinese, SpeechHeaderRule.asrText]
+        let words: [Int: String] = [1: "plain", 2: "words", 3: "with", 4: "PyTorch"]
+        func text(_ d: Scripted) -> String { d.generated.compactMap { words[$0] }.joined(separator: " ") }
+        var started = 0
+        func run(plain: Scripted, biased: Scripted, glossary: Bool = true) throws -> (decoding: Scripted, outcome: SpeechGlossaryOutcome?) {
+            started = 0
+            return try SpeechGlossary.decode(plain: plain, glossary: glossary, biased: { started += 1; return biased }, text: text, terms: terms)
+        }
+        let plain = Scripted(tokens: english + [1, 2])
+
+        var result = try run(plain: plain, biased: Scripted(tokens: english + [3, 4]))
+        try check(result.outcome == .kept && result.decoding.generated == english + [3, 4], "English speech keeps a complete glossary decode")
+        result = try run(plain: Scripted(tokens: chinese + [1, 2]), biased: Scripted(tokens: english + [3, 4]))
+        try check(result.outcome == nil && started == 0 && result.decoding.generated == chinese + [1, 2], "Chinese speech never starts the glossary decode")
+        result = try run(plain: plain, biased: Scripted(tokens: english + [3, 4]), glossary: false)
+        try check(result.outcome == nil && started == 0 && result.decoding.generated == english + [1, 2], "without a glossary only the plain decode runs")
+        result = try run(plain: plain, biased: Scripted(tokens: english))
+        try check(result.outcome == .rejected && result.decoding.generated == english + [1, 2], "an empty glossary decode leaves the whole plain decode")
+        result = try run(plain: plain, biased: Scripted(tokens: english + [3, 4, 3, 4], limit: 5))
+        try check(result.outcome == .rejected && result.decoding.generated == english + [1, 2], "a glossary decode cut by its token limit leaves the plain decode")
+        result = try run(plain: plain, biased: Scripted(tokens: english + [3, 4], failAt: 4))
+        try check(result.outcome == .failed && result.decoding.generated == english + [1, 2], "a failing glossary decode leaves the whole plain decode")
+        result = try run(plain: plain, biased: Scripted(tokens: english + [3, 4], failAt: 0))
+        try check(result.outcome == .failed && result.decoding.generated == english + [1, 2], "a glossary decode that fails at once leaves the plain decode")
+        var failedToStart = false
+        let none = try SpeechGlossary.decode(plain: plain, glossary: true, biased: { () throws -> Scripted in failedToStart = true; throw SpeechFailure("no prefill") }, text: text, terms: terms)
+        try check(failedToStart && none.outcome == .failed && none.decoding.generated == english + [1, 2], "a glossary prompt that cannot be prefilled leaves the plain decode")
+        try rejects("a stop request inside the glossary decode ends the window") {
+            _ = try run(plain: plain, biased: Scripted(tokens: english + [3, 4], failAt: 3, error: SpeechStopped()))
+        }
+        try rejects("a failing plain decode fails the window") { _ = try run(plain: Scripted(tokens: english + [1, 2], failAt: 3), biased: Scripted(tokens: english)) }
     }
 
     static func main() {
@@ -169,7 +235,7 @@ import Foundation
                                  timeline: [SpeechTimeMap(derivedStartFrame: 0, frames: 160000, sessionStartMs: 1000), SpeechTimeMap(derivedStartFrame: 160000, frames: 160008, sessionStartMs: 11000.5)])
         try check(mapped.sessionMs(frame: 16000) == 2000, "frames map from the first entry")
         try check(mapped.sessionMs(frame: 160000) == 11000.5 && mapped.sessionMs(frame: 176000) == 12000.5, "a later entry carries its own offset")
-        try check(mapped.sessionMs(frame: 10_000_000) == 21000.5, "times never pass the chunk end")
+        try check(mapped.sessionMs(frame: 10_000_000) == 21001, "times never pass the chunk's last mapped sample (11000.5 ms + 160008 frames)")
         let plain = SpeechChunk(path: "a.wav", source: "microphone", startMs: 5000, endMs: 35000, timeline: nil)
         var single = SpeechWindowPlanner()
         let windows = single.append(index: 2, chunk: plain, samples: quiet) + single.finish()
@@ -227,12 +293,16 @@ import Foundation
         try check(SpeechGlossary.tries(plainHeader: english) && !SpeechGlossary.tries(plainHeader: chinese) && !SpeechGlossary.tries(plainHeader: [SpeechHeaderRule.languageToken, SpeechHeaderRule.none]),
                   "the glossary is tried only where the model hears English without it")
         let terms = ["PyTorch", "LoRA", "A*", "Kubernetes"]
-        try check(SpeechGlossary.keeps(generated: english + [151704, 5], text: "selected by LoRA and PyTorch.", terms: terms), "an English decode that uses the terms is kept")
-        try check(!SpeechGlossary.keeps(generated: chinese + [151704, 5], text: "公式", terms: terms), "a decode that switched language is not kept")
-        try check(!SpeechGlossary.keeps(generated: [SpeechHeaderRule.languageToken, SpeechHeaderRule.none, 151704], text: "", terms: terms), "a decode that hears no speech is not kept")
+        try check(SpeechGlossary.keeps(generated: english + [151704, 5], text: "selected by LoRA and PyTorch.", hitLimit: false, terms: terms), "an English decode that uses the terms is kept")
+        try check(!SpeechGlossary.keeps(generated: chinese + [151704, 5], text: "公式", hitLimit: false, terms: terms), "a decode that switched language is not kept")
+        try check(!SpeechGlossary.keeps(generated: [SpeechHeaderRule.languageToken, SpeechHeaderRule.none, 151704], text: "", hitLimit: false, terms: terms), "a decode that hears no speech is not kept")
         try check(SpeechGlossary.recites("PyTorch, LoRA, a*, and more", terms: terms) && SpeechGlossary.recites("Kubernetes、PyTorch、LoRA。", terms: terms), "three glossary terms in a row are a recital")
         try check(!SpeechGlossary.recites("PyTorch, LoRA, and Kubernetes", terms: terms) && !SpeechGlossary.recites("PyTorch and LoRA and Kubernetes", terms: terms), "terms inside speech are not a recital")
-        try check(!SpeechGlossary.keeps(generated: english + [151704, 5], text: "PyTorch, LoRA, Kubernetes, A*", terms: terms), "a recital is not kept")
+        try check(!SpeechGlossary.keeps(generated: english + [151704, 5], text: "PyTorch, LoRA, Kubernetes, A*", hitLimit: false, terms: terms), "a recital is not kept")
+        try check(!SpeechGlossary.keeps(generated: english + [151704], text: "", hitLimit: false, terms: terms), "an English header, the marker and no text is not kept")
+        try check(!SpeechGlossary.keeps(generated: english + [5, 6], text: "words", hitLimit: false, terms: terms), "a decode without the text marker is not kept")
+        try check(!SpeechGlossary.keeps(generated: english + [151704, 5, 6], text: "cut off", hitLimit: true, terms: terms), "a decode that reached its token limit is not kept")
+        try twoDecoders(terms: terms)
 
         // Request validation.
         func request(_ provider: String, path: String = "media/x/audio/system-000000.wav", attempt: String? = "0f-1") throws -> SpeechRequest {

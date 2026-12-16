@@ -12,12 +12,13 @@ const { load } = require('./archive-config');
 const { ProjectStore } = require('./project-store');
 const { MeetingArtifacts } = require('./meeting-artifacts');
 const { MediaExports } = require('./media-export');
-const { AnalysisManager } = require('./analysis-manager');
+const { AnalysisManager, MAX_START_BYTES } = require('./analysis-manager');
 const { MeetingLifecycle } = require('./meeting-lifecycle');
 const { AgentAccess } = require('./agent-access');
 const { UpcomingStore } = require('./upcoming');
 const { AgentInbox } = require('./agent-inbox');
 const packs = require('./context-pack');
+const { readJSON, atomicWrite } = require('./archive-store');
 
 function safeEqual(a, b) {
   if (typeof a !== 'string' || typeof b !== 'string') return false;
@@ -28,11 +29,12 @@ function json(res, code, body) {
   res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
   res.end(JSON.stringify(body));
 }
-async function body(req) {
+// A request body: 1 MB, or `limit` bytes for a route that carries a pasted transcript.
+async function body(req, limit = 1024 * 1024) {
   let size = 0; const chunks = [];
   for await (const chunk of req) {
     size += chunk.length;
-    if (size > 1024 * 1024) throw Object.assign(new Error('Request too large'), { statusCode: 413 });
+    if (size > limit) throw Object.assign(new Error('Request too large'), { statusCode: 413 });
     chunks.push(chunk);
   }
   try { return JSON.parse(Buffer.concat(chunks).toString() || '{}'); }
@@ -70,22 +72,35 @@ function createRecorderServer(options = {}) {
   const analysis = options.analysis || new AnalysisManager({ store, artifacts, dataDirectory: dataDir, exports, dependencies: options.analysisDependencies });
   const lifecycle = new MeetingLifecycle({ store, projects, sessions, analysis, exports });
   const agentAccess = new AgentAccess({ store, lifecycle });
-  store.beforeManifest = directory => agentAccess.applyDefault(directory);
+  store.beforeManifest = (directory, { agentRead } = {}) => agentAccess.applyDefault(directory, ...(typeof agentRead === 'boolean' ? [agentRead] : []));
   const upcoming = new UpcomingStore(dataDir);
   const inbox = new AgentInbox({ dataDir, store, lifecycle, agentAccess, upcoming, projects,
     busy: () => sessions.starting || store.active().length > 0 });
-  // A recording started for an upcoming meeting takes its context pack and project.
-  // Called after the recorder is running: a broken pack must not stop a recording.
+  // A recording started for an upcoming meeting takes its context pack. This runs while the recorder starts, so it
+  // never delays the start, and a broken pack never stops a recording. Returns the outcome and the prepared project.
+  const ATTACHMENT = 'upcoming-attachment.json';
   const attachUpcoming = (upcomingId, meetingId) => {
     try {
       const item = upcoming.get(upcomingId);
       if (item.state !== 'open') throw new Error(`The upcoming meeting is ${item.state}.`);
       const pack = upcoming.pack(upcomingId);
       if (pack) packs.writePack(store.dir(meetingId), { ...pack, origin: { ...pack.origin, upcomingId }, updatedAt: new Date().toISOString() });
-      if (item.projectId) try { projects.assign(meetingId, item.projectId); } catch {} // The project may have been deleted.
-      upcoming.markUsed(upcomingId, meetingId);
-      return { id: upcomingId, attached: true, contextPack: Boolean(pack) };
-    } catch (error) { return { id: upcomingId, attached: false, error: error.message }; }
+      return { outcome: { id: upcomingId, attached: true, contextPack: Boolean(pack) }, projectId: item.projectId };
+    } catch (error) { return { outcome: { id: upcomingId, attached: false, error: error.message }, projectId: null }; }
+  };
+  // Once the recording runs: the upcoming meeting becomes used, and the outcome is kept with the meeting.
+  const finishAttachment = (attachment, meetingId) => {
+    const { outcome } = attachment;
+    if (outcome.attached) try { upcoming.markUsed(outcome.id, meetingId); } catch (error) { outcome.error = `The prepared meeting could not be marked as recorded: ${error.message}`; }
+    const { id: upcomingId, ...rest } = outcome;
+    try { atomicWrite(path.join(store.dir(meetingId), ATTACHMENT), JSON.stringify({ schemaVersion: 1, upcomingId, ...rest, at: new Date().toISOString() }, null, 2)); }
+    catch (error) { console.error(`Meeting ${meetingId}: attachment outcome not saved: ${error.message}`); }
+    return outcome;
+  };
+  const storedAttachment = id => {
+    const value = readJSON(path.join(store.dir(id), ATTACHMENT));
+    return value?.schemaVersion === 1 ? { upcomingId: value.upcomingId, attached: value.attached === true, ...(value.contextPack !== undefined ? { contextPack: value.contextPack } : {}),
+      ...(typeof value.error === 'string' ? { error: value.error } : {}), at: value.at } : null;
   };
   sessions.beforeStart = async () => { exports.cancelForRecording(); await analysis.cancelForRecording(); };
   const token = options.token || crypto.randomBytes(32).toString('hex');
@@ -141,8 +156,20 @@ function createRecorderServer(options = {}) {
           // Recheck after reading the body: a desktop quit can begin while a
           // slow request is arriving. Never spawn a recorder after shutdown.
           if (server.shuttingDown) return json(res, 503, { error: 'The app is quitting. Reopen it before starting a recording.' });
-          const meeting = await sessions.start(input);
-          return json(res, 201, input.upcomingId === undefined || input.upcomingId === null ? meeting : { ...meeting, upcoming: attachUpcoming(input.upcomingId, meeting.id) });
+          // projectId is the final choice: a project, null for none, or absent to take the prepared meeting's.
+          const chooses = Object.hasOwn(input, 'projectId');
+          if (chooses && input.projectId !== null && !(typeof input.projectId === 'string' && /^[a-f0-9-]{36}$/.test(input.projectId))) return json(res, 400, { error: 'Invalid project.' });
+          if (input.agentRead !== undefined && typeof input.agentRead !== 'boolean') return json(res, 400, { error: 'Send agentRead as true or false.' });
+          const prepared = input.upcomingId === undefined || input.upcomingId === null ? null : input.upcomingId;
+          let attachment = null;
+          const meeting = await sessions.start(input, { whileStarting: id => { if (prepared !== null) attachment = attachUpcoming(prepared, id); } });
+          if (prepared !== null) attachment ||= attachUpcoming(prepared, meeting.id); // A session manager without the startup hook.
+          const projectId = chooses ? input.projectId : attachment?.projectId || null;
+          let projectError;
+          if (projectId) try { projects.assign(meeting.id, projectId); } catch (error) { projectError = `The project could not be assigned: ${error.message}`; }
+          let assigned = null; try { assigned = projects.assignment(meeting.id); } catch {}
+          return json(res, 201, { ...meeting, projectId: assigned, ...(projectError ? { projectError } : {}), agentAccess: agentAccess.read(meeting.id),
+            ...(attachment ? { upcoming: finishAttachment(attachment, meeting.id) } : {}) });
         }
         if (url.pathname === '/api/meetings' && req.method === 'GET') return json(res, 200, store.list().map(m => {
           if (!m.archiveError) {
@@ -192,20 +219,30 @@ function createRecorderServer(options = {}) {
           }
           if (action === 'rename' && req.method === 'POST') return json(res, 200, lifecycle.rename(id, (await body(req)).title));
           if (action === 'trash' && req.method === 'POST') { await body(req); return json(res, 200, lifecycle.trash(id)); }
-          if (!action && req.method === 'GET') return json(res, 200, { ...store.meeting(id), projectId: projects.assignment(id) });
+          if (!action && req.method === 'GET') return json(res, 200, { ...store.meeting(id), projectId: projects.assignment(id), upcomingAttachment: storedAttachment(id) });
           if (action === 'agent-access' && req.method === 'GET') return json(res, 200, agentAccess.read(id));
           if (action === 'agent-access' && req.method === 'PUT') return json(res, 200, agentAccess.write(id, (await body(req)).read));
           if (action === 'context-pack') {
             const folder = agentAccess.directory(id); store.manifest(id);
             if (req.method === 'GET') return json(res, 200, { pack: packs.readPack(packs.packFile(folder, true)) });
-            if (req.method === 'DELETE') { await body(req); return json(res, 200, { deleted: packs.deletePack(folder) }); }
+            const input = await body(req);
+            let current = null;
+            try { current = packs.readPack(packs.packFile(folder, true)); } catch {} // The operator's edit replaces a damaged pack.
+            // ifUpdatedAt: the updatedAt the page last read (null: no pack). A pack changed since then is not overwritten.
+            if (Object.hasOwn(input, 'ifUpdatedAt')) {
+              if (input.ifUpdatedAt !== null && typeof input.ifUpdatedAt !== 'string') return json(res, 400, { error: 'Send ifUpdatedAt as the pack\'s updatedAt, or null for no pack.' });
+              if ((current?.updatedAt ?? null) !== input.ifUpdatedAt) return json(res, 409, { error: 'The context pack changed since you opened it. Review the current pack, then edit it again.', pack: current });
+            }
+            if (req.method === 'DELETE') return json(res, 200, { deleted: packs.deletePack(folder) });
             if (req.method === 'PUT') {
-              const input = await body(req);
-              let current = null;
-              try { current = packs.readPack(packs.packFile(folder, true)); } catch {} // The operator's edit replaces a damaged pack.
-              const parsed = packs.parseContent({ glossary: input.glossary, brief: input.brief, sources: input.sources === undefined ? current?.sources || [] : input.sources });
+              // Without a brief key, the brief and its sources stay as they are: a glossary edit changes only the glossary.
+              const keepsBrief = !Object.hasOwn(input, 'brief');
+              const parsed = packs.parseContent({ glossary: input.glossary, brief: keepsBrief ? current?.brief : input.brief,
+                sources: input.sources === undefined ? current?.sources || [] : input.sources });
               if (parsed.reasons) return json(res, 400, { error: parsed.reasons[0], reasons: parsed.reasons });
-              return json(res, 200, { pack: packs.writePack(folder, packs.makePack(parsed.value, { by: 'operator', upcomingId: current?.origin.upcomingId || null })) });
+              // The brief keeps its author unless the operator changed its text.
+              const author = parsed.value.brief && parsed.value.brief === current?.brief ? packs.briefAuthor(current) : undefined;
+              return json(res, 200, { pack: packs.writePack(folder, packs.makePack(parsed.value, { by: 'operator', upcomingId: current?.origin.upcomingId || null }, new Date(), author)) });
             }
           }
           if (action === 'playback' && req.method === 'GET') return json(res, 200, exports.playback(id));
@@ -222,7 +259,7 @@ function createRecorderServer(options = {}) {
           }
           if (action === 'analysis' && req.method === 'GET') return json(res, 200, file ? analysis.result(id, file) : analysis.state(id));
           if (action === 'analysis-preview' && req.method === 'POST') return json(res, 200, analysis.preview(id, await body(req)));
-          if (action === 'analysis' && req.method === 'POST') { if (server.shuttingDown) return json(res, 503, { error: 'The app is quitting.' }); return json(res, 202, analysis.start(id, await body(req))); }
+          if (action === 'analysis' && req.method === 'POST') { if (server.shuttingDown) return json(res, 503, { error: 'The app is quitting.' }); return json(res, 202, analysis.start(id, await body(req, MAX_START_BYTES))); }
           if (action === 'analysis-pause' && req.method === 'POST') return json(res, 200, await analysis.cancel(id, (await body(req)).runId));
           if (action === 'project' && req.method === 'PUT') return json(res, 200, projects.assign(id, (await body(req)).projectId));
           if (action === 'analysis-context' && req.method === 'GET') {
