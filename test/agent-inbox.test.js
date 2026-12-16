@@ -211,6 +211,35 @@ test('an operator-edited pack is never replaced by an agent proposal', async t =
   assert.deepEqual(f.meetingPack(f.meeting.id).glossary.map(e => e.term), ['MinuteShelf']);
 });
 
+test('an operator write with ifUpdatedAt is refused when the pack changed since the page read it; a glossary-only edit keeps the brief', async t => {
+  const f = fixture(t), request = await listen(t, f), route = `/api/meetings/${f.meeting.id}/context-pack`;
+  const created = await request('PUT', route, { glossary: [{ term: 'First' }], ifUpdatedAt: null });
+  assert.equal(created.status, 200, 'null: written only where there was no pack');
+  assert.equal((await request('PUT', route, { glossary: [{ term: 'Again' }], ifUpdatedAt: null })).status, 409);
+  // An agent replaces the pack while the operator edits the glossary.
+  const read = created.body.pack.updatedAt;
+  await new Promise(resolve => setTimeout(resolve, 5));
+  const agent = f.submit('context', { target: { meetingId: f.meeting.id }, glossary: GLOSSARY, brief: 'AGENT-BRIEF', sources: [{ title: 'Agent source' }] });
+  f.inbox.processPending(); assert.equal(f.receipt(agent).status, 'rejected', 'the operator pack stays');
+  fs.rmSync(packs.packFile(f.store.dir(f.meeting.id), true));
+  const second = f.submit('context', { target: { meetingId: f.meeting.id }, glossary: GLOSSARY, brief: 'AGENT-BRIEF', sources: [{ title: 'Agent source' }] }, { request: 'second' });
+  f.inbox.processPending(); assert.equal(f.receipt(second).status, 'applied');
+  const stale = await request('PUT', route, { glossary: [{ term: 'Stale edit' }], ifUpdatedAt: read });
+  assert.equal(stale.status, 409); assert.match(stale.body.error, /changed/);
+  assert.equal(stale.body.pack.brief, 'AGENT-BRIEF', 'the refusal carries the current pack');
+  assert.equal((await request('DELETE', route, { ifUpdatedAt: read })).status, 409);
+  const current = stale.body.pack.updatedAt;
+  const edited = await request('PUT', route, { glossary: [{ term: 'SINDy' }, { term: 'Koopman' }], ifUpdatedAt: current });
+  assert.equal(edited.status, 200);
+  assert.equal(edited.body.pack.brief, 'AGENT-BRIEF', 'without a brief key the brief is kept');
+  assert.deepEqual(edited.body.pack.sources, [{ title: 'Agent source', url: null, retrievedAt: null }]);
+  assert.equal((await request('PUT', route, { glossary: [{ term: 'x' }], ifUpdatedAt: 42 })).status, 400);
+  assert.equal((await request('DELETE', route, { ifUpdatedAt: edited.body.pack.updatedAt })).body.deleted, true);
+  // Without ifUpdatedAt: as before.
+  assert.equal((await request('PUT', route, { glossary: [{ term: 'Plain' }], brief: 'b' })).status, 200);
+  assert.equal((await request('PUT', route, { glossary: [{ term: 'Plain again' }], brief: 'b' })).status, 200);
+});
+
 test('a crash between apply and receipt, or between receipt and removal, applies once and keeps one receipt', t => {
   const f = fixture(t);
   const up = f.submit('upcoming-meeting', { title: 'Crash test' });

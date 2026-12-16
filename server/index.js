@@ -225,12 +225,20 @@ function createRecorderServer(options = {}) {
           if (action === 'context-pack') {
             const folder = agentAccess.directory(id); store.manifest(id);
             if (req.method === 'GET') return json(res, 200, { pack: packs.readPack(packs.packFile(folder, true)) });
-            if (req.method === 'DELETE') { await body(req); return json(res, 200, { deleted: packs.deletePack(folder) }); }
+            const input = await body(req);
+            let current = null;
+            try { current = packs.readPack(packs.packFile(folder, true)); } catch {} // The operator's edit replaces a damaged pack.
+            // ifUpdatedAt: the updatedAt the page last read (null: no pack). A pack changed since then is not overwritten.
+            if (Object.hasOwn(input, 'ifUpdatedAt')) {
+              if (input.ifUpdatedAt !== null && typeof input.ifUpdatedAt !== 'string') return json(res, 400, { error: 'Send ifUpdatedAt as the pack\'s updatedAt, or null for no pack.' });
+              if ((current?.updatedAt ?? null) !== input.ifUpdatedAt) return json(res, 409, { error: 'The context pack changed since you opened it. Review the current pack, then edit it again.', pack: current });
+            }
+            if (req.method === 'DELETE') return json(res, 200, { deleted: packs.deletePack(folder) });
             if (req.method === 'PUT') {
-              const input = await body(req);
-              let current = null;
-              try { current = packs.readPack(packs.packFile(folder, true)); } catch {} // The operator's edit replaces a damaged pack.
-              const parsed = packs.parseContent({ glossary: input.glossary, brief: input.brief, sources: input.sources === undefined ? current?.sources || [] : input.sources });
+              // Without a brief key, the brief and its sources stay as they are: a glossary edit changes only the glossary.
+              const keepsBrief = !Object.hasOwn(input, 'brief');
+              const parsed = packs.parseContent({ glossary: input.glossary, brief: keepsBrief ? current?.brief : input.brief,
+                sources: input.sources === undefined ? current?.sources || [] : input.sources });
               if (parsed.reasons) return json(res, 400, { error: parsed.reasons[0], reasons: parsed.reasons });
               return json(res, 200, { pack: packs.writePack(folder, packs.makePack(parsed.value, { by: 'operator', upcomingId: current?.origin.upcomingId || null })) });
             }
