@@ -579,6 +579,37 @@ test('the proposal write stays inside the real inbox folder and never follows or
   assert.match(text(result), /proposals waiting/);
 });
 
+test('proposals are refused when agent storage is full, the disk is low, or 200 prepared meetings are open', async t => {
+  const context = fixture(t), server = start(t, context.link), done = path.join(context.root, 'agent-inbox', 'done');
+  const mcp = require('../mcp/minuteshelf-mcp'), { LIMITS } = require('../server/agent-inbox');
+  assert.deepEqual(mcp.LIMITS, LIMITS, 'the MCP server and the app apply the same limits');
+  await server.request('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'claude-code', version: '2.1.296' } });
+  // Receipts count: a quota's worth of them leaves no room.
+  const filler = path.join(done, `p-${'f'.repeat(32)}.json`);
+  fs.writeFileSync(filler, '{}'); fs.truncateSync(filler, LIMITS.quotaBytes - 1000);
+  let result = await server.call('propose_context', contextArgs({ brief_markdown: 'x'.repeat(2000) }));
+  assert.equal(result.isError, true);
+  assert.match(text(result), /storage MinuteShelf allows for agent proposals/);
+  assert.deepEqual(pendingFiles(context.root), []);
+  fs.rmSync(filler);
+  // So do open upcoming meetings, by number.
+  for (let i = 0; i < LIMITS.maxOpenUpcoming; i++) {
+    const id = `u-${String(i).padStart(32, '0')}`;
+    write(path.join(context.root, 'upcoming', id, 'upcoming.json'), { schemaVersion: 1, id, title: 'Open', startsAt: null, projectId: null, participants: [], state: 'open', meetingId: null, createdAt: '2026-12-01T00:00:00.000Z', origin: null });
+  }
+  result = await server.call('propose_upcoming_meeting', { title: 'One too many', client_request_id: 'up-full' });
+  assert.equal(result.isError, true);
+  assert.match(text(result), /200 prepared meetings are open/);
+  assert.equal((await server.call('propose_context', contextArgs())).isError, false, 'context for an existing meeting is still accepted');
+  // Low disk, checked in the same process with a smaller free-space reading.
+  const low = mcp.createContext(context.link, { freeBytes: () => LIMITS.minFreeBytes - 1 });
+  const reply = mcp.handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'propose_context', arguments: contextArgs({ client_request_id: 'low-disk' }),
+    _meta: { ...MODERN, 'io.modelcontextprotocol/clientInfo': { name: 'claude-code', version: '2.1.296' } } } }, low);
+  assert.equal(reply.result.isError, true);
+  assert.match(text(reply.result), /less than 5 GB free/);
+  assert.equal(pendingFiles(context.root).length, 1);
+});
+
 test('list_upcoming shows open upcoming meetings with their context pack, as data', async t => {
   const server = start(t, fixture(t).link);
   const result = await server.call('list_upcoming', {});
@@ -624,6 +655,10 @@ test('end to end: an agent prepares a meeting through MCP, the app applies it, a
   assert.equal(outcome.result.upcomingId, upcoming.upcomingId);
   assert.equal(data(await server.call('get_proposal', { proposal_id: forUpcoming.proposalId })).status, 'applied');
   assert.deepEqual(data(await server.call('get_proposal', { proposal_id: forExisting.proposalId })).result, { upcomingId: null, meetingId: existing.id });
+  // Receipts keep a digest of the payload: a retry is still recognized, and changed content still refused.
+  const repeated = data(await server.call('propose_context', { meeting_id: existing.id, glossary: [{ term: 'Koopman' }], client_request_id: 'prep-existing' }));
+  assert.deepEqual([repeated.proposalId, repeated.status, repeated.repeated], [forExisting.proposalId, 'applied', true]);
+  assert.match(text(await server.call('propose_context', { meeting_id: existing.id, glossary: [{ term: 'Changed' }], client_request_id: 'prep-existing' })), /already used for a different proposal/);
 
   // The existing meeting's pack, through the route and through get_meeting.
   const routed = await http('GET', `/api/meetings/${existing.id}/context-pack`);

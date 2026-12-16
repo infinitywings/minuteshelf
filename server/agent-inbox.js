@@ -17,6 +17,18 @@ const { idForProposal, ID: UPCOMING_ID } = require('./upcoming');
 
 const MAX_BYTES = 256 * 1024;
 const MAX_PENDING = 200;
+// What agents can make the app keep, shared with mcp/minuteshelf-mcp.js (a test
+// compares them). The recorder needs the same volume: at the default 6 Mbit/s it
+// writes about 2.7 GB an hour, warns below 2 GB free and stops below 100 MB.
+// - quotaBytes: proposals waiting, receipts and open upcoming meetings together.
+//   64 MB is about 250 full-size proposals, far beyond preparing a few meetings,
+//   and under two minutes of recording.
+// - minFreeBytes: no proposal is accepted or applied below 5 GB free, so agent
+//   files stop well before the recorder's own 2 GB warning.
+// - maxOpenUpcoming: open upcoming meetings; used and dismissed ones follow the
+//   operator's actions, not an agent's.
+// - maxReceipts: the newest receipts kept; each is under 16 KB.
+const LIMITS = Object.freeze({ quotaBytes: 64 * 1024 * 1024, minFreeBytes: 5 * 1024 ** 3, maxOpenUpcoming: 200, maxReceipts: 2000, maxPending: MAX_PENDING });
 const PER_TICK = 5;
 // Directory entries one tick looks at. The MCP server keeps at most MAX_PENDING
 // proposals there, so this only matters when something else fills the folder.
@@ -58,11 +70,24 @@ function oneLine(value, max, label) {
   return text;
 }
 
+// What a receipt keeps of its proposal: what get_proposal and a retry need, and a
+// digest of the payload instead of the payload (the MCP server compares digests).
+const digest = payload => crypto.createHash('sha256').update(JSON.stringify(payload)).digest('hex');
+function summary(proposal, id) {
+  if (!proposal) return { id };
+  const target = proposal.kind === 'context' && object(proposal.payload.target) ? Object.fromEntries(['meetingId', 'upcomingId']
+    .filter(key => typeof proposal.payload.target[key] === 'string').map(key => [key, proposal.payload.target[key].slice(0, 100)])) : null;
+  return { schemaVersion: 1, id: proposal.id, kind: proposal.kind, clientRequestId: proposal.clientRequestId,
+    agent: { name: proposal.agent.name, version: typeof proposal.agent.version === 'string' ? proposal.agent.version.slice(0, 50) : null },
+    createdAt: proposal.createdAt, ...(target ? { target } : {}), payloadDigest: digest(proposal.payload) };
+}
+
 class AgentInbox {
   // busy: true while a recording starts, runs or is saved. The inbox shares the
   // recorder service's event loop, so it waits until then.
-  constructor({ dataDir, store, lifecycle, agentAccess, upcoming, projects, busy = () => false, log = message => console.error(`Agent inbox: ${message}`) }) {
-    Object.assign(this, { store, lifecycle, agentAccess, upcoming, projects, busy, log });
+  constructor({ dataDir, store, lifecycle, agentAccess, upcoming, projects, busy = () => false,
+    freeBytes = () => { const disk = fs.statfsSync(dataDir); return disk.bavail * disk.bsize; }, log = message => console.error(`Agent inbox: ${message}`) }) {
+    Object.assign(this, { store, lifecycle, agentAccess, upcoming, projects, busy, freeBytes, log });
     this.root = path.join(dataDir, 'agent-inbox');
     this.pending = path.join(this.root, 'pending'); this.done = path.join(this.root, 'done');
     this.timer = null; this.lastPrune = 0;
@@ -94,11 +119,33 @@ class AgentInbox {
     this.ensure();
     const files = this.scanPending();
     files.sort((a, b) => a.mtimeMs - b.mtimeMs || a.id.localeCompare(b.id));
-    const results = [];
+    if (files.length) this.trimReceipts();
+    const results = [], room = files.length ? this.room() : null;
     for (const item of files.slice(0, Math.min(limit, MAX_PENDING))) {
-      try { results.push(this.processOne(item)); } catch (error) { this.log(`${item.id}: ${error.message}`); }
+      try { results.push(this.processOne(item, room)); } catch (error) { this.log(`${item.id}: ${error.message}`); }
     }
     return results;
+  }
+  // Free disk space and what applied proposals already keep (receipts and open
+  // upcoming meetings), measured once per tick. The MCP server counts waiting
+  // proposals too before it creates one; applying one moves its bytes, it does not add them.
+  room() {
+    let free; try { free = this.freeBytes(); } catch { free = 0; } // Unknown counts as full.
+    return { free, ...this.storage() };
+  }
+  storage() {
+    const size = file => { try { const stat = fs.lstatSync(file); return stat.isFile() ? stat.size : 0; } catch { return 0; } };
+    let bytes = 0;
+    for (const name of fs.readdirSync(this.done)) bytes += size(path.join(this.done, name));
+    const open = this.upcoming.openFolders();
+    for (const folder of open) bytes += size(path.join(folder, 'upcoming.json')) + size(path.join(folder, 'pack.json'));
+    return { bytes, openUpcoming: open.length };
+  }
+  // A rejection, when applying this proposal would take space the recorder needs.
+  checkRoom(proposal, room, size) {
+    if (room.free < LIMITS.minFreeBytes) reject('The disk has less than 5 GB free. MinuteShelf keeps that space for recordings, so it does not apply agent proposals now.');
+    if (room.bytes + size > LIMITS.quotaBytes) reject('Agent proposals, receipts and prepared meetings use all the storage MinuteShelf allows for agent proposals (64 MB). The operator can dismiss prepared meetings in MinuteShelf; old receipts expire after 30 days.');
+    if (proposal.kind === 'upcoming-meeting' && room.openUpcoming >= LIMITS.maxOpenUpcoming) reject(`${LIMITS.maxOpenUpcoming} prepared meetings are open. The operator can dismiss ones that are not needed in MinuteShelf.`);
   }
   // At most MAX_SCAN directory entries; stale temporaries are removed on the way.
   scanPending(now = Date.now()) {
@@ -119,7 +166,7 @@ class AgentInbox {
     } finally { directory.closeSync(); }
     return files;
   }
-  processOne({ id, file, stat }) {
+  processOne({ id, file, stat }, room = this.room()) {
     const receiptFile = path.join(this.done, `${id}.json`);
     if (fs.existsSync(receiptFile)) { fs.rmSync(file, { force: true }); return { id, status: 'already-processed' }; }
     let proposal = null, outcome;
@@ -129,12 +176,15 @@ class AgentInbox {
       let value;
       try { value = JSON.parse(this.readRegular(file)); } catch (error) { if (error instanceof Rejection) throw error; reject('The proposal is not valid JSON.'); }
       proposal = parseEnvelope(value, id);
+      this.checkRoom(proposal, room, stat.size);
       outcome = { status: 'applied', reasons: [], result: {}, ...this.apply(proposal) };
+      room.bytes += stat.size;
+      if (proposal.kind === 'upcoming-meeting') room.openUpcoming++;
     } catch (error) {
       if (!(error instanceof Rejection)) throw error; // Unexpected failure: keep the pending file and retry later.
       outcome = { status: 'rejected', reasons: error.reasons, result: {} };
     }
-    const receipt = { ...(proposal || { id }), receipt: { ...outcome, processedAt: new Date().toISOString() } };
+    const receipt = { ...summary(proposal, id), receipt: { ...outcome, reasons: outcome.reasons.slice(0, 20).map(reason => reason.slice(0, 500)), processedAt: new Date().toISOString() } };
     atomicWrite(receiptFile, JSON.stringify(receipt, null, 2) + '\n');
     fs.rmSync(file, { force: true });
     return { id, ...receipt.receipt };
@@ -229,16 +279,25 @@ class AgentInbox {
     if (!access.read) reject(`Agent access is off for the meeting ${id}. The operator controls this in MinuteShelf.`);
     return directory;
   }
-  // Receipts older than 30 days; at most once an hour.
+  // Receipts older than 30 days, and the oldest beyond the newest maxReceipts; at most once an hour.
   prune(now = Date.now()) {
     if (now - this.lastPrune < 3600 * 1000) return 0;
-    this.lastPrune = now; let removed = 0;
-    for (const entry of fs.readdirSync(this.done, { withFileTypes: true })) {
-      if (!entry.isFile() || !/^p-[a-f0-9]{32}\.json$/.test(entry.name)) continue;
-      const file = path.join(this.done, entry.name);
-      try { if (now - fs.lstatSync(file).mtimeMs > KEEP_RECEIPTS_MS) { fs.unlinkSync(file); removed++; } } catch {}
+    this.lastPrune = now;
+    return this.trimReceipts(now - KEEP_RECEIPTS_MS);
+  }
+  // Also before each tick with work, so receipts never pass maxReceipts by more than a tick's worth.
+  trimReceipts(olderThan = -Infinity) {
+    const names = fs.readdirSync(this.done).filter(name => /^p-[a-f0-9]{32}\.json$/.test(name));
+    if (olderThan === -Infinity && names.length <= LIMITS.maxReceipts) return 0;
+    let removed = 0; const kept = [], remove = file => { try { fs.unlinkSync(file); removed++; } catch {} };
+    for (const name of names) {
+      const file = path.join(this.done, name);
+      let stat; try { stat = fs.lstatSync(file); } catch { continue; }
+      if (!stat.isFile()) continue;
+      if (stat.mtimeMs < olderThan) remove(file); else kept.push({ file, mtimeMs: stat.mtimeMs });
     }
+    kept.sort((a, b) => b.mtimeMs - a.mtimeMs).slice(LIMITS.maxReceipts).forEach(({ file }) => remove(file));
     return removed;
   }
 }
-module.exports = { AgentInbox, proposalId, agentOf, MAX_BYTES, MAX_PENDING, PROPOSAL };
+module.exports = { AgentInbox, proposalId, agentOf, digest, MAX_BYTES, MAX_PENDING, LIMITS, PROPOSAL };

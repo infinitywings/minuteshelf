@@ -57,17 +57,23 @@ class UpcomingStore {
     return value;
   }
   save(value) { atomicWrite(path.join(this.directory(value.id), 'upcoming.json'), JSON.stringify(value, null, 2) + '\n'); return value; }
-  // Open meetings, soonest first; those without a time after the timed ones.
-  list() {
+  // The open meetings' values and folders, unordered.
+  open() {
     let entries;
     try { packs.realDirectory(this.root); entries = fs.readdirSync(this.root, { withFileTypes: true }); }
     catch (error) { if (error.code === 'ENOENT') return []; throw error; }
     return entries.filter(entry => entry.isDirectory() && ID.test(entry.name)).flatMap(entry => {
       const value = read(path.join(this.root, entry.name, 'upcoming.json'));
-      if (!value || value.id !== entry.name || value.state !== 'open') return [];
+      return value && value.id === entry.name && value.state === 'open' ? [{ value, folder: path.join(this.root, entry.name) }] : [];
+    });
+  }
+  openFolders() { return this.open().map(item => item.folder); }
+  // Open meetings, soonest first; those without a time after the timed ones.
+  list() {
+    return this.open().map(({ value }) => {
       let pack = null;
       try { pack = this.pack(value.id); } catch (error) { pack = { error: error.message }; }
-      return [{ ...value, pack }];
+      return { ...value, pack };
     }).sort((a, b) => (a.startsAt ? 0 : 1) - (b.startsAt ? 0 : 1) || String(a.startsAt).localeCompare(String(b.startsAt)) || a.createdAt.localeCompare(b.createdAt));
   }
   dismiss(id) {

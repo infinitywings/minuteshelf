@@ -103,8 +103,12 @@ test('the inbox applies an upcoming meeting and context packs, writes receipts a
   assert.deepEqual(fs.readdirSync(f.pending), []);
   assert.deepEqual(f.receipt(up).result, { upcomingId });
   assert.deepEqual(f.receipt(toMeeting).result, { meetingId: f.meeting.id });
+  // A receipt keeps what get_proposal needs and a digest of the payload, not the payload.
   const done = JSON.parse(fs.readFileSync(path.join(f.done, `${toMeeting}.json`), 'utf8'));
-  assert.equal(done.payload.brief, 'Background', 'the receipt keeps the proposal');
+  const submitted = { target: { meetingId: f.meeting.id }, glossary: GLOSSARY, brief: 'Background', sources: [{ title: 'Mail', url: null, retrievedAt: null }] };
+  assert.deepEqual(Object.keys(done).sort(), ['agent', 'clientRequestId', 'createdAt', 'id', 'kind', 'payloadDigest', 'receipt', 'schemaVersion', 'target']);
+  assert.equal(done.payloadDigest, crypto.createHash('sha256').update(JSON.stringify(submitted)).digest('hex'));
+  assert.deepEqual(done.target, { meetingId: f.meeting.id });
 
   const upcoming = f.runtime.upcoming.get(upcomingId);
   assert.deepEqual({ title: upcoming.title, startsAt: upcoming.startsAt, projectId: upcoming.projectId, participants: upcoming.participants, state: upcoming.state, origin: upcoming.origin },
@@ -226,6 +230,44 @@ test('each tick does a bounded amount of small work; old receipts and stale temp
   assert.equal(fs.existsSync(temporary), false, 'a crashed MCP write is removed once stale');
   assert.equal(fs.existsSync(fresh), true, 'a write in progress is left alone');
   assert.equal(fs.readdirSync(f.done).length, 7);
+});
+
+test('agent storage has a quota, receipts stay small, and nothing is applied when the disk is low', t => {
+  const f = fixture(t), { LIMITS } = require('../server/agent-inbox');
+  assert.deepEqual(LIMITS, { quotaBytes: 64 * 1024 * 1024, minFreeBytes: 5 * 1024 ** 3, maxOpenUpcoming: 200, maxReceipts: 2000, maxPending: 200 });
+  // A large brief: the receipt is small, the pack holds the content.
+  const big = f.submit('context', { target: { meetingId: f.meeting.id }, glossary: GLOSSARY, brief: '会'.repeat(60000) });
+  f.inbox.processPending();
+  assert.equal(f.receipt(big).status, 'applied');
+  assert.ok(fs.statSync(path.join(f.done, `${big}.json`)).size < 2048);
+  // Low disk: rejected, nothing written.
+  f.inbox.freeBytes = () => LIMITS.minFreeBytes - 1;
+  const low = f.submit('context', { target: { meetingId: f.meeting.id }, glossary: [{ term: 'Low disk' }] });
+  const lowUpcoming = f.submit('upcoming-meeting', { title: 'Low disk' });
+  f.inbox.processPending();
+  assert.match(f.receipt(low).reasons[0], /less than 5 GB free/);
+  assert.equal(f.receipt(lowUpcoming).status, 'rejected');
+  assert.deepEqual(f.meetingPack(f.meeting.id).glossary.map(e => e.term), ['SINDy', 'Alice Zhang']);
+  assert.equal(fs.existsSync(path.join(f.root, 'upcoming', idForProposal(lowUpcoming))), false);
+  f.inbox.freeBytes = () => 100 * 1024 ** 3;
+  // Over the quota: receipts and open upcoming meetings count; the proposal is rejected.
+  const filler = path.join(f.done, `${proposalId('filler', 'x')}.json`);
+  fs.writeFileSync(filler, '{}'); fs.truncateSync(filler, LIMITS.quotaBytes);
+  const over = f.submit('context', { target: { meetingId: f.meeting.id }, glossary: [{ term: 'Over quota' }] });
+  f.inbox.processPending();
+  assert.match(f.receipt(over).reasons[0], /storage MinuteShelf allows for agent proposals/);
+  fs.rmSync(filler);
+  // At most 200 open upcoming meetings.
+  for (let i = 0; i < LIMITS.maxOpenUpcoming; i++) f.runtime.upcoming.create({ title: `Open ${i}`, startsAt: null, projectId: null, participants: [] }, { by: 'agent', agent: null, proposalId: null });
+  const tooMany = f.submit('upcoming-meeting', { title: 'One too many' });
+  f.inbox.processPending();
+  assert.match(f.receipt(tooMany).reasons[0], /200 prepared meetings are open/);
+  // Receipts: the newest 2000 are kept.
+  const now = Date.now() / 1000;
+  for (let i = 0; i < LIMITS.maxReceipts + 5; i++) { const file = path.join(f.done, `${proposalId('many', String(i))}.json`); fs.writeFileSync(file, '{}'); fs.utimesSync(file, now - 10000 + i, now - 10000 + i); }
+  f.inbox.prune();
+  assert.equal(fs.readdirSync(f.done).length, LIMITS.maxReceipts);
+  assert.equal(fs.existsSync(path.join(f.done, `${proposalId('many', String(LIMITS.maxReceipts + 4))}.json`)), true, 'the newest stays');
 });
 
 test('the inbox does no work while a recording is starting, running or being saved', t => {

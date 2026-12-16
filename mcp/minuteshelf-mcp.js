@@ -23,6 +23,8 @@ const UPCOMING_ID = /^u-[a-f0-9]{32}$/;
 const PROPOSAL_ID = /^p-[a-f0-9]{32}$/;
 const MAX_PROPOSAL = 256 * 1024;
 const MAX_PENDING = 200;
+// The same limits as server/agent-inbox.js, which explains them (a test compares them).
+const LIMITS = Object.freeze({ quotaBytes: 64 * 1024 * 1024, minFreeBytes: 5 * 1024 ** 3, maxOpenUpcoming: 200, maxReceipts: 2000, maxPending: MAX_PENDING });
 const MAX_LINE = 1024 * 1024;
 const MAX_FILE = 64 * 1024 * 1024;
 // One data block stays near 20,000 characters, so a result stays well under
@@ -100,13 +102,32 @@ class DataRoot {
     }
     return current;
   }
+  // Bytes in the agent inbox (waiting proposals and receipts) and in open upcoming meetings.
+  agentStorage() {
+    const size = parts => { const real = this.inside(parts); if (!real) return 0; try { const stat = fs.lstatSync(real); return stat.isFile() ? stat.size : 0; } catch { return 0; } };
+    let bytes = 0, openUpcoming = 0;
+    for (const folder of ['pending', 'done']) for (const entry of this.entries(['agent-inbox', folder])) bytes += size(['agent-inbox', folder, entry.name]);
+    for (const entry of this.entries(['upcoming'])) {
+      if (!entry.isDirectory() || !UPCOMING_ID.test(entry.name)) continue;
+      const value = this.json(['upcoming', entry.name, 'upcoming.json']);
+      if (!object(value) || value.id !== entry.name || value.state !== 'open') continue;
+      openUpcoming++; bytes += size(['upcoming', entry.name, 'upcoming.json']) + size(['upcoming', entry.name, 'pack.json']);
+    }
+    return { bytes, openUpcoming };
+  }
   // The server's only write: a new file in agent-inbox/pending, published with
   // a hard link so it appears complete and never replaces an existing file.
-  createPending(name, content) {
+  // Refused when it would take space the recorder needs.
+  createPending(name, content, { kind, freeBytes }) {
     const directory = this.plainDirectory(['agent-inbox', 'pending']);
     if (!directory) throw new ToolError('This data folder has no agent inbox. Open a MinuteShelf version with meeting preparation once, then retry.');
     const count = fs.readdirSync(directory).filter(entry => /^p-[a-f0-9]{32}\.json$/.test(entry)).length;
     if (count >= MAX_PENDING) throw new ToolError(`MinuteShelf has ${count} proposals waiting. Open MinuteShelf so it processes them, then retry.`);
+    let free; try { free = freeBytes(directory); } catch { free = 0; }
+    if (free < LIMITS.minFreeBytes) throw new ToolError('The disk has less than 5 GB free. MinuteShelf keeps that space for recordings, so it does not accept agent proposals now.');
+    const storage = this.agentStorage();
+    if (storage.bytes + Buffer.byteLength(content) > LIMITS.quotaBytes) throw new ToolError('Agent proposals, receipts and prepared meetings use all the storage MinuteShelf allows for agent proposals (64 MB). Ask the operator to dismiss prepared meetings that are not needed; old receipts expire after 30 days.');
+    if (kind === 'upcoming-meeting' && storage.openUpcoming >= LIMITS.maxOpenUpcoming) throw new ToolError(`${LIMITS.maxOpenUpcoming} prepared meetings are open. Ask the operator to dismiss ones that are not needed in MinuteShelf, then retry.`);
     const temporary = path.join(directory, `.${name}.${crypto.randomBytes(8).toString('hex')}.tmp`), final = path.join(directory, name);
     const descriptor = fs.openSync(temporary, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_NOFOLLOW, 0o600);
     try {
@@ -274,17 +295,20 @@ function proposalState(data, id) {
   if (object(done) && object(done.receipt)) return { proposal: done, status: done.receipt.status === 'applied' ? 'applied' : 'rejected' };
   return null;
 }
+const digest = payload => crypto.createHash('sha256').update(JSON.stringify(payload)).digest('hex');
+// A waiting proposal holds its payload; a receipt holds its digest (server/agent-inbox.js).
+const samePayload = (proposal, payload) => object(proposal.payload) ? JSON.stringify(proposal.payload) === JSON.stringify(payload) : proposal.payloadDigest === digest(payload);
 function propose(context, kind, clientRequestId, payload) {
   const { data } = context, agent = agentIdentity(context.client), id = proposalIdFor(agent.name, clientRequestId);
   const existing = proposalState(data, id);
   if (existing) {
-    if (existing.proposal.kind !== kind || JSON.stringify(existing.proposal.payload) !== JSON.stringify(payload)) {
+    if (existing.proposal.kind !== kind || !samePayload(existing.proposal, payload)) {
       throw new ToolError(`client_request_id ${clientRequestId} was already used for a different proposal (${id}). Use a new client_request_id for new content.`);
     }
   } else {
     const content = JSON.stringify({ schemaVersion: 1, id, kind, clientRequestId, agent, createdAt: new Date().toISOString(), payload }) + '\n';
     if (Buffer.byteLength(content) > MAX_PROPOSAL) throw new ToolError(`The proposal is larger than ${MAX_PROPOSAL / 1024} KB. Shorten the brief or the glossary.`);
-    data.createPending(`${id}.json`, content);
+    data.createPending(`${id}.json`, content, { kind, freeBytes: context.freeBytes });
   }
   const running = appRunning(data);
   return { proposalId: id, status: existing ? existing.status : 'pending', ...(existing ? { repeated: true } : {}),
@@ -589,7 +613,7 @@ const TOOLS = [
       proposal_id: { type: 'string', title: 'proposal ID', pattern: '^p-[a-f0-9]{32}$', description: 'The proposalId a propose_ tool returned.' } } },
     run(args, { data }) {
       const state = proposalState(data, args.proposal_id);
-      if (!state) throw new ToolError(`No proposal has the ID ${args.proposal_id}. Receipts are kept for 30 days.`);
+      if (!state) throw new ToolError(`No proposal has the ID ${args.proposal_id}. Receipts are kept for 30 days, at most the newest 2000.`);
       const { proposal, status } = state, receipt = proposal.receipt || {};
       return plainResult({ proposalId: args.proposal_id, kind: str(proposal.kind, 40), status, createdAt: str(proposal.createdAt, 40),
         ...(status === 'pending' ? { appRunning: appRunning(data), message: 'MinuteShelf has not processed this proposal yet. It does when the app is running.' }
@@ -714,8 +738,11 @@ function parseArguments(argv, env) {
   return { dataDirectory: path.resolve(data) };
 }
 
+const diskFree = directory => { const disk = fs.statfsSync(directory); return disk.bavail * disk.bsize; };
+function createContext(dataDirectory, { freeBytes = diskFree } = {}) { return { data: new DataRoot(dataDirectory), freeBytes }; }
+
 function serve({ input = process.stdin, output = process.stdout, dataDirectory }) {
-  const context = { data: new DataRoot(dataDirectory) };
+  const context = createContext(dataDirectory);
   output.on('error', () => {});
   const send = value => output.write(JSON.stringify(value) + '\n');
   const lines = readline.createInterface({ input, crlfDelay: Infinity });
@@ -742,4 +769,4 @@ if (require.main === module) {
   // Let pending stdout writes drain; nothing else keeps the process alive.
   serve(options).on('close', () => { process.exitCode = 0; });
 }
-module.exports = { TOOLS, handle, serve, parseArguments };
+module.exports = { TOOLS, LIMITS, handle, serve, parseArguments, createContext };
