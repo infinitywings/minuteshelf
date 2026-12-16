@@ -839,7 +839,7 @@ function renderMeeting(value, initial) {
   $('target').textContent = `${sourceLabel} · ${m.preset.fps} fps · ${m.audioScope === 'all-system' ? 'System audio: on' : 'System audio: off'}`;
   $('stop').hidden = !active; $('pause').hidden = !active; $('pause').textContent = m.status === 'paused' ? 'Resume' : 'Pause';
   $('mic-toggle').hidden = !active || !m.capture?.micAuthorized; $('mic-toggle').textContent = m.capture?.micEnabled ? 'Stop Recording Microphone' : 'Record Microphone';
-  renderRecordingCommand(); renderEndedNotice(m);
+  renderRecordingCommand(); renderEndedNotice(m); renderAttachmentNotice(m.id, value.upcomingAttachment);
   $('recover').hidden = live || !m.interruptedTail?.length;
   $('bookmark').disabled = $('bookmark-text').disabled = !active;
   $('clock').textContent = `Duration ${seconds(m.durationSeconds)}`;
@@ -881,22 +881,40 @@ function renderMeeting(value, initial) {
   if (initial) { meetingPlayback = hasMeetingAudio() ? null : {status:'video-only'}; renderPlaybackState(); }
   if (meetingTab === 'playback' && !meetingPlayback) void ensureMeetingPlayback(true).catch(e => showMessage(e.message));
 }
-// A recording that ended without the operator's Stop says why on its page
-// until dismissed (as the native notification does). Dismissals are kept.
-const endedDismissed = new Set((() => { try { return JSON.parse(localStorage.getItem('endedDismissed') || '[]'); } catch { return []; } })());
+// Notices a meeting page keeps until the operator dismisses them, as the
+// native notification does. Dismissals are kept across launches.
+function dismissible(notice, storageKey) {
+  const dismissed = new Set((() => { try { return JSON.parse(localStorage.getItem(storageKey) || '[]'); } catch { return []; } })());
+  $(`${notice}-dismiss`).onclick = () => {
+    const key = $(`${notice}-notice`).dataset.key; if (!key) return;
+    dismissed.add(key); try { localStorage.setItem(storageKey, JSON.stringify([...dismissed].slice(-200))); } catch { /* Kept for this session. */ }
+    $(`${notice}-notice`).hidden = true;
+  };
+  // text: the notice for this meeting, or '' for none.
+  return (key, text) => {
+    const show = !!text && !dismissed.has(key);
+    $(`${notice}-notice`).hidden = !show; $(`${notice}-notice`).dataset.key = show ? key : '';
+    if (show) $(`${notice}-text`).textContent = text;
+  };
+}
+// A recording that ended without the operator's Stop says why.
+const showEndedNotice = dismissible('ended', 'endedDismissed');
 function renderEndedNotice(m) {
-  const by = m.capture?.endedBy, show = !!by && by !== 'operator' && !['starting','recording','paused','finalizing'].includes(m.status) && !endedDismissed.has(m.id);
-  $('ended-notice').hidden = !show; $('ended-notice').dataset.id = show ? m.id : '';
-  if (!show) return;
+  const by = m.capture?.endedBy;
+  if (!by || by === 'operator' || ['starting','recording','paused','finalizing'].includes(m.status)) return showEndedNotice(m.id, '');
   const detail = String(m.capture.endDetail || '').trim();
   const reason = detail ? (/[.!?]$/.test(detail) ? detail : `${detail}.`) : by === 'signal' ? 'macOS asked the recorder to quit.' : 'The recorder ended without saving its final status.';
-  $('ended-text').textContent = `This recording stopped without you stopping it. ${reason} ${m.interruptedTail?.length ? 'Unfinished media was kept: use Recover unfinished media.' : 'What was recorded until then is saved.'}`;
+  showEndedNotice(m.id, `This recording stopped without you stopping it. ${reason} ${m.interruptedTail?.length ? 'Unfinished media was kept: use Recover unfinished media.' : 'What was recorded until then is saved.'}`);
 }
-$('ended-dismiss').onclick = () => {
-  const id = $('ended-notice').dataset.id; if (!id) return;
-  endedDismissed.add(id); try { localStorage.setItem('endedDismissed', JSON.stringify([...endedDismissed].slice(-200))); } catch { /* Kept for this session. */ }
-  $('ended-notice').hidden = true;
-};
+// A prepared meeting whose context could not be attached when the recording
+// started, or that could not be marked as recorded afterwards.
+const showAttachmentNotice = dismissible('attachment', 'attachmentDismissed');
+function renderAttachmentNotice(id, attachment) {
+  const sentence = text => /[.!?]$/.test(text) ? text : `${text}.`, error = String(attachment?.error || '').trim();
+  showAttachmentNotice(`${id}/${attachment?.at}`, !attachment ? ''
+    : attachment.attached === false ? `The prepared meeting's context could not be attached when this recording started: ${sentence(error || 'no reason given')} Its glossary and brief are not in this meeting; add terms under Meeting context on the Files tab.`
+    : error ? `The prepared context was attached. ${sentence(error)} It may still be offered under Prepared meeting; dismiss it there.` : '');
+}
 // While a recording command for the open meeting is in flight its buttons are
 // disabled, and a Stop shows at once instead of waiting for the save.
 function renderRecordingCommand() {

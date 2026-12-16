@@ -2479,6 +2479,24 @@ test('a recording that ended without Stop shows why on its page until dismissed'
   ui.load(value); assert.equal(ui.get('ended-notice').hidden, true, 'dismissed stays dismissed');
 });
 
+test('a prepared context that failed to attach is shown on the meeting page until dismissed', () => {
+  const ui = harness(), value = meeting('A');
+  value.upcomingAttachment = { upcomingId:'u-1', attached:false, error:'The context pack is damaged.', at:'2026-12-16T12:00:00Z' };
+  ui.load(value);
+  assert.equal(ui.get('attachment-notice').hidden, false);
+  assert.equal(ui.get('attachment-text').textContent, 'The prepared meeting\'s context could not be attached when this recording started: The context pack is damaged. Its glossary and brief are not in this meeting; add terms under Meeting context on the Files tab.');
+  ui.get('attachment-dismiss').onclick();
+  assert.equal(ui.get('attachment-notice').hidden, true);
+  ui.run('renderMeeting(fixture, false)'); assert.equal(ui.get('attachment-notice').hidden, true, 'a poll does not bring it back');
+  const unmarked = meeting('B'); unmarked.upcomingAttachment = { upcomingId:'u-2', attached:true, contextPack:true, error:'The prepared meeting could not be marked as recorded: Disk full', at:'2026-12-16T12:00:00Z' };
+  ui.load(unmarked);
+  assert.equal(ui.get('attachment-text').textContent, 'The prepared context was attached. The prepared meeting could not be marked as recorded: Disk full. It may still be offered under Prepared meeting; dismiss it there.');
+  const attached = meeting('C'); attached.upcomingAttachment = { upcomingId:'u-3', attached:true, contextPack:true, at:'2026-12-16T12:00:00Z' };
+  ui.load(attached); assert.equal(ui.get('attachment-notice').hidden, true);
+  ui.load(meeting('D')); assert.equal(ui.get('attachment-notice').hidden, true, 'no attachment, no notice');
+  ui.load(value); assert.equal(ui.get('attachment-notice').hidden, true, 'dismissed stays dismissed');
+});
+
 test('low storage during a recording is in the health line, also when paused', () => {
   const ui = harness(), value = meeting('A');
   value.manifest.status = 'recording'; value.manifest.selection = { window:{ app:'Test', title:'Test' }, microphone:false, systemAudio:true };
