@@ -172,16 +172,21 @@ function meetingIds(data) {
   return data.entries(['meetings']).filter(entry => entry.isDirectory() && MEETING_ID.test(entry.name)).map(entry => entry.name);
 }
 
-// Readable only when the access file is absent, or is a regular file whose JSON
-// object has read: true. Any other file there (read: false, damaged, wrong
-// shape, unreadable, a symbolic link) fails closed as access off.
+// The one rule, also in server/agent-access.js (a test runs both on the same
+// files): only a missing access file (ENOENT) means readable. Otherwise it must
+// be a regular file, not a link, holding { schemaVersion: 1, read: true|false };
+// anything else, or any error reading it, is off.
 function accessOff(data, id) {
   const folder = data.inside(['meetings', id]); if (!folder) return false;
-  let stat;
-  try { stat = fs.lstatSync(path.join(folder, 'agent-access.json')); }
-  catch (error) { return !['ENOENT', 'ENOTDIR'].includes(error.code); }
-  if (!stat.isFile()) return true;
-  try { const value = data.json(['meetings', id, 'agent-access.json']); return !(object(value) && value.read === true); } catch { return true; }
+  let descriptor;
+  try { descriptor = fs.openSync(path.join(folder, 'agent-access.json'), fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW); }
+  catch (error) { return error.code !== 'ENOENT'; }
+  try {
+    const stat = fs.fstatSync(descriptor);
+    if (!stat.isFile() || stat.size > 64 * 1024) return true;
+    const value = JSON.parse(fs.readFileSync(descriptor, 'utf8'));
+    return !(object(value) && value.schemaVersion === 1 && typeof value.read === 'boolean' && value.read);
+  } catch { return true; } finally { fs.closeSync(descriptor); }
 }
 
 function latestRun(data, id) {

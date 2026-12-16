@@ -345,6 +345,40 @@ test('a readable meeting cannot show a switched-off meeting through links inside
   assert.equal(data(await server.call('status', {})).meetings.withTranscript, 1, 'only the planning meeting has a transcript of its own');
 });
 
+test('the app and the MCP server read every agent-access file the same way: only a missing file means readable', async t => {
+  const { AgentAccess } = require('../server/agent-access');
+  const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'minuteshelf-access-')));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const root = path.join(base, 'data'), meetings = path.join(root, 'meetings');
+  write(path.join(root, 'agent-contract.json'), { schemaVersion: 1, appVersion: '0.0.0-test', dataDirectory: root });
+  write(path.join(root, 'elsewhere.json'), { schemaVersion: 1, read: true });
+  const cases = [
+    ['missing', null, true],
+    ['read true', { schemaVersion: 1, read: true }, true],
+    ['read false', { schemaVersion: 1, read: false }, false],
+    ['no schema version', { read: true }, false],
+    ['unknown schema version', { schemaVersion: 2, read: true }, false],
+    ['read is not a boolean', { schemaVersion: 1, read: 'yes' }, false],
+    ['damaged JSON', '{not json', false],
+    ['a list', '[true]', false],
+    ['link to a readable file', file => fs.symlinkSync(path.join(root, 'elsewhere.json'), file), false],
+    ['dangling link', file => fs.symlinkSync(path.join(root, 'gone.json'), file), false],
+    ['a folder', file => fs.mkdirSync(file), false]];
+  const ids = cases.map((_, i) => `2026-12-01t00-00-00-000z-${String(i).padStart(8, '0')}`);
+  cases.forEach(([, sidecar], i) => {
+    const folder = path.join(meetings, ids[i]), file = path.join(folder, 'agent-access.json');
+    write(path.join(folder, 'manifest.json'), manifest(ids[i], `Case ${i}`, '2026-12-01T00:00:00.000Z'));
+    if (typeof sidecar === 'function') sidecar(file); else if (sidecar !== null) write(file, sidecar);
+  });
+  const app = new AgentAccess({ store: { dir: id => path.join(meetings, id) }, lifecycle: { root: path.join(root, 'trash') } });
+  const server = start(t, root);
+  for (const [index, [name, , readable]] of cases.entries()) {
+    assert.equal(app.read(ids[index]).read, readable, `app: ${name}`);
+    const result = data(await server.call('get_meeting', { meeting_id: ids[index] }));
+    assert.equal(result.agentAccess, readable ? 'on' : 'off', `MCP: ${name}`);
+  }
+});
+
 test('get_transcript pages every line once, filters by time and source, and states the notice once', async t => {
   const server = start(t, fixture(t).link);
   const ids = []; let cursor, pages = 0;
