@@ -24,10 +24,13 @@ const countLabel = (count, noun) => `${count} ${noun}${count === 1 ? '' : 's'}`;
 const seconds = n => { n = Math.max(0, Math.floor(n || 0)); return `${Math.floor(n / 60).toString().padStart(2,'0')}:${(n % 60).toString().padStart(2,'0')}`; };
 let messageTimer = null, dismissedPollingError = '';
 // Errors stay until dismissed or replaced; info clears itself. The same text
-// is not written again, so assistive technology does not repeat it.
+// is not written again, so assistive technology does not repeat it. A
+// recording message (a failed recording command or start step) is replaced
+// only by a newer recording message or by dismissing it.
 function showMessage(message, kind = 'error') {
-  clearTimeout(messageTimer); messageTimer = null;
   const bar = $('message-bar'), text = $('message');
+  if (message && kind !== 'recording' && !bar.hidden && bar.dataset.kind === 'recording') return;
+  clearTimeout(messageTimer); messageTimer = null;
   if (!message) { bar.hidden = true; text.textContent = ''; }
   else if (bar.hidden || text.textContent !== message || bar.dataset.kind !== kind) {
     text.textContent = message; bar.dataset.kind = kind; bar.classList.toggle('info', kind === 'info');
@@ -141,7 +144,7 @@ function dispatchRecordingCommand({ action, payload }) {
   pendingRecordingCommands++; publishDesktopState();
   const result = recordingCommandQueue.then(async () => {
     try { await desktopCaptureAction(action, payload); return true; }
-    catch (error) { showMessage(error.message); return false; }
+    catch (error) { showMessage(error.message, 'recording'); return false; }
   }).finally(() => { pendingRecordingCommands--; publishDesktopState(); });
   recordingCommandQueue = result.then(() => undefined, () => undefined);
   return result;
@@ -223,6 +226,7 @@ async function api(url, options = {}) {
 }
 const post = (url, value = {}) => api(url, { method:'POST', body:JSON.stringify(value) });
 const run = fn => async () => { try { await fn(); } catch (error) { showMessage(error.message); } };
+const runRecording = fn => async () => { try { await fn(); } catch (error) { showMessage(error.message, 'recording'); } };
 function captureKind() { return $('capture-kind').value === 'display' ? 'display' : 'window'; }
 function selectedCaptureTarget() { return { kind:captureKind(), id:Number($('window').value) }; }
 function resetPreview() { previewRequestRevision++; previewID = null; $('confirmed').checked = false; $('confirmed').disabled = true; $('preview-image').removeAttribute('src'); $('preview-image').hidden = true; $('preview-placeholder').hidden = false; setStart(); }
@@ -244,9 +248,23 @@ function renderCaptureTargets() {
 // The recorder reports per-source liveness; a level alone cannot tell
 // silence from a stream that stopped delivering audio.
 const audioStateText = { waiting:'waiting for audio', restarting:'reconnecting', unavailable:'unavailable', paused:'paused', off:'Off' };
+// The shared recording-health contract. A media snapshot 5 s or older
+// confirms nothing. A source waiting, stalled, reconnecting or unavailable
+// for 10 s of recording time is a failure; a recorder that does not report
+// stateSeconds keeps the earlier rule, where only waiting is not one.
+const staleMedia = capture => Number(capture?.mediaQueueAgeSeconds) >= 5;
+function audioSourceFault(state) {
+  if (!['waiting','stalled','restarting','unavailable'].includes(state?.state)) return '';
+  if (Number.isFinite(state.stateSeconds) ? state.stateSeconds < 10 : state.state === 'waiting') return '';
+  if (state.state === 'stalled') return `no audio for ${Math.floor(state.lastWriteAgeSeconds)} s`;
+  if (state.state === 'waiting') return `no audio for ${Math.floor(state.stateSeconds)} s`;
+  return audioStateText[state.state];
+}
 function audioMeterText(capture, source, label, enabled) {
   if (!enabled) return `${label} Off`;
-  const state = capture?.audioSources?.[source];
+  if (staleMedia(capture)) return `${label} not confirmed`;
+  const state = capture?.audioSources?.[source], fault = audioSourceFault(state);
+  if (fault) return `${label} ${fault}`;
   if (state?.state === 'stalled') return `${label} no audio for ${Math.floor(state.lastWriteAgeSeconds)} s`;
   if (state && state.state !== 'live') return `${label} ${audioStateText[state.state] || state.state}`;
   return `${label} ${(capture?.levels?.[source] || 0).toFixed(2)}`;
@@ -254,14 +272,15 @@ function audioMeterText(capture, source, label, enabled) {
 // One line naming each failing source of a running recording. Paused sources
 // and sources the user turned off are choices, not faults.
 function recordingHealthWarning(manifest) {
-  if (manifest?.status !== 'recording') return '';
+  if (!['recording','paused'].includes(manifest?.status)) return '';
   const capture = manifest.capture || {}, issues = [];
+  if (staleMedia(capture)) return `Cannot confirm that the meeting is still being recorded: no update from the recorder for ${Math.floor(capture.mediaQueueAgeSeconds)} s`;
+  if (manifest.status !== 'recording') return '';
   const audio = [['Microphone', 'microphone', manifest.selection?.microphone && capture.micEnabled], ['System audio', 'system', manifest.selection?.systemAudio]].filter(([, , enabled]) => enabled);
   if (capture.videoAvailable === false) issues.push('Picture missing');
   for (const [label, source] of audio) {
-    const state = capture.audioSources?.[source];
-    if (state?.state === 'stalled') issues.push(`${label}: no audio for ${Math.floor(state.lastWriteAgeSeconds)} s`);
-    else if (['restarting', 'unavailable'].includes(state?.state)) issues.push(`${label}: ${audioStateText[state.state]}`);
+    const fault = audioSourceFault(capture.audioSources?.[source]);
+    if (fault) issues.push(`${label}: ${fault}`);
   }
   if (capture.videoAvailable === false && !audio.length) issues.push('No audio source is recording');
   return issues.join(' · ');
@@ -680,21 +699,51 @@ function pauseRawPlayback() {
   pausePictures(); pauseAudio(); renderSessionPosition();
 }
 const clockText = n => { n = Math.max(0, Math.round(n || 0)); return `${Math.floor(n / 60)}:${(n % 60).toString().padStart(2, '0')}`; };
-// Seconds of the meeting covered by each recorded source's committed segments.
+// Merged [start, end] spans clipped to [0, limit], and their total length.
+function mergeSpans(spans, limit) {
+  const merged = [];
+  for (const [start, end] of spans.map(([a, b]) => [Math.max(0, a), Math.min(limit, b)]).filter(([a, b]) => b > a).sort((a, b) => a[0] - b[0])) {
+    const last = merged.at(-1);
+    if (last && start <= last[1]) last[1] = Math.max(last[1], end); else merged.push([start, end]);
+  }
+  return merged;
+}
+const spanLength = spans => spans.reduce((total, [start, end]) => total + end - start, 0);
+const spanOverlap = (a, b) => a.reduce((total, [s, e]) => total + b.reduce((n, [t, u]) => n + Math.max(0, Math.min(e, u) - Math.max(s, t)), 0), 0);
+// Time the operator chose not to record: pauses for every source, and the
+// microphone turned off for the microphone.
+function deliberateSpans(m, origin, duration) {
+  const paused = [], micOff = []; let pausedAt = null, micOffAt = null;
+  for (const e of m.gaps || []) {
+    const at = e.pts?.seconds - origin;
+    if (!Number.isFinite(at)) continue;
+    if (e.event === 'pause' && pausedAt === null) pausedAt = at;
+    else if (e.event === 'resume' && pausedAt !== null) { paused.push([pausedAt, at]); pausedAt = null; }
+    else if (e.event === 'mic' && e.enabled === false && micOffAt === null) micOffAt = at;
+    else if (e.event === 'mic' && e.enabled === true && micOffAt !== null) { micOff.push([micOffAt, at]); micOffAt = null; }
+  }
+  if (pausedAt !== null) paused.push([pausedAt, duration]);
+  if (micOffAt !== null) micOff.push([micOffAt, duration]);
+  return { paused:mergeSpans(paused, duration), micOff:mergeSpans(micOff, duration) };
+}
+// Seconds of the meeting covered by each recorded source's committed
+// segments, against the time that source was meant to record.
 function sourceCoverage(m) {
   const origin = m.timeline?.originPTS?.seconds, duration = m.durationSeconds;
-  if (!Number.isFinite(origin) || !(duration > 0)) return [];
-  const covered = kind => {
-    const spans = [...(m.segments || []), ...(m.recovered || [])]
+  if (!Number.isFinite(origin) || !(duration > 0)) return { sources:[], notes:[] };
+  const { paused, micOff } = deliberateSpans(m, origin, duration);
+  const coverage = kind => {
+    const excluded = mergeSpans(kind === 'microphone' ? [...paused, ...micOff] : paused, duration);
+    const spans = mergeSpans([...(m.segments || []), ...(m.recovered || [])]
       .filter(s => s.kind === kind && Number.isFinite(s.startPTS?.seconds) && Number.isFinite(s.endPTS?.seconds))
-      .map(s => [Math.max(0, s.startPTS.seconds - origin), Math.min(duration, s.endPTS.seconds - origin)])
-      .sort((a, b) => a[0] - b[0]);
-    let total = 0, reached = 0;
-    for (const [start, end] of spans) if (end > reached) { total += end - Math.max(start, reached); reached = end; }
-    return total;
+      .map(s => [s.startPTS.seconds - origin, s.endPTS.seconds - origin]), duration);
+    return { seconds:spanLength(spans) - spanOverlap(spans, excluded), expected:duration - spanLength(excluded) };
   };
-  return [['Picture', 'video', true], ['Microphone', 'microphone', m.selection?.microphone], ['System audio', 'system', m.selection?.systemAudio]]
-    .filter(([, , selected]) => selected).map(([label, kind]) => ({ label, seconds:covered(kind) }));
+  const sources = [['Picture', 'video', true], ['Microphone', 'microphone', m.selection?.microphone], ['System audio', 'system', m.selection?.systemAudio]]
+    .filter(([, , selected]) => selected).map(([label, kind]) => ({ label, ...coverage(kind) }));
+  const pausedSeconds = spanLength(paused), micOffSeconds = m.selection?.microphone ? spanLength(micOff) - spanOverlap(micOff, paused) : 0;
+  const notes = [...(pausedSeconds >= 1 ? [`Paused by you for ${clockText(pausedSeconds)}`] : []), ...(micOffSeconds >= 1 ? [`Microphone off by you for ${clockText(micOffSeconds)}`] : [])];
+  return { sources, notes };
 }
 function renderMeeting(value, initial) {
   const audioKey = manifest => JSON.stringify([manifest?.durationSeconds, manifest?.timeline?.originPTS,
@@ -711,17 +760,18 @@ function renderMeeting(value, initial) {
   $('project-quick').textContent = project?.name || '＋ Add to project';
   document.querySelector('.capture-bar').classList.toggle('live', live);
   const unavailable = m.capture?.videoAvailable === false && m.status === 'recording', health = recordingHealthWarning(m);
-  const coverage = live || m.status === 'starting' ? [] : sourceCoverage(m), total = m.durationSeconds;
+  const { sources:coverage, notes:deliberate } = live || m.status === 'starting' ? { sources:[], notes:[] } : sourceCoverage(m), total = m.durationSeconds;
   $('coverage').hidden = !coverage.length;
-  $('coverage').textContent = coverage.map((c, i) => `${c.label} ${clockText(c.seconds)}${i ? '' : ` of ${clockText(total)}`}`).join(' · ');
-  // A saved meeting is judged by how much of it each source covers, so a
-  // sub-second gap never raises the banner; low coverage is named exactly.
-  const low = coverage.filter(c => c.seconds < 0.95 * total);
+  $('coverage').textContent = [...coverage.map((c, i) => `${c.label} ${clockText(c.seconds)}${i ? '' : ` of ${clockText(total)}`}`), ...deliberate].join(' · ');
+  // A saved meeting is judged by how much of the time each source was meant
+  // to record it covers, so a pause or a microphone turned off is no fault,
+  // a sub-second gap never raises the banner, and low coverage is named.
+  const low = coverage.filter(c => c.seconds < 0.95 * c.expected);
   const gapsDetected = m.interruptedTail?.length || m.gaps?.some(e => e.event === 'error') || (coverage.length
-    ? coverage.some(c => total - c.seconds >= 1)
+    ? coverage.some(c => c.expected - c.seconds >= 1)
     : m.gaps?.some(e => e.event === 'gap' || (e.event === 'frame-state' && e.usable === false)));
   $('capture-warning').textContent = health ? health
-    : low.length ? `${low.map(c => `${c.label} was recorded for ${clockText(c.seconds)} of ${clockText(total)} (${Math.round(100 * c.seconds / total)}%).`).join(' ')} See playback for details.`
+    : low.length ? `${low.map(c => `${c.label} was recorded for ${clockText(c.seconds)} of ${clockText(c.expected)} (${Math.round(100 * c.seconds / c.expected)}%).`).join(' ')} See playback for details.`
     : 'Recording gaps detected. See playback for details.';
   $('capture-warning').hidden = !health && !low.length && !gapsDetected;
   const sourceLabel = m.selection.display ? `Entire display · ${m.selection.display.name || 'Display'}` : `${m.selection.window?.app || 'Window'} · ${m.selection.window?.title || 'Untitled window'}`;
@@ -736,7 +786,8 @@ function renderMeeting(value, initial) {
   $('level-system').textContent = active ? audioMeterText(m.capture, 'system', 'System audio', m.selection.systemAudio) : '';
   const last = m.capture?.lastWrittenPTS?.video?.seconds;
   const elapsed = m.capture?.clockPTS?.seconds - last;
-  $('write-health').textContent = m.status === 'paused' ? 'Recording paused' : unavailable ? m.capture?.videoWarning || 'No current picture from the selected source' : (active && Number.isFinite(elapsed) ? `Last picture write ${elapsed.toFixed(1)} seconds ago` : 'Original media saved');
+  $('write-health').textContent = active && staleMedia(m.capture) ? `No update from the recorder for ${Math.floor(m.capture.mediaQueueAgeSeconds)} s`
+    : m.status === 'paused' ? 'Recording paused' : unavailable ? m.capture?.videoWarning || 'No current picture from the selected source' : (active && Number.isFinite(elapsed) ? `Last picture write ${elapsed.toFixed(1)} seconds ago` : 'Original media saved');
   $('timeline').max = Math.max(1, m.durationSeconds || 1);
   $('manifest').href = `/api/meetings/${selected}/manifest`;
   if (initial) { rawPlaying = false; rawPosition = 0; playbackGroup = 'raw'; videoLoadError = null; resetPictures(); resetMeetingAudio(); notesMeetingId = m.id; $('notes').value = value.notes; sizeNotes(); notesDirty = false; notesRevision++; $('notes-state').textContent = value.notes ? 'Saved' : ''; $('meeting-project').value = value.projectId || ''; }
@@ -1351,7 +1402,7 @@ $('start').onclick = run(async () => {
     $('start-status').textContent = 'Starting recording…';
     const projectId = $('setup-project').value, upcomingId = $('upcoming').value; const m = await post('/api/record/start', { title:$('title').value, target:selectedCaptureTarget(), previewID, confirmed:$('confirmed').checked,
     microphone:$('mic').checked, microphoneID:$('mic-device').value, systemAudio:$('system').checked, fps:Number($('fps').value), ...(upcomingId ? { upcomingId } : {}) });
-    if (projectId) { try { await api(`/api/meetings/${m.id}/project`, { method:'PUT', body:JSON.stringify({ projectId }) }); } catch (error) { showMessage(`Recording started, but the project assignment could not be saved: ${error.message}`); } }
+    if (projectId) { try { await api(`/api/meetings/${m.id}/project`, { method:'PUT', body:JSON.stringify({ projectId }) }); } catch (error) { showMessage(`Recording started, but the project assignment could not be saved: ${error.message}`, 'recording'); } }
     await openMeeting(m.id); await refresh(); }
   finally { setStart(); }
 });
@@ -1365,9 +1416,9 @@ for (const permission of ['screen','microphone']) {
   $(`settings-permission-${permission}-request`).onclick = run(() => settingsPermissionAction('settings-request-permission', permission));
   $(`settings-permission-${permission}-settings`).onclick = run(() => settingsPermissionAction('settings-open-permission', permission));
 }
-$('stop').onclick = run(async () => { await post(`/api/meetings/${selected}/stop`); await refresh(); });
-$('pause').onclick = run(async () => { await post(`/api/meetings/${selected}/${current.manifest.status === 'paused' ? 'resume' : 'pause'}`); await refresh(); });
-$('mic-toggle').onclick = run(async () => { await post(`/api/meetings/${selected}/mic`, { enabled:!current.manifest.capture?.micEnabled }); await refresh(); });
+$('stop').onclick = runRecording(async () => { await post(`/api/meetings/${selected}/stop`); await refresh(); });
+$('pause').onclick = runRecording(async () => { await post(`/api/meetings/${selected}/${current.manifest.status === 'paused' ? 'resume' : 'pause'}`); await refresh(); });
+$('mic-toggle').onclick = runRecording(async () => { await post(`/api/meetings/${selected}/mic`, { enabled:!current.manifest.capture?.micEnabled }); await refresh(); });
 $('bookmark').onclick = run(async () => { await post(`/api/meetings/${selected}/bookmark`, { text:$('bookmark-text').value }); $('bookmark-text').value = ''; await refresh(); });
 $('recover').onclick = run(async () => { const result = await post(`/api/meetings/${selected}/recover`); showMessage(`Recovered ${countLabel(result.filter(r=>r.recovered).length, 'tail file')}; ${result.filter(r=>r.status==='unrecoverable').length} still unrecoverable. Originals preserved.`, 'info'); await refresh(); });
 $('notes').oninput = () => { if (meetingLoading || meetingMutationInFlight || !notesMeetingId) return; sizeNotes(); notesDirty = true; notesRevision++; $('notes-state').textContent = 'Unsaved'; clearTimeout(notesTimer); notesTimer = setTimeout(() => saveNotes().catch(error => showMessage(error.message)), 900); publishDesktopState(); };

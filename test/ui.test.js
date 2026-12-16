@@ -1688,6 +1688,79 @@ test('healthy, paused and deliberately off sources are not recording warnings', 
   assert.equal(recordingHealthOf(paused).warning, '');
 });
 
+// The shared recording-health contract: the recorder's media snapshot older
+// than 5 s confirms nothing; a source waiting, stalled, reconnecting or
+// unavailable for 10 s (recording time) is a failure; a recorder that does
+// not report stateSeconds keeps the earlier per-state rule.
+test('a stale media snapshot confirms nothing about the picture or any audio source', () => {
+  for (const status of ['recording', 'paused']) {
+    const value = liveMeeting(); value.manifest.status = status;
+    value.manifest.capture.mediaQueueAgeSeconds = 7.4;
+    value.manifest.capture.lastWrittenPTS = { video:{ seconds:9 } }; value.manifest.capture.clockPTS = { seconds:10 };
+    const { warning, line } = recordingHealthOf(value);
+    assert.equal(warning, 'Cannot confirm that the meeting is still being recorded: no update from the recorder for 7 s', status);
+    assert.equal(line.hidden, false); assert.equal(line.textContent, warning);
+    const ui = harness(); ui.load(value);
+    for (const id of ['level-mic', 'level-system']) assert.match(ui.get(id).textContent, /not confirmed$/, `${status} ${id}`);
+    assert.doesNotMatch(ui.get('write-health').textContent, /Last picture write|paused/i);
+  }
+  const fresh = liveMeeting(); fresh.manifest.capture.mediaQueueAgeSeconds = 4.9;
+  assert.equal(recordingHealthOf(fresh).warning, '');
+});
+
+test('a source waiting, stalled or reconnecting for 10 s of recording time is a failure, shorter is not', () => {
+  const warn = sources => recordingHealthOf(liveMeeting({ sources })).warning;
+  assert.equal(warn({ microphone:{ state:'waiting', stateSeconds:12.6 } }), 'Microphone: no audio for 12 s');
+  assert.equal(warn({ microphone:{ state:'waiting', stateSeconds:9.9 } }), '');
+  assert.equal(warn({ system:{ state:'stalled', stateSeconds:4, lastWriteAgeSeconds:5.5 } }), '', 'a short stall is not yet a failure');
+  assert.equal(warn({ system:{ state:'stalled', stateSeconds:10, lastWriteAgeSeconds:11.5 } }), 'System audio: no audio for 11 s');
+  assert.equal(warn({ microphone:{ state:'restarting', stateSeconds:2 }, system:{ state:'unavailable', stateSeconds:30 } }), 'System audio: unavailable');
+  assert.equal(warn({ microphone:{ state:'waiting' } }), '', 'without stateSeconds the duration is unknown');
+  assert.equal(warn({ microphone:{ state:'off', stateSeconds:300 } }), '', 'a source in the off state is never a failure');
+  const ui = harness(); ui.load(liveMeeting({ sources:{ microphone:{ state:'waiting', stateSeconds:12.6 } } }));
+  assert.equal(ui.get('level-mic').textContent, 'Microphone no audio for 12 s');
+});
+
+test('time paused by the operator or with the microphone turned off is not missing coverage', () => {
+  const pts = seconds => ({ seconds:100 + seconds });
+  const paused = harness();
+  paused.load(savedMeeting({ duration:600, video:[[0, 240], [360, 600]], microphone:[[0, 240], [360, 600]], system:[[0, 240], [360, 600]],
+    gaps:[{ event:'pause', pts:pts(240) }, { event:'resume', pts:pts(360) }] }));
+  assert.equal(paused.get('capture-warning').hidden, true, 'a deliberate pause is not a recording problem');
+  assert.equal(paused.get('coverage').textContent, 'Picture 8:00 of 10:00 · Microphone 8:00 · System audio 8:00 · Paused by you for 2:00');
+  const micOff = harness();
+  micOff.load(savedMeeting({ duration:600, video:[[0, 600]], microphone:[[0, 300]], system:[[0, 600]],
+    gaps:[{ event:'mic', enabled:false, pts:pts(300) }] }));
+  assert.equal(micOff.get('capture-warning').hidden, true, 'a microphone turned off is not a recording problem');
+  assert.match(micOff.get('coverage').textContent, /· Microphone off by you for 5:00$/);
+  const lost = harness();
+  lost.load(savedMeeting({ duration:600, video:[[0, 240], [360, 450], [510, 600]], microphone:[[0, 240], [360, 600]], system:[[0, 240], [360, 600]],
+    gaps:[{ event:'pause', pts:pts(240) }, { event:'resume', pts:pts(360) }] }));
+  assert.equal(lost.get('capture-warning').hidden, false);
+  assert.match(lost.get('capture-warning').textContent, /^Picture was recorded for 7:00 of 8:00 \(88%\)/, 'compared with the time not paused');
+});
+
+test('an unrelated notice cannot replace a recording message; dismissing it can', async () => {
+  const ui = harness(), bar = ui.get('message-bar');
+  ui.run("showMessage('Stop could not be confirmed.', 'recording')");
+  assert.equal(ui.get('message').getAttribute('role'), 'alert'); assert.equal(bar.classList.contains('info'), false);
+  ui.run("showMessage('Meeting renamed.', 'info'); showMessage('Could not load files.'); reportPollingError(new Error('HTTP 500'))");
+  assert.equal(ui.get('message').textContent, 'Stop could not be confirmed.');
+  assert.equal(ui.window.MeetingArchiveDesktop.snapshot().messageKind, 'recording');
+  ui.run("showMessage('Pause could not be confirmed.', 'recording')");
+  assert.equal(ui.get('message').textContent, 'Pause could not be confirmed.', 'a newer recording message replaces an older one');
+  ui.get('message-dismiss').click(); assert.equal(bar.hidden, true);
+  ui.run("showMessage('Meeting renamed.', 'info')"); assert.equal(ui.get('message').textContent, 'Meeting renamed.');
+  const { ui:native } = recordingControlHarness({ '/api/meetings/A/stop':{ get promise() { return Promise.reject(new Error('Recorder did not answer')); } } });
+  assert.equal(await native.window.MeetingArchiveDesktop.dispatch('stop', { id:'A' }), false);
+  assert.equal(native.window.MeetingArchiveDesktop.snapshot().messageKind, 'recording');
+  for (const id of ['stop', 'pause', 'mic-toggle']) {
+    const web = harness(() => { throw new Error('Recorder did not answer'); }); web.load(liveMeeting()); web.run("selected='live';");
+    await web.get(id).click();
+    assert.equal(web.window.MeetingArchiveDesktop.snapshot().messageKind, 'recording', id);
+  }
+});
+
 function readyToRecord(starts) {
   const ui = harness((url, options) => { if (url === '/api/record/start') { starts.push(JSON.parse(options.body)); throw new Error('stop after start'); } throw new Error(url); });
   ui.run("permissionState={screenRecording:'granted',microphone:'granted'}; previewID='preview'; $('window').value='7'; $('confirmed').checked=true; setStart();");
