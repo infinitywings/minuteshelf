@@ -10,7 +10,7 @@ import Foundation
 import Synchronization
 
 private let hidden = 2048, prefillRows = 64, tailRows = 16, windowFrames = 800, windowTokens = 104
-private let partSize = 37_984, asrTextID = 151704
+private let partSize = 37_984
 
 private func cpuSeconds() -> Double {
     var u = rusage(); getrusage(RUSAGE_SELF, &u)
@@ -21,8 +21,7 @@ private func nowSeconds() -> Double { Double(DispatchTime.now().uptimeNanosecond
 // MARK: stop requests
 
 private let stopRequested = Atomic<Bool>(false)
-private struct Stopped: Error {}
-private func throwIfStopped() throws { if stopRequested.load(ordering: .relaxed) { throw Stopped() } }
+private func throwIfStopped() throws { if stopRequested.load(ordering: .relaxed) { throw SpeechStopped() } }
 /// Files that must not survive an interrupted run. Guarded because the fallback exit runs on another queue.
 private let pendingFiles = Mutex<[String]>([])
 private func removePendingFiles() { pendingFiles.withLock { for path in $0 { unlink(path) } } }
@@ -113,7 +112,7 @@ private final class Vocab {
     }
     func decode(_ ids: [Int]) -> String {
         var bytes: [UInt8] = []
-        for id in ids { if let p = pieces[id] { bytes += p } else if id == asrTextID { bytes += Array("<asr_text>".utf8) } }
+        for id in ids { if let p = pieces[id] { bytes += p } else if id == SpeechHeaderRule.asrText { bytes += Array("<asr_text>".utf8) } }
         return String(decoding: bytes, as: UTF8.self)
     }
 }
@@ -299,50 +298,39 @@ private final class Engine {
     }
 
     /// One greedy decode of a prefilled prompt, advanced a token at a time.
-    private struct Decoding {
-        let rows: Int, stateA: MLState, stateB: MLState
+    private struct Decoding: SpeechDecoding {
+        let engine: Engine, rows: Int, limit: Int, stateA: MLState, stateB: MLState
         var choice: (token: Int, corrected: Bool), generated: [Int] = [], hitLimit = false, corrected = false, rejected: Int? = nil
+        mutating func advance() throws -> Bool {
+            guard !engine.eos.contains(choice.token), !hitLimit else { return false }
+            generated.append(choice.token)
+            if generated.count >= limit { hitLimit = true; return false }
+            let next = try engine.stepCandidates(token: choice.token, position: rows + generated.count - 1, stateA: stateA, stateB: stateB)
+            choice = SpeechHeaderRule.next(generated: generated, candidates: next)
+            if choice.corrected { corrected = true; rejected = SpeechHeaderRule.best(next) }
+            return true
+        }
     }
     private func start(_ prefix: [Int], audio: [Float16], limit: Int) throws -> Decoding {
         let prompt = SpeechPrompt(prefix: prefix, audioTokens: audio.count / hidden, suffix: suffix)
         guard prompt.fits(tokenLimit: limit) else { throw SpeechFailure("A window is too long for the decoder cache") }
         let (stateA, stateB, first) = try prefillPrompt(prompt, audio: audio)
-        return Decoding(rows: prompt.ids.count, stateA: stateA, stateB: stateB, choice: SpeechHeaderRule.next(generated: [], candidates: first))
-    }
-    /// Takes the pending token and computes the next; false once decoding has ended.
-    private func advance(_ d: inout Decoding, limit: Int) throws -> Bool {
-        guard !eos.contains(d.choice.token), !d.hitLimit else { return false }
-        d.generated.append(d.choice.token)
-        if d.generated.count >= limit { d.hitLimit = true; return false }
-        let next = try stepCandidates(token: d.choice.token, position: d.rows + d.generated.count - 1, stateA: d.stateA, stateB: d.stateB)
-        d.choice = SpeechHeaderRule.next(generated: d.generated, candidates: next)
-        if d.choice.corrected { d.corrected = true; d.rejected = SpeechHeaderRule.best(next) }
-        return true
+        return Decoding(engine: self, rows: prompt.ids.count, limit: limit, stateA: stateA, stateB: stateB, choice: SpeechHeaderRule.next(generated: [], candidates: first))
     }
     private func window(_ d: Decoding) -> DecodedWindow {
         let raw = vocab.decode(d.generated), split = SpeechHeaderRule.split(raw)
         return DecodedWindow(rawText: raw, language: split.language, text: split.text, tokens: d.generated.count, hitTokenLimit: d.hitLimit, headerCorrected: d.corrected, rejectedHeaderToken: d.rejected)
     }
 
-    /// Without a glossary: one greedy decode, as always. With one, `SpeechGlossary` decides per window whether the
-    /// glossary decode is tried and whether its result is kept; otherwise the plain decode simply continues.
+    /// Without a glossary: one greedy decode, as always. With one, `SpeechGlossary.decode` decides per window whether
+    /// the glossary decode is tried and whether its result is kept; otherwise the plain decode simply continues.
     func transcribe(_ pcm: ArraySlice<Float>, limit: Int) throws -> DecodedWindow {
         let (feats, t) = mel.features(pcm)
         guard t > 0 else { return DecodedWindow(rawText: "", language: nil, text: "", tokens: 0, hitTokenLimit: false, headerCorrected: false, rejectedHeaderToken: nil) }
         let audio = try encode(feats, frames: t)
-        var plain = try start(prefix, audio: audio, limit: limit), tried = false
-        if decodePrefix != prefix {
-            while plain.generated.count < SpeechGlossary.englishHeader.count { guard try advance(&plain, limit: limit) else { break } }
-            if SpeechGlossary.tries(plainHeader: plain.generated) {
-                var biased = try start(decodePrefix, audio: audio, limit: limit)
-                while try advance(&biased, limit: limit) {}
-                var result = window(biased)
-                if SpeechGlossary.keeps(generated: biased.generated, text: result.text, terms: glossaryTerms) { result.glossary = "kept"; return result }
-                tried = true
-            }
-        }
-        while try advance(&plain, limit: limit) {}
-        var result = window(plain); if tried { result.glossary = "rejected" }
+        let (decoding, outcome) = try SpeechGlossary.decode(plain: start(prefix, audio: audio, limit: limit), glossary: decodePrefix != prefix,
+                                                            biased: { try start(decodePrefix, audio: audio, limit: limit) }, text: { window($0).text }, terms: glossaryTerms)
+        var result = window(decoding); result.glossary = outcome?.rawValue
         return result
     }
 }
@@ -419,7 +407,7 @@ private func transcribe(requestFile: URL) throws {
             record.merge(["rawText": result.rawText, "language": result.language ?? NSNull(), "tokens": result.tokens, "hitTokenLimit": result.hitTokenLimit,
                           "headerCorrected": result.headerCorrected, "rejectedHeaderToken": result.rejectedHeaderToken ?? NSNull(),
                           "elapsedSeconds": round3(nowSeconds() - started)]) { $1 }
-            if let outcome = result.glossary { record["glossary"] = outcome; stats[outcome == "kept" ? "glossaryKept" : "glossaryRejected", default: 0] += 1 }
+            if let outcome = result.glossary { record["glossary"] = outcome; stats["glossary" + outcome.capitalized, default: 0] += 1 }
             if result.hitTokenLimit {
                 stats["tokenLimitHits", default: 0] += 1
                 uncertainties.append("ASR reached its token limit for \(chunk.path) at \(clock(window.startMs)); transcription may be truncated.")
@@ -435,7 +423,7 @@ private func transcribe(requestFile: URL) throws {
                 }
                 segments.append(segment)
             }
-        } catch is Stopped { throw Stopped() }
+        } catch is SpeechStopped { throw SpeechStopped() }
         catch {
             consecutiveFailures += 1; stats["failedWindows", default: 0] += 1
             record["error"] = String(String(describing: error).prefix(500))
@@ -463,6 +451,7 @@ private func transcribe(requestFile: URL) throws {
         for window in planners[source, default: SpeechWindowPlanner()].finish() { try decode(window) }
     }
     try throwIfStopped()
+    if let failed = stats["glossaryFailed"] { uncertainties.append("The glossary decode failed on \(failed) English window(s); those windows use the decode without the glossary.") }
     let wall = nowSeconds() - wall0, cpu = cpuSeconds() - cpu0
     var engineInfo: [String: Any] = ["helper": "local-speech", "computeUnits": "cpuAndNeuralEngine", "loadSeconds": round3(loaded - wall0),
                                      "wallSeconds": round3(wall), "cpuSeconds": round3(cpu), "audioSeconds": round3(audioSeconds)]
@@ -546,7 +535,7 @@ private func selftest(model: URL, computeUnits: MLComputeUnits, unitsLabel: Stri
                 try transcribe(requestFile: URL(fileURLWithPath: request))
             default: throw SpeechFailure("Usage: local-speech selftest --model DIR | transcribe --request FILE")
             }
-        } catch is Stopped {
+        } catch is SpeechStopped {
             removePendingFiles(); FileHandle.standardError.write(Data("Stopped.\n".utf8)); exit(143)
         } catch {
             removePendingFiles(); FileHandle.standardError.write(Data("\(error)\n".utf8)); exit(1)

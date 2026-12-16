@@ -12,6 +12,19 @@ struct SpeechFailure: Error, CustomStringConvertible {
     let description: String
     init(_ text: String) { description = text }
 }
+/// A stop request (SIGTERM, SIGINT) observed between model calls.
+struct SpeechStopped: Error {}
+
+/// One greedy decode, advanced a token at a time. `advance` takes the pending token and computes the next; it returns
+/// false once decoding has ended (end of text or the token limit).
+protocol SpeechDecoding {
+    var generated: [Int] { get }
+    var hitLimit: Bool { get }
+    mutating func advance() throws -> Bool
+}
+/// What happened to a window's glossary decode: its text was used, the plain decode's was, or it failed and the plain
+/// decode's was.
+enum SpeechGlossaryOutcome: String { case kept, rejected, failed }
 
 /// Upper bound on generated tokens for a window: ceil(8 x seconds) + 16. Normal speech
 /// stays well below it; a runaway repetition stops here instead of at the cache size.
@@ -154,8 +167,30 @@ enum SpeechGlossary {
     /// window keeps its plain decode.
     static let englishHeader = [SpeechHeaderRule.languageToken, SpeechHeaderRule.english]
     static func tries(plainHeader: [Int]) -> Bool { plainHeader == englishHeader }
-    static func keeps(generated: [Int], text: String, terms: [String]) -> Bool {
-        generated.starts(with: englishHeader) && !recites(text, terms: terms)
+    /// A glossary decode replaces the plain one only when it is complete English speech: the English header, the text
+    /// marker, some text, ended before its token limit, and no recital of the glossary.
+    static func keeps(generated: [Int], text: String, hitLimit: Bool, terms: [String]) -> Bool {
+        generated.starts(with: englishHeader + [SpeechHeaderRule.asrText]) && !text.isEmpty && !hitLimit && !recites(text, terms: terms)
+    }
+    /// Decodes one window. The plain decode always survives: with a glossary, it stops after its language header; on
+    /// English the glossary decode runs, and unless `keeps` accepts it (or it fails) the plain decode continues where it
+    /// stopped. Only a stop request ends the window from inside the glossary decode.
+    static func decode<D: SpeechDecoding>(plain start: D, glossary: Bool, biased: () throws -> D, text: (D) -> String, terms: [String]) throws
+        -> (decoding: D, outcome: SpeechGlossaryOutcome?) {
+        var plain = start, outcome: SpeechGlossaryOutcome? = nil
+        if glossary {
+            while plain.generated.count < englishHeader.count { guard try plain.advance() else { break } }
+            if tries(plainHeader: plain.generated) {
+                do {
+                    var decoding = try biased()
+                    while try decoding.advance() {}
+                    if keeps(generated: decoding.generated, text: text(decoding), hitLimit: decoding.hitLimit, terms: terms) { return (decoding, .kept) }
+                    outcome = .rejected
+                } catch let stop as SpeechStopped { throw stop } catch { outcome = .failed }
+            }
+        }
+        while try plain.advance() {}
+        return (plain, outcome)
     }
     /// Three or more glossary terms in a row, separated only by commas, are a recital, not speech.
     static func recites(_ text: String, terms: [String]) -> Bool {
@@ -187,7 +222,7 @@ struct SpeechPrompt: Equatable {
 /// way: keep the model's choice when it is Chinese, English or None; otherwise take the best allowed
 /// token still visible, else Chinese. A corrected header marks the window for review.
 enum SpeechHeaderRule {
-    static let languageToken = 11528, chinese = 8453, english = 6364, none = 2240
+    static let languageToken = 11528, chinese = 8453, english = 6364, none = 2240, asrText = 151704
     static let allowed: Set<Int> = [chinese, english, none]
     struct Candidate: Equatable { let id: Int; let value: Float }
 
