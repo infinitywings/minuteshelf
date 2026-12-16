@@ -199,11 +199,15 @@ function meetingOff(data, id) {
   return data.exists(['meetings', id]) ? accessOff(data, id) : data.exists(['trash', id]) && accessOff(data, id, 'trash');
 }
 
+// The newest run that is ready, or whose transcript stage finished before a later stage failed or paused: a
+// finished transcript stays available. A run still in progress counts only once it is ready.
 function latestRun(data, id) {
   const runs = data.entries(['meetings', id, 'outputs']).filter(entry => entry.isDirectory() && RUN_ID.test(entry.name)).flatMap(entry => {
     const job = data.json(['meetings', id, 'outputs', entry.name, 'job.json']);
-    if (!object(job) || job.id !== entry.name || job.meetingId !== id || job.status !== 'ready') return [];
-    return [{ id: entry.name, completedAt: str(job.completedAt, 100) || str(job.createdAt, 100) || '' }];
+    if (!object(job) || job.id !== entry.name || job.meetingId !== id) return [];
+    if (job.status === 'ready') return [{ id: entry.name, status: 'ready', completedAt: str(job.completedAt, 100) || str(job.createdAt, 100) || '' }];
+    if (!['failed', 'paused', 'interrupted'].includes(job.status) || !Array.isArray(job.completedStages) || !job.completedStages.includes('transcript')) return [];
+    return [{ id: entry.name, status: job.status, stoppedAt: str(job.stage, 50), completedAt: str(job.updatedAt, 100) || str(job.createdAt, 100) || '' }];
   });
   return runs.sort((a, b) => b.completedAt.localeCompare(a.completedAt))[0] || null;
 }
@@ -215,7 +219,7 @@ function transcriptLines(data, id, run) {
     let value; try { value = line ? JSON.parse(line) : null; } catch { return []; }
     if (!object(value) || typeof value.id !== 'string' || typeof value.text !== 'string') return [];
     return [{ id: value.id, startMs: num(value.startMs), endMs: num(value.endMs), source: str(value.source, 50), speaker: str(value.speaker, 200),
-      language: str(value.language, 100), text: value.text, ...(value.reviewRequired === true ? { reviewRequired: true } : {}) }];
+      language: str(value.language, 100), text: value.text, ...(value.reviewRequired === true ? { reviewRequired: true, reviewReason: str(value.reviewReason, 1000) || 'Check the original audio.' } : {}) }];
   }).sort((a, b) => (a.startMs ?? 0) - (b.startMs ?? 0) || (a.endMs ?? 0) - (b.endMs ?? 0)); // Older runs may list one source after the other.
 }
 
@@ -607,13 +611,14 @@ const TOOLS = [
         contextDocuments: list('contextDocuments', parts.contextDocuments(), SECTION.contextDocuments),
         contextPack: pack && !pack.error ? { terms: list('terms', pack.terms, SECTION.terms), brief: text('brief', pack.brief, SECTION.brief),
           sources: list('sources', pack.sources, SECTION.sources), origin: pack.origin, updatedAt: pack.updatedAt } : pack,
-        analysis: run ? { runId: run.id, completedAt: run.completedAt } : { runId: null, message: 'This meeting has not been analysed. In MinuteShelf, open the meeting and choose Review & analyze.' },
+        analysis: run ? { runId: run.id, completedAt: run.completedAt, ...(run.status === 'ready' ? {} : { status: run.status, stoppedAt: run.stoppedAt,
+          message: `This analysis stopped at its ${run.stoppedAt || 'next'} stage (${run.status}); its transcript is complete. There is no summary or screen description from it until it is retried in MinuteShelf.` }) } : { runId: null, message: 'This meeting has not been analysed. In MinuteShelf, open the meeting and choose Review & analyze.' },
         summary: trimmed ? { ...trimmed, ...(budget < 0 ? { truncated: true, hint: 'Use search with kinds ["summary"] for the remaining items.' } : {}) } : null,
         ...(Object.keys(more).length ? { more: { ...more, hint: 'Call get_meeting again with part set to one of these names for the rest of it.' } } : {}) };
       return dataResult(value, [`meeting ${meeting.id}`, 'title, notes n000001, bookmarks, summary items with their cited evidence IDs, and the context pack']);
     } },
   { name: 'get_transcript', title: 'Get transcript lines',
-    description: 'Transcript lines of a meeting from its latest completed analysis, in time order, each with its evidence ID (t000001), time in milliseconds from the start of the recording, audio source and text. Filter by time range and source. Paged.',
+    description: 'Transcript lines of a meeting from its latest analysis with a finished transcript, in time order, each with its evidence ID (t000001), time in milliseconds from the start of the recording, audio source and text. Filter by time range and source. Paged.',
     inputSchema: { type: 'object', additionalProperties: false, required: ['meeting_id'], properties: { meeting_id: meetingId,
       from_ms: ms('Only lines that end at or after this time.'), to_ms: ms('Only lines that start at or before this time.'),
       source: { type: 'string', enum: ['microphone', 'system', 'imported'], description: 'microphone: the operator\'s microphone; system: sound played by the computer; imported: a transcript the user supplied.' },
@@ -660,7 +665,8 @@ const TOOLS = [
         try {
           if (kinds.has('notes')) add('notes', 'n000001', notes(data, meeting.id));
           if (meeting.run) {
-            if (kinds.has('transcript')) for (const line of transcriptLines(data, meeting.id, meeting.run)) add('transcript', line.id, line.text, { startMs: line.startMs, endMs: line.endMs, source: line.source });
+            if (kinds.has('transcript')) for (const line of transcriptLines(data, meeting.id, meeting.run)) add('transcript', line.id, line.text, { startMs: line.startMs, endMs: line.endMs, source: line.source,
+              ...(line.reviewRequired ? { reviewRequired: true, reviewReason: line.reviewReason } : {}) });
             if (kinds.has('screens')) for (const e of screenEvents(data, meeting.id, meeting.run) || []) add('screens', e.id, [e.title, e.contentType, ...e.visibleFacts].join('\n'), { startMs: e.startMs, endMs: e.endMs });
             if (kinds.has('summary')) { const s = summary(data, meeting.id, meeting.run); if (s) for (const group of SUMMARY_GROUPS) s[group].forEach((item, i) => add('summary', `summary.${group}[${i}]`, item.text, { evidenceRefs: item.evidence_refs })); }
           }

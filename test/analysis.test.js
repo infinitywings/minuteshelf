@@ -161,10 +161,10 @@ test('the context pack glossary reaches the Neural Engine transcriber as ordered
   const pack = path.join(f.store.dir(f.meeting.id), 'context', 'pack.json'); fs.mkdirSync(path.dirname(pack), { recursive: true });
   const write = glossary => fs.writeFileSync(pack, JSON.stringify({ schemaVersion: 1, glossary, brief: 'Never sent to the transcriber.', sources: [], origin: { by: 'operator', agent: null, proposalId: null, upcomingId: null }, updatedAt: '2026-12-05T00:00:00Z' }));
   write([{ term: 'Kalman filter', aliases: ['common filter'], kind: 'term', weight: 2 }, { term: 'PyTorch', aliases: ['gecko'], kind: 'acronym', weight: 5 },
-    { term: 'Lyapunov', aliases: [], kind: 'person', weight: 2 }, { term: 'line\nbreak', aliases: [], kind: 'term', weight: 5 }]);
+    { term: 'Lyapunov', aliases: [], kind: 'person', weight: 2 }]);
   const first = start(f); await idle(f.manager);
   assert.equal(f.manager.result(f.meeting.id, first.id).job.status, 'ready');
-  assert.deepEqual(seen, [['PyTorch', 'Kalman filter', 'Lyapunov']], 'terms only, highest weight first, ties in list order, invalid terms dropped');
+  assert.deepEqual(seen, [['PyTorch', 'Kalman filter', 'Lyapunov']], 'terms only, highest weight first, ties in list order');
   const inputs = JSON.parse(fs.readFileSync(path.join(f.store.dir(f.meeting.id), 'outputs', first.id, 'inputs.json'), 'utf8'));
   assert.deepEqual(inputs.glossary, ['PyTorch', 'Kalman filter', 'Lyapunov'], 'the run records which terms were sent');
   write([{ term: 'PyTorch', aliases: [], kind: 'acronym', weight: 5 }]);
@@ -173,8 +173,53 @@ test('the context pack glossary reaches the Neural Engine transcriber as ordered
   assert.notEqual(second.fingerprint, first.fingerprint); assert.deepEqual(seen[1], ['PyTorch']);
   fs.rmSync(pack); const third = start(f); await idle(f.manager);
   assert.deepEqual(seen[2], []); assert.equal('glossary' in JSON.parse(fs.readFileSync(path.join(f.store.dir(f.meeting.id), 'outputs', third.id, 'inputs.json'), 'utf8')), false, 'no pack, no glossary field');
+  // A pack the Files tab reports as invalid is not used in part: one invalid term, and no term reaches the transcriber.
+  write([{ term: 'PyTorch', aliases: [], kind: 'acronym', weight: 5 }, { term: 'line\nbreak', aliases: [], kind: 'term', weight: 5 }]);
+  assert.equal(f.manager.pack(f.meeting.id).error, 'The context pack file is invalid: glossary[1].term must be one line without control characters.');
+  const invalid = start(f); await idle(f.manager);
+  assert.deepEqual(seen[3], [], 'an invalid pack gives no glossary');
+  assert.ok(f.manager.result(f.meeting.id, invalid.id).job.warnings.some(w => /context pack could not be read.*no glossary was used/.test(w)), 'and the run says so');
   settings.tasks.transcription = { provider: 'local-qwen', model: 'synthetic-stt', endpoint: '', authentication: 'none' }; f.setSettings(settings); write([{ term: 'PyTorch', aliases: [], kind: 'acronym', weight: 5 }]);
-  start(f); await idle(f.manager); assert.deepEqual(seen[3], [], 'other transcribers get no glossary');
+  start(f); await idle(f.manager); assert.deepEqual(seen[4], [], 'other transcribers get no glossary');
+});
+test('a retry survives an upgrade and an equivalent pack rewrite, but not a changed brief', async t => {
+  const packs = require('../server/context-pack');
+  let attempts = 0; const f = fixture(t, { generate: async () => ++attempts % 2 ? { text: 'invalid synthetic model JSON', provider: 'test', model: 'test-model' } : response() });
+  const failed = async () => { const job = start(f); await idle(f.manager); assert.equal(f.manager.jobs(f.meeting.id).find(j => j.id === job.id).status, 'failed'); return job; };
+  // A run started before 0.4.0 had no brief field in its context.
+  const old = await failed(), directory = path.join(f.store.dir(f.meeting.id), 'outputs', old.id);
+  const inputs = JSON.parse(fs.readFileSync(path.join(directory, 'inputs.json'), 'utf8')); delete inputs.context.brief;
+  const job = JSON.parse(fs.readFileSync(path.join(directory, 'job.json'), 'utf8')); job.fingerprint = revision(inputs); fs.writeFileSync(path.join(directory, 'job.json'), JSON.stringify(job));
+  start(f, { retryRunId: old.id }); await idle(f.manager);
+  assert.equal(f.manager.result(f.meeting.id, old.id).job.status, 'ready', 'an upgrade alone does not change what the analysis uses');
+  const input = preferences(); input.uploads.contextDocuments = true; f.setSettings(input);
+  const write = (brief, proposal) => packs.writePack(f.store.dir(f.meeting.id), packs.makePack(packs.parseContent({ brief, sources: [{ title: 'Thread' }] }).value, { by: 'agent', agent: 'codex', proposalId: proposal }));
+  write('Background', 'p-1'); const withBrief = await failed();
+  write('Background', 'p-2'); // The same content again, from a new proposal and at a new time.
+  start(f, { retryRunId: withBrief.id }); await idle(f.manager);
+  assert.equal(f.manager.result(f.meeting.id, withBrief.id).job.status, 'ready', 'an equivalent rewrite keeps the completed stages');
+  write('Background', 'p-3'); const third = await failed();
+  write('Changed background', 'p-4');
+  assert.throws(() => start(f, { retryRunId: third.id }), /changed/, 'a changed brief changes the summary input');
+});
+test('recognition warnings reach the summary and the brief keeps its sources and reaches every summary section', async t => {
+  const packs = require('../server/context-pack');
+  const prompts = []; const f = fixture(t, { generate: async options => { prompts.push(options.prompt); return response(); } });
+  const input = preferences(); input.uploads.contextDocuments = true; f.setSettings(input);
+  const sources = Array.from({ length: 50 }, (_, i) => ({ title: `SOURCE-${i}`, url: `https://example.com/${i}` }));
+  packs.writePack(f.store.dir(f.meeting.id), packs.makePack(packs.parseContent({ brief: 'BRIEF-START ' + 'b'.repeat(59000) + ' BRIEF-END', sources }).value, { by: 'agent', agent: 'codex' }));
+  await f.artifacts.importDocument(f.meeting.id, 'big.txt', Readable.from([Buffer.from('d'.repeat(400000))]), 400000);
+  const lines = Array.from({ length: 60 }, (_, i) => ({ source: 'system', startMs: i * 100, endMs: i * 100 + 90, text: `line ${i} ${'w'.repeat(900)}`,
+    ...(i === 3 ? { reviewRequired: true, reviewReason: 'Recognition reached its length limit; the text may be truncated or repeated.' } : {}) }));
+  const job = start(f, { transcript: JSON.stringify(lines) }); await idle(f.manager);
+  const result = f.manager.result(f.meeting.id, job.id), background = result.evidence.find(e => e.provenance?.contextPack);
+  assert.match(background.text, /BRIEF-START b+ BRIEF-END/, 'the whole brief, though documents fill the rest of the budget');
+  for (const source of sources) assert.ok(background.text.includes(source.title) && background.text.includes(source.url), `${source.title} is kept`);
+  const transcriptPrompts = prompts.filter(p => /line \d+ w/.test(p));
+  assert.ok(transcriptPrompts.length >= 3, 'a long transcript takes several summary sections');
+  for (const prompt of transcriptPrompts) assert.match(prompt, new RegExp(`"id":"${background.id}"[^}]*BRIEF-START`), 'every section sees the prepared background under its evidence ID');
+  assert.match(prompts.find(p => /line 3 w/.test(p)), /"review":"Recognition reached its length limit/, 'a flagged line carries its warning to the summary');
+  assert.match(prompts[0], /needs review/i, 'the summary is told how to treat flagged lines');
 });
 test('a two-source transcript is in meeting-time order, and its line IDs follow that order', async t => {
   // The Neural Engine helper plans each source on its own and flushes them by source name: all microphone windows can

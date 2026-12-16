@@ -116,6 +116,7 @@ function readPack(file) {
   let stat;
   try { stat = fs.lstatSync(file); } catch (error) { if (['ENOENT', 'ENOTDIR'].includes(error.code)) return null; throw error; }
   if (!stat.isFile()) throw fail('The context pack is not a regular file.', 409);
+  if (stat.size > 4 * 1024 * 1024) throw fail('The context pack file is larger than any valid pack. Delete it and add the context again.', 422);
   let value;
   try { value = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { throw fail('The context pack file is damaged. Delete it and add the context again.', 422); }
   if (!object(value) || value.schemaVersion !== SCHEMA || !object(value.origin)) throw fail('The context pack file has an unknown format.', 422);

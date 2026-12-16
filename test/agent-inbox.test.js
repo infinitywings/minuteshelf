@@ -289,7 +289,6 @@ test('agent storage has a quota, receipts stay small, and nothing is applied whe
 
 test('a context folder or pack that is a link is never read, used or deleted, even when it points into another meeting', async t => {
   const f = fixture(t), request = await listen(t, f);
-  const { meetingGlossary } = require('../server/local-speech');
   const { AnalysisManager } = require('../server/analysis-manager');
   // The other meeting has a pack; this meeting's context folder links to the other's.
   packs.writePack(f.store.dir(f.other.id), packs.makePack(packs.parseContent({ glossary: [{ term: 'OTHER-TERM' }], brief: 'OTHER-BRIEF' }).value, { by: 'operator' }));
@@ -302,20 +301,20 @@ test('a context folder or pack that is a link is never read, used or deleted, ev
     assert.doesNotMatch(JSON.stringify(response.body), /OTHER/);
   }
   assert.equal(fs.existsSync(otherPack), true, 'the other meeting keeps its pack');
-  assert.deepEqual(meetingGlossary(f.store.dir(f.meeting.id)), []);
   const analysis = new AnalysisManager({ store: f.store, artifacts: f.runtime.artifacts, dataDirectory: f.root, exports: { active: () => [] } });
+  assert.match(analysis.pack(f.meeting.id).error, /not a regular local folder/, 'no glossary and no brief');
   assert.match(analysis.brief(f.meeting.id).error, /not a regular local folder/);
   // A pack file that is a link, in a real context folder.
   fs.unlinkSync(context); fs.mkdirSync(context); fs.symlinkSync(otherPack, path.join(context, 'pack.json'));
   assert.equal((await request('GET', route)).status, 409);
   assert.equal((await request('DELETE', route, {})).status, 409);
-  assert.deepEqual(meetingGlossary(f.store.dir(f.meeting.id)), []);
+  assert.match(analysis.pack(f.meeting.id).error, /not a regular file/);
   assert.equal(fs.existsSync(otherPack), true);
   // The meetings folder itself as a link: nothing below it is used.
   const real = path.join(f.root, 'real-meetings');
   fs.renameSync(f.store.root, real); fs.symlinkSync(real, f.store.root);
   assert.equal((await request('GET', `/api/meetings/${f.other.id}/context-pack`)).status, 409);
-  assert.deepEqual(meetingGlossary(f.store.dir(f.other.id)), []);
+  assert.match(analysis.pack(f.other.id).error, /not a regular local folder/);
 });
 
 test('a pack that cannot be read or validated is never replaced by an agent', t => {
