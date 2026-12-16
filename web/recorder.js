@@ -16,7 +16,7 @@ const audioIndexes = new Map();
 let permissionState = null, permissionTask = null, archiveRoot = '', settingsReturnFocus = null, closeTask = null, composingText = false;
 let nativeShell = false, desktopStatus = null, desktopSettingsError = null, desktopStateSignature = '';
 let desktopCommandQueue = Promise.resolve(), pendingDesktopCommands = 0;
-let recordingCommandQueue = Promise.resolve(), pendingRecordingCommands = 0;
+let recordingCommandQueue = Promise.resolve(), pendingRecordingCommands = 0, recordingCommandInFlight = null, activeRecordingIds = null;
 let catalogRefreshRevision = 0;
 let meetingMutationInFlight = false;
 const renderedLists = new WeakMap();
@@ -56,7 +56,7 @@ function desktopSnapshot() {
     activeRecording:active ? { id:active.id, title:active.title || 'Active recording', status:active.status,
       micEnabled:!!active.capture?.micEnabled,
       microphoneSelected:!!(active.capture?.micAuthorized ?? active.selection?.microphone),
-      warning:recordingHealthWarning(active) } : null,
+      warning:recordingHealthWarning(active), pendingCommand:recordingCommandInFlight?.id === active.id ? recordingCommandInFlight.action : null } : null,
     archivePath:archiveRoot, freeBytes:Number.isFinite(desktopStatus?.freeBytes) ? desktopStatus.freeBytes : null,
     notesDirty, message:$('message-bar').hidden ? '' : $('message').textContent, messageKind:$('message-bar').hidden ? '' : $('message-bar').dataset.kind,
     settings:{ checking:!!permissionTask, error:desktopSettingsError,
@@ -131,8 +131,10 @@ async function desktopCaptureAction(action, payload) {
   if (!active || !['recording','paused'].includes(active.status)) throw new Error('That recording is no longer available for this action.');
   if ((action === 'pause' && active.status !== 'recording') || (action === 'resume' && active.status !== 'paused')) throw new Error('Recording state changed. Check the current controls and try again.');
   if (action === 'mic' && !(active.capture?.micAuthorized ?? active.selection?.microphone)) throw new Error('Microphone recording was not enabled for this session.');
-  await post(`/api/meetings/${payload.id}/${action}`, action === 'mic' ? { enabled:payload.enabled } : {});
-  await refresh();
+  try { await post(`/api/meetings/${payload.id}/${action}`, action === 'mic' ? { enabled:payload.enabled } : {}); }
+  catch (error) { throw action === 'stop' ? new Error(`Stop could not be confirmed. Check the MinuteShelf item in the menu bar. ${error.message}`) : error; }
+  // The command was carried out; a failed refresh after it is a polling error.
+  await refresh().catch(reportPollingError);
 }
 // Recording commands have their own queue. An input-method composition, a
 // quit or close lock, a meeting load or a permission request never refuses
@@ -141,11 +143,16 @@ async function desktopCaptureAction(action, payload) {
 const recordingActions = ['pause','resume','stop','mic'];
 function dispatchRecordingCommand({ action, payload }) {
   if (!connected) return Promise.resolve(false);
+  // A second Stop for the same recording while one is in flight is the same request.
+  if (action === 'stop' && recordingCommandInFlight?.action === 'stop' && recordingCommandInFlight.id === payload.id) return recordingCommandInFlight.result;
   pendingRecordingCommands++; publishDesktopState();
+  const command = { action, id:payload.id };
   const result = recordingCommandQueue.then(async () => {
+    recordingCommandInFlight = command; renderRecordingCommand(); publishDesktopState();
     try { await desktopCaptureAction(action, payload); return true; }
     catch (error) { showMessage(error.message, 'recording'); return false; }
-  }).finally(() => { pendingRecordingCommands--; publishDesktopState(); });
+  }).finally(() => { pendingRecordingCommands--; if (recordingCommandInFlight === command) recordingCommandInFlight = null; renderRecordingCommand(); publishDesktopState(); });
+  command.result = result;
   recordingCommandQueue = result.then(() => undefined, () => undefined);
   return result;
 }
@@ -226,7 +233,6 @@ async function api(url, options = {}) {
 }
 const post = (url, value = {}) => api(url, { method:'POST', body:JSON.stringify(value) });
 const run = fn => async () => { try { await fn(); } catch (error) { showMessage(error.message); } };
-const runRecording = fn => async () => { try { await fn(); } catch (error) { showMessage(error.message, 'recording'); } };
 function captureKind() { return $('capture-kind').value === 'display' ? 'display' : 'window'; }
 function selectedCaptureTarget() { return { kind:captureKind(), id:Number($('window').value) }; }
 // The server keeps a preview for 120 s from when it was taken. Expire it
@@ -544,6 +550,7 @@ async function refresh() {
   dismissedPollingError = '';
   window.meetingAnalysis?.setAvailable(status.processingAvailable === true);
   desktopStatus = status; localProjects = projects; meetingCatalog = meetings; deletedMeetings = trashed; renderProjectNavigation();
+  announceEndedRecordings(status.active, meetings);
   connected = true; $('auth').hidden = true; $('connection').textContent = status.active.length ? 'Recorder running' : 'Connected locally';
   $('connection').classList.toggle('recording', status.active.length > 0);
   $('storage').textContent = `${(status.freeBytes / 1e9).toFixed(1)} GB free`;
@@ -568,6 +575,17 @@ async function refresh() {
   }
   if (refreshRevision !== catalogRefreshRevision) return;
   firstRefresh = false; publishDesktopState();
+}
+// However a recording ended (Stop here, the menu bar, quit, or the recorder
+// itself), one that left unfinished or missing media is announced and stays
+// until dismissed.
+function announceEndedRecordings(active, meetings) {
+  const ids = new Set(active.map(m => m.id));
+  for (const id of activeRecordingIds || []) {
+    const ended = !ids.has(id) && meetings.find(m => m.id === id);
+    if (ended && ['partial','failed'].includes(ended.status)) showMessage(`“${ended.title}” ended with unfinished or missing media. Open it to see what was saved and recover unfinished media.`, 'recording');
+  }
+  activeRecordingIds = ids;
 }
 function showView(name) {
   view = name;
@@ -779,7 +797,6 @@ function renderMeeting(value, initial) {
   showView('meeting'); $('heading').textContent = m.title;
   const active = ['recording','paused'].includes(m.status), live = active || m.status === 'finalizing';
   $('export-media').disabled = live || m.status === 'starting' || artifactState?.exports.some(e => e.purpose !== 'playback' && ['processing','queued'].includes(e.status));
-  $('state').textContent = stateNames[m.status] || m.status;
   const project = localProjects.find(p => p.id === value.projectId);
   $('meeting-date').textContent = new Date(m.createdAt).toLocaleString('en-US', {month:'long',day:'numeric',hour:'2-digit',minute:'2-digit'});
   $('meeting-duration').textContent = seconds(m.durationSeconds);
@@ -804,6 +821,7 @@ function renderMeeting(value, initial) {
   $('target').textContent = `${sourceLabel} · ${m.preset.fps} fps · ${m.audioScope === 'all-system' ? 'System audio: on' : 'System audio: off'}`;
   $('stop').hidden = !active; $('pause').hidden = !active; $('pause').textContent = m.status === 'paused' ? 'Resume' : 'Pause';
   $('mic-toggle').hidden = !active || !m.capture?.micAuthorized; $('mic-toggle').textContent = m.capture?.micEnabled ? 'Stop Recording Microphone' : 'Record Microphone';
+  renderRecordingCommand();
   $('recover').hidden = live || !m.interruptedTail?.length;
   $('bookmark').disabled = !active;
   $('clock').textContent = `Duration ${seconds(m.durationSeconds)}`;
@@ -839,6 +857,14 @@ function renderMeeting(value, initial) {
   if (playbackGroup === 'raw') updateSessionVideo();
   if (initial) { meetingPlayback = hasMeetingAudio() ? null : {status:'video-only'}; renderPlaybackState(); }
   if (meetingTab === 'playback' && !meetingPlayback) void ensureMeetingPlayback(true).catch(e => showMessage(e.message));
+}
+// While a recording command for the open meeting is in flight its buttons are
+// disabled, and a Stop shows at once instead of waiting for the save.
+function renderRecordingCommand() {
+  const m = current?.manifest; if (!m) return;
+  const pending = recordingCommandInFlight?.id === m.id ? recordingCommandInFlight.action : null;
+  for (const id of ['stop', 'pause', 'mic-toggle']) $(id).disabled = !!pending;
+  $('state').textContent = pending === 'stop' && ['recording','paused'].includes(m.status) ? 'Stop requested…' : stateNames[m.status] || m.status;
 }
 function hasMeetingAudio() { return clipIndex().hasAudio; }
 function resetMeetingAudio() {
@@ -1462,9 +1488,10 @@ for (const permission of ['screen','microphone']) {
   $(`settings-permission-${permission}-request`).onclick = run(() => settingsPermissionAction('settings-request-permission', permission));
   $(`settings-permission-${permission}-settings`).onclick = run(() => settingsPermissionAction('settings-open-permission', permission));
 }
-$('stop').onclick = runRecording(async () => { await post(`/api/meetings/${selected}/stop`); await refresh(); });
-$('pause').onclick = runRecording(async () => { await post(`/api/meetings/${selected}/${current.manifest.status === 'paused' ? 'resume' : 'pause'}`); await refresh(); });
-$('mic-toggle').onclick = runRecording(async () => { await post(`/api/meetings/${selected}/mic`, { enabled:!current.manifest.capture?.micEnabled }); await refresh(); });
+// The page's own buttons use the same queue and checks as the native ones.
+$('stop').onclick = () => dispatchRecordingCommand({ action:'stop', payload:{ id:selected } });
+$('pause').onclick = () => dispatchRecordingCommand({ action:current.manifest.status === 'paused' ? 'resume' : 'pause', payload:{ id:selected } });
+$('mic-toggle').onclick = () => dispatchRecordingCommand({ action:'mic', payload:{ id:selected, enabled:!current.manifest.capture?.micEnabled } });
 $('bookmark').onclick = run(async () => { await post(`/api/meetings/${selected}/bookmark`, { text:$('bookmark-text').value }); $('bookmark-text').value = ''; await refresh(); });
 $('recover').onclick = run(async () => { const result = await post(`/api/meetings/${selected}/recover`); showMessage(`Recovered ${countLabel(result.filter(r=>r.recovered).length, 'tail file')}; ${result.filter(r=>r.status==='unrecoverable').length} still unrecoverable. Originals preserved.`, 'info'); await refresh(); });
 $('notes').oninput = () => { if (meetingLoading || meetingMutationInFlight || !notesMeetingId) return; sizeNotes(); notesDirty = true; notesRevision++; $('notes-state').textContent = 'Unsaved'; clearTimeout(notesTimer); notesTimer = setTimeout(() => saveNotes().catch(error => showMessage(error.message)), 900); publishDesktopState(); };

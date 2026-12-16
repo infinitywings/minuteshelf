@@ -1755,10 +1755,71 @@ test('an unrelated notice cannot replace a recording message; dismissing it can'
   assert.equal(await native.window.MeetingArchiveDesktop.dispatch('stop', { id:'A' }), false);
   assert.equal(native.window.MeetingArchiveDesktop.snapshot().messageKind, 'recording');
   for (const id of ['stop', 'pause', 'mic-toggle']) {
-    const web = harness(() => { throw new Error('Recorder did not answer'); }); web.load(liveMeeting()); web.run("selected='live';");
+    const web = harness(() => { throw new Error('Recorder did not answer'); }); web.load(liveMeeting()); web.run("selected='live'; connected=true;");
     await web.get(id).click();
     assert.equal(web.window.MeetingArchiveDesktop.snapshot().messageKind, 'recording', id);
   }
+});
+
+// Stop answers at once, cannot be sent twice, says plainly when it could not
+// be confirmed, and a recording that ends needing attention is announced.
+function liveStopHarness(stop, { catalog = () => [{ ...catalogMeeting('live'), status:'recording' }], active = () => [liveMeeting().manifest], refreshFails = false } = {}) {
+  const requests = [];
+  const ui = harness((url, options) => {
+    requests.push([url, options.method || 'GET']);
+    if (url === '/api/status') return { ...statusFixture, active:active() };
+    if (url === '/api/meetings') return catalog();
+    if (url === '/api/projects') { if (refreshFails) throw new Error('Project index damaged'); return []; }
+    if (url === '/api/meetings/live') return liveMeeting();
+    if (url === '/api/meetings/live/stop' && options.method === 'POST') return stop();
+    throw new Error(url);
+  });
+  ui.run('connected=true;'); ui.load(liveMeeting());
+  return { ui, stops:() => requests.filter(([url, method]) => url.endsWith('/stop') && method === 'POST').length };
+}
+
+test('web Stop says Stop requested at once, disables the recording buttons and is sent once', async () => {
+  const pending = deferred(), { ui, stops } = liveStopHarness(() => pending.promise);
+  const stopping = ui.get('stop').click(); await tick(); await tick();
+  assert.equal(ui.get('state').textContent, 'Stop requested…');
+  for (const id of ['stop', 'pause', 'mic-toggle']) assert.equal(ui.get(id).disabled, true, id);
+  ui.run('desktopStatus = { active:[current.manifest] };');
+  assert.equal(ui.window.MeetingArchiveDesktop.snapshot().activeRecording.pendingCommand, 'stop');
+  const again = ui.get('stop').click(); await tick();
+  assert.equal(stops(), 1, 'a second click while Stop is in flight sends nothing');
+  assert.equal(again, stopping, 'it shares the Stop already in flight');
+  pending.resolve({}); await stopping;
+  assert.equal(ui.get('stop').disabled, false); assert.equal(ui.window.MeetingArchiveDesktop.snapshot().activeRecording.pendingCommand, null);
+});
+
+test('a Stop that is not confirmed says so and where to look', async () => {
+  const { ui } = liveStopHarness(() => { throw new Error('The recording command has not been confirmed. Check the menu bar status.'); });
+  await ui.get('stop').click();
+  assert.match(ui.get('message').textContent, /^Stop could not be confirmed\. Check the MinuteShelf item in the menu bar\./);
+  assert.equal(ui.window.MeetingArchiveDesktop.snapshot().messageKind, 'recording');
+  assert.equal(ui.get('state').textContent, 'Recording');
+});
+
+test('a recording command that succeeded is reported as done even if the refresh after it fails', async () => {
+  const { ui } = liveStopHarness(() => ({}), { refreshFails:true });
+  ui.run('selected = null;');
+  assert.equal(await ui.run("dispatchRecordingCommand({ action:'stop', payload:{ id:'live' } })"), true);
+});
+
+test('a recording that ends with unfinished or missing media is announced until dismissed', async () => {
+  let status = 'recording', live = true;
+  const { ui } = liveStopHarness(() => ({}), { catalog:() => [{ ...catalogMeeting('live'), title:'Group meeting', status }], active:() => live ? [liveMeeting().manifest] : [] });
+  ui.run('selected = null; view = "home";');
+  await ui.run('refresh()'); assert.equal(ui.get('message').textContent, '');
+  live = false; status = 'partial'; await ui.run('refresh()');
+  assert.match(ui.get('message').textContent, /^“Group meeting” ended with unfinished or missing media\. Open it to see what was saved/);
+  assert.equal(ui.window.MeetingArchiveDesktop.snapshot().messageKind, 'recording');
+  await ui.run('refresh()'); ui.run("showMessage('Meeting renamed.', 'info')");
+  assert.match(ui.get('message').textContent, /^“Group meeting” ended/, 'it stays until dismissed');
+  const clean = liveStopHarness(() => ({}), { catalog:() => [{ ...catalogMeeting('live'), status:live ? 'recording' : 'recorded' }], active:() => live ? [liveMeeting().manifest] : [] });
+  live = true; clean.ui.run('selected = null; view = "home";'); await clean.ui.run('refresh()');
+  live = false; await clean.ui.run('refresh()');
+  assert.equal(clean.ui.get('message').textContent, '', 'a cleanly saved recording needs no announcement');
 });
 
 function readyToRecord(starts) {
