@@ -53,12 +53,17 @@ function parseContent(input) {
     seen.add(folded);
     glossary.push({ term, aliases: [...new Set(aliases)], kind, weight });
   });
+  // Every limit applies to the value as stored (normalized, encoded), so a pack
+  // this parser accepts always parses again when it is read back.
   let brief = '';
   if (input.brief !== undefined && input.brief !== null) {
     if (typeof input.brief !== 'string') reasons.push('brief must be text.');
     else if (input.brief.includes('\0')) reasons.push('brief contains a NUL character.');
-    else if (input.brief.length > LIMITS.brief) reasons.push(`brief is longer than ${LIMITS.brief} characters.`);
-    else brief = input.brief.normalize('NFC').trim();
+    else if (input.brief.length > 4 * LIMITS.brief) reasons.push(`brief is longer than ${LIMITS.brief} characters.`);
+    else {
+      const text = input.brief.normalize('NFC').trim();
+      if (text.length > LIMITS.brief) reasons.push(`brief is longer than ${LIMITS.brief} characters.`); else brief = text;
+    }
   }
   const sources = [];
   const list = input.sources === undefined ? [] : input.sources;
@@ -71,8 +76,8 @@ function parseContent(input) {
     let url = null, retrievedAt = null;
     if (source.url !== undefined && source.url !== null) {
       let parsed;
-      try { parsed = typeof source.url === 'string' && source.url.length <= LIMITS.url && !CONTROL.test(source.url) ? new URL(source.url) : null; } catch {}
-      if (!parsed || !['http:', 'https:'].includes(parsed.protocol)) reasons.push(`${label}.url must be an http or https address of at most ${LIMITS.url} characters.`);
+      try { parsed = typeof source.url === 'string' && source.url.length <= 4 * LIMITS.url && !CONTROL.test(source.url) ? new URL(source.url) : null; } catch {}
+      if (!parsed || !['http:', 'https:'].includes(parsed.protocol) || parsed.href.length > LIMITS.url) reasons.push(`${label}.url must be an http or https address of at most ${LIMITS.url} characters.`);
       else url = parsed.href;
     }
     if (source.retrievedAt !== undefined && source.retrievedAt !== null) {
@@ -122,22 +127,34 @@ function readPack(file) {
       upcomingId: typeof value.origin.upcomingId === 'string' ? value.origin.upcomingId : null }),
     updatedAt: typeof value.updatedAt === 'string' ? value.updatedAt : null };
 }
-// owner: the meeting or upcoming folder, already checked by the caller.
-function packFile(owner, nested) { return nested ? path.join(owner, 'context', 'pack.json') : path.join(owner, 'pack.json'); }
+// owner: the meeting folder (<data>/meetings/<id>, nested in context/) or the
+// upcoming folder (<data>/upcoming/<id>). The pack's path, once every folder
+// below the data folder on the way to it is a real folder and not a symbolic
+// link: a link could make one meeting read, use or delete another's pack.
+// A missing folder is not an error; the pack is then missing too.
+function packFile(owner, nested) {
+  for (const directory of [path.dirname(owner), owner, ...(nested ? [path.join(owner, 'context')] : [])]) {
+    try { realDirectory(directory); } catch (error) { if (error.code === 'ENOENT') break; throw error; }
+  }
+  return nested ? path.join(owner, 'context', 'pack.json') : path.join(owner, 'pack.json');
+}
 function writePack(owner, pack, { nested = true } = {}) {
   realDirectory(owner);
+  const file = packFile(owner, nested);
   if (nested) {
     const context = path.join(owner, 'context');
     fs.mkdirSync(context, { recursive: true, mode: 0o700 });
     realDirectory(context);
   }
-  atomicWrite(packFile(owner, nested), JSON.stringify(pack, null, 2) + '\n');
+  atomicWrite(file, JSON.stringify(pack, null, 2) + '\n');
   return pack;
 }
 function deletePack(owner, { nested = true } = {}) {
   realDirectory(owner);
   const file = packFile(owner, nested);
-  try { fs.lstatSync(file); } catch (error) { if (error.code === 'ENOENT') return false; throw error; }
+  let stat;
+  try { stat = fs.lstatSync(file); } catch (error) { if (error.code === 'ENOENT') return false; throw error; }
+  if (!stat.isFile()) throw fail('The context pack is not a regular file.', 409);
   fs.unlinkSync(file);
   return true;
 }

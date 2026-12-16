@@ -110,6 +110,7 @@ function fixture(t, { contract = { schemaVersion: 1, appVersion: '0.0.0-test' } 
 function start(t, dataDirectory, extraArgs = []) {
   const child = spawn(process.execPath, [SERVER, '--data', dataDirectory, ...extraArgs], { stdio: ['pipe', 'pipe', 'pipe'] });
   const stdout = [], waiting = []; let buffer = '', stderr = '';
+  child.stdout.setEncoding('utf8'); // A character split across two chunks stays whole.
   child.stdout.on('data', chunk => {
     buffer += chunk; let index;
     while ((index = buffer.indexOf('\n')) >= 0) {
@@ -317,6 +318,99 @@ test('access off returns only the ID and the fact that access is off, in every t
   assert.equal(data(await server.call('get_meeting', { meeting_id: ID.planning })).agentAccess, 'on', 'read: true is readable');
 });
 
+test('a readable meeting cannot show a switched-off meeting through links inside the data folder', async t => {
+  const context = fixture(t), meetings = path.join(context.root, 'meetings'), hidden = path.join(meetings, ID.hidden);
+  const files = path.join(meetings, '2026-11-10t12-00-00-000z-33333333'), folders = path.join(meetings, '2026-11-11t12-00-00-000z-44444444');
+  // Links to the switched-off meeting's own files, one per kind of content.
+  write(path.join(files, 'manifest.json'), manifest(path.basename(files), 'Linked files', '2026-11-10T12:00:00.000Z'));
+  fs.symlinkSync(path.join(hidden, 'user_notes.md'), path.join(files, 'user_notes.md'));
+  run(files, RUN_NEW, 'ready', '2026-11-10T13:00:00.000Z');
+  fs.symlinkSync(path.join(hidden, 'outputs', RUN_NEW, 'transcript.jsonl'), path.join(files, 'outputs', RUN_NEW, 'transcript.jsonl'));
+  fs.mkdirSync(path.join(files, 'context'));
+  fs.symlinkSync(path.join(hidden, 'context', 'pack.json'), path.join(files, 'context', 'pack.json'));
+  // Linked folders: the whole context folder and the whole outputs folder.
+  write(path.join(folders, 'manifest.json'), manifest(path.basename(folders), 'Linked folders', '2026-11-11T12:00:00.000Z'));
+  fs.symlinkSync(path.join(hidden, 'context'), path.join(folders, 'context'));
+  fs.symlinkSync(path.join(hidden, 'outputs'), path.join(folders, 'outputs'));
+  const server = start(t, context.link);
+  for (const id of [path.basename(files), path.basename(folders)]) {
+    const meeting = await server.call('get_meeting', { meeting_id: id });
+    assert.equal(meeting.isError, false);
+    assert.doesNotMatch(text(meeting), /HIDDEN/, id);
+    assert.equal(data(meeting).contextPack, null);
+    assert.equal(data(meeting).notes.text, '');
+    assert.doesNotMatch(text(await server.call('get_transcript', { meeting_id: id })), /HIDDEN/);
+  }
+  for (const kinds of [undefined, ['notes'], ['transcript']]) assert.equal(data(await server.call('search', { query: 'HIDDEN', ...(kinds ? { kinds } : {}) })).totalHits, 0);
+  assert.deepEqual(data(await server.call('list_meetings', { query: 'HIDDEN' })).meetings, []);
+  assert.equal(data(await server.call('status', {})).meetings.withTranscript, 1, 'only the planning meeting has a transcript of its own');
+});
+
+test('the app and the MCP server read every agent-access file the same way: only a missing file means readable', async t => {
+  const { AgentAccess } = require('../server/agent-access');
+  const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'minuteshelf-access-')));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const root = path.join(base, 'data'), meetings = path.join(root, 'meetings');
+  write(path.join(root, 'agent-contract.json'), { schemaVersion: 1, appVersion: '0.0.0-test', dataDirectory: root });
+  write(path.join(root, 'elsewhere.json'), { schemaVersion: 1, read: true });
+  const cases = [
+    ['missing', null, true],
+    ['read true', { schemaVersion: 1, read: true }, true],
+    ['read false', { schemaVersion: 1, read: false }, false],
+    ['no schema version', { read: true }, false],
+    ['unknown schema version', { schemaVersion: 2, read: true }, false],
+    ['read is not a boolean', { schemaVersion: 1, read: 'yes' }, false],
+    ['damaged JSON', '{not json', false],
+    ['a list', '[true]', false],
+    ['link to a readable file', file => fs.symlinkSync(path.join(root, 'elsewhere.json'), file), false],
+    ['dangling link', file => fs.symlinkSync(path.join(root, 'gone.json'), file), false],
+    ['a folder', file => fs.mkdirSync(file), false]];
+  const ids = cases.map((_, i) => `2026-12-01t00-00-00-000z-${String(i).padStart(8, '0')}`);
+  cases.forEach(([, sidecar], i) => {
+    const folder = path.join(meetings, ids[i]), file = path.join(folder, 'agent-access.json');
+    write(path.join(folder, 'manifest.json'), manifest(ids[i], `Case ${i}`, '2026-12-01T00:00:00.000Z'));
+    if (typeof sidecar === 'function') sidecar(file); else if (sidecar !== null) write(file, sidecar);
+  });
+  const app = new AgentAccess({ store: { dir: id => path.join(meetings, id) }, lifecycle: { root: path.join(root, 'trash') } });
+  const server = start(t, root);
+  for (const [index, [name, , readable]] of cases.entries()) {
+    assert.equal(app.read(ids[index]).read, readable, `app: ${name}`);
+    const result = data(await server.call('get_meeting', { meeting_id: ids[index] }));
+    assert.equal(result.agentAccess, readable ? 'on' : 'off', `MCP: ${name}`);
+  }
+});
+
+test('proposal outcomes say nothing about a meeting whose agent access is off now', async t => {
+  const context = fixture(t), server = start(t, context.link), inbox = path.join(context.root, 'agent-inbox');
+  await server.request('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'claude-code', version: '2.1.296' } });
+  const { proposalId } = require('../server/agent-inbox');
+  const trashed = '2026-11-12t12-00-00-000z-55555555';
+  write(path.join(context.root, 'trash', trashed, 'manifest.json'), manifest(trashed, 'HIDDEN-TRASHED', '2026-11-12T12:00:00.000Z'));
+  write(path.join(context.root, 'trash', trashed, 'agent-access.json'), { schemaVersion: 1, read: false });
+  const receipt = (id, target, reasons) => write(path.join(inbox, 'done', `${id}.json`), { schemaVersion: 1, id, kind: 'context', clientRequestId: 'x', agent: { name: 'claude-code', version: '1' },
+    createdAt: '2026-12-01T00:00:00.000Z', target, payloadDigest: '0'.repeat(64), receipt: { status: 'rejected', reasons, processedAt: '2026-12-01T00:00:01.000Z', result: { meetingId: target.meetingId } } });
+  const edited = proposalId('claude-code', 'edited'), deleted = proposalId('claude-code', 'deleted'), waiting = proposalId('claude-code', 'waiting');
+  receipt(edited, { meetingId: ID.hidden }, ["HIDDEN-REASON: the operator edited this meeting's context pack"]);
+  receipt(deleted, { meetingId: trashed }, [`HIDDEN-REASON: the meeting ${trashed} is in Recently Deleted.`]);
+  write(path.join(inbox, 'pending', `${waiting}.json`), { schemaVersion: 1, id: waiting, kind: 'context', clientRequestId: 'waiting', agent: { name: 'claude-code', version: '1' },
+    createdAt: '2026-12-01T00:00:00.000Z', payload: { target: { meetingId: ID.damagedAccess }, glossary: [{ term: 'HIDDEN-TERM' }] } });
+  for (const [id, meetingId] of [[edited, ID.hidden], [deleted, trashed], [waiting, ID.damagedAccess]]) {
+    const result = await server.call('get_proposal', { proposal_id: id });
+    assert.equal(result.isError, false);
+    assert.deepEqual(data(result), { proposalId: id, kind: 'context', meetingId, agentAccess: 'off',
+      message: 'The operator switched off agent access for this meeting in MinuteShelf. Nothing else about it, or about this proposal, is available.' });
+    assert.doesNotMatch(text(result), /HIDDEN|Recently Deleted|status/);
+  }
+  // A proposal for a switched-off meeting is not queued, and a retry does not reveal an old outcome.
+  const before = pendingFiles(context.root);
+  for (const args of [contextArgs({ meeting_id: ID.hidden, client_request_id: 'edited' }), contextArgs({ meeting_id: ID.linkedAccess, client_request_id: 'new-one' })]) {
+    const result = await server.call('propose_context', args);
+    assert.equal(data(result).agentAccess, 'off');
+    assert.doesNotMatch(text(result), /status|rejected|HIDDEN/);
+  }
+  assert.deepEqual(pendingFiles(context.root), before);
+});
+
 test('get_transcript pages every line once, filters by time and source, and states the notice once', async t => {
   const server = start(t, fixture(t).link);
   const ids = []; let cursor, pages = 0;
@@ -435,6 +529,133 @@ test('every tool leaves the data folder unchanged except new proposal files in a
   for (const entry of added) assert.equal(entry.mode & 0o777, 0o600);
 });
 
+test('every tool result stays within one budget, with paging or a part to continue', async t => {
+  const context = fixture(t), server = start(t, context.link), planning = path.join(context.root, 'meetings', ID.planning);
+  const LIMIT = 24000, size = result => text(result).length;
+  // Valid content at every per-item limit: 200 bookmarks of 4000 characters, wide screen events, 60 upcoming meetings.
+  const bookmarks = Array.from({ length: 200 }, (_, i) => ({ event: 'bookmark', id: `bm-${i}`, text: `${i} ${'书'.repeat(3990)}`, pts: { seconds: 100 + i } }));
+  write(path.join(planning, 'manifest.json'), manifest(ID.planning, 'Quarterly planning', '2026-11-01T10:00:00.000Z', { bookmarks, gaps: Array.from({ length: 200 }, (_, i) => ({ event: 'gap', reason: 'x', detail: 'd'.repeat(500), pts: { seconds: 100 + i } })) }));
+  const pack = JSON.parse(fs.readFileSync(path.join(planning, 'context', 'pack.json'), 'utf8'));
+  write(path.join(planning, 'context', 'pack.json'), { ...pack, brief: '简'.repeat(60000), glossary: Array.from({ length: 200 }, (_, i) => ({ term: `${i}`.padEnd(48, '术'), aliases: [], kind: 'term', weight: 3 })),
+    sources: Array.from({ length: 50 }, (_, i) => ({ title: `${i}`.padEnd(300, 't'), url: `https://example.com/${'u'.repeat(2000)}`, retrievedAt: null })) });
+  write(path.join(planning, 'outputs', RUN_NEW, 'visual.json'), { events: [{ id: 'v000001', startMs: 0, endMs: 1, title: 'Wide', contentType: 'slide', visibleFacts: Array.from({ length: 100 }, () => '实'.repeat(2000)), uncertainties: [] }, { id: 'v000002', startMs: 2, endMs: 3, title: 'Next', contentType: 'slide', visibleFacts: [], uncertainties: [] }] });
+  for (let i = 0; i < 60; i++) {
+    const id = `u-${String(i).padStart(32, 'a')}`;
+    write(path.join(context.root, 'upcoming', id, 'upcoming.json'), { schemaVersion: 1, id, title: `${i}`.padEnd(300, 'm'), startsAt: null, projectId: null, participants: Array.from({ length: 50 }, () => 'p'.repeat(100)), state: 'open', meetingId: null, createdAt: `2026-12-01T00:00:${String(i).padStart(2, '0')}.000Z`, origin: null });
+    write(path.join(context.root, 'upcoming', id, 'pack.json'), { ...pack, origin: { ...pack.origin, upcomingId: id }, sources: Array.from({ length: 50 }, () => ({ title: 't'.repeat(300), url: `https://example.com/${'u'.repeat(2000)}`, retrievedAt: null })) });
+  }
+  const meeting = await server.call('get_meeting', { meeting_id: ID.planning });
+  assert.ok(size(meeting) <= LIMIT, `get_meeting: ${size(meeting)}`);
+  const value = data(meeting);
+  assert.ok(value.bookmarks.length > 0 && value.bookmarks.length < 200);
+  assert.equal(value.more.bookmarks.total, 200);
+  // The rest of each part, page by page.
+  for (const [part, total] of [['bookmarks', 200], ['gaps', 200], ['sources', 50]]) {
+    const seen = []; let cursor;
+    do {
+      const result = await server.call('get_meeting', { meeting_id: ID.planning, part, ...(cursor ? { cursor } : {}) });
+      assert.ok(size(result) <= LIMIT, `${part}: ${size(result)}`);
+      const page = data(result); seen.push(...page.items); cursor = page.nextCursor;
+    } while (cursor);
+    assert.equal(seen.length, total, part);
+  }
+  let brief = '', cursor;
+  do { const page = data(await server.call('get_meeting', { meeting_id: ID.planning, part: 'brief', ...(cursor ? { cursor } : {}) })); brief += page.text; cursor = page.nextCursor; } while (cursor);
+  assert.equal(brief, '简'.repeat(60000));
+  const screens = await server.call('get_screens', { meeting_id: ID.planning });
+  assert.ok(size(screens) <= LIMIT, `get_screens: ${size(screens)}`);
+  assert.equal(data(screens).events[0].truncated, true);
+  assert.ok(data(screens).events[0].visibleFacts.length < 100, 'the facts are cut, not only the title');
+  let upcoming = [];
+  cursor = undefined;
+  do {
+    const result = await server.call('list_upcoming', cursor ? { cursor } : {});
+    assert.ok(size(result) <= LIMIT, `list_upcoming: ${size(result)}`);
+    upcoming.push(...data(result).upcoming); cursor = data(result).nextCursor;
+  } while (cursor);
+  assert.equal(upcoming.length, 61);
+  // Access-off IDs are bounded too.
+  for (let i = 0; i < 1000; i++) write(path.join(context.root, 'meetings', `2027-01-01t00-00-00-000z-${String(i).padStart(8, '0')}`, 'agent-access.json'), { schemaVersion: 1, read: false });
+  for (const [name, args] of [['status', {}], ['list_meetings', {}]]) {
+    const result = await server.call(name, args);
+    assert.ok(size(result) <= LIMIT, `${name}: ${size(result)}`);
+  }
+  const status = data(await server.call('status', {}));
+  assert.equal(status.meetings.accessOffCount, 1004);
+});
+
+test('one damaged or oversized meeting does not stop status, list_meetings or search for the others', async t => {
+  const context = fixture(t), meetings = path.join(context.root, 'meetings');
+  const big = path.join(meetings, '2026-11-13t12-00-00-000z-66666666'), huge = path.join(meetings, '2026-11-14t12-00-00-000z-77777777');
+  write(path.join(big, 'manifest.json'), manifest(path.basename(big), 'Oversized transcript', '2026-11-13T12:00:00.000Z'));
+  write(path.join(big, 'user_notes.md'), ''); fs.truncateSync(path.join(big, 'user_notes.md'), 11 * 1024 * 1024);
+  run(big, RUN_NEW, 'ready', '2026-11-13T13:00:00.000Z', { 'transcript.jsonl': '', 'visual.json': '' });
+  fs.truncateSync(path.join(big, 'outputs', RUN_NEW, 'transcript.jsonl'), 65 * 1024 * 1024);
+  fs.truncateSync(path.join(big, 'outputs', RUN_NEW, 'visual.json'), 65 * 1024 * 1024);
+  write(path.join(huge, 'manifest.json'), ''); fs.truncateSync(path.join(huge, 'manifest.json'), 65 * 1024 * 1024);
+  const server = start(t, context.link);
+  const status = await server.call('status', {});
+  assert.equal(status.isError, false, text(status));
+  assert.equal(data(status).meetings.readable, 4);
+  assert.ok(data(status).meetings.unreadable.includes(path.basename(huge)));
+  const listed = await server.call('list_meetings', { limit: 1 });
+  assert.equal(listed.isError, false, text(listed));
+  assert.equal(data(listed).meetings.length, 1);
+  assert.equal((await server.call('list_meetings', { query: 'finance' })).isError, false);
+  const search = await server.call('search', { query: 'launch' });
+  assert.equal(search.isError, false, text(search));
+  assert.ok(data(search).totalHits > 0);
+  assert.deepEqual(data(search).warnings.map(w => w.meetingId), [path.basename(big)]);
+  const scoped = data(await server.call('search', { query: 'launch', meeting_ids: [ID.planning] }));
+  assert.equal(scoped.warnings, undefined, 'a scope leaves the other meetings unopened');
+});
+
+test('a proposal is attributed to the client of its own request, never to an earlier one', async t => {
+  const context = fixture(t), server = start(t, context.link);
+  const { proposalId } = require('../server/agent-inbox');
+  // Legacy: proposals need a completed initialize.
+  const early = await server.call('propose_context', contextArgs({ client_request_id: 'early' }));
+  assert.equal(early.isError, true);
+  assert.match(text(early), /initialize/);
+  await server.request('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'codex-mcp-client', version: '0.164.0' } });
+  // Modern: the client is named on the request; a nameless one is refused, not given the earlier name.
+  const { 'io.modelcontextprotocol/clientInfo': _, ...nameless } = MODERN;
+  const anonymous = await server.request('tools/call', { name: 'propose_context', arguments: contextArgs({ client_request_id: 'shared' }) }, nameless);
+  assert.equal(anonymous.result.isError, true);
+  assert.match(text(anonymous.result), /client name/);
+  assert.deepEqual(pendingFiles(context.root), []);
+  assert.equal((await server.request('tools/call', { name: 'status', arguments: {} }, nameless)).result.isError, false, 'reading needs no name');
+  const named = await server.request('tools/call', { name: 'propose_context', arguments: contextArgs({ client_request_id: 'shared' }) }, { ...MODERN, 'io.modelcontextprotocol/clientInfo': { name: 'claude-code', version: '2.1.296' } });
+  assert.equal(data(named.result).proposalId, proposalId('claude-code', 'shared'));
+  assert.equal(data(await server.call('propose_context', contextArgs({ client_request_id: 'shared' }))).proposalId, proposalId('codex-mcp-client', 'shared'));
+});
+
+test('an oversized message is refused as soon as it passes the limit, and the server keeps working', async t => {
+  const server = start(t, fixture(t).link);
+  for (let i = 0; i < 3; i++) server.child.stdin.write('x'.repeat(512 * 1024)); // 1.5 MB, no line end yet
+  const until = Date.now() + 3000;
+  while (!server.stdout.length && Date.now() < until) await new Promise(resolve => setTimeout(resolve, 20));
+  const refused = server.stdout.length ? JSON.parse(server.stdout[0]) : 'no answer before the line end';
+  assert.equal(refused.error?.message, 'Message too large.');
+  server.child.stdin.write('more of the same line\n');
+  const ping = await server.request('ping', {});
+  assert.deepEqual(ping.result, { resultType: 'complete' });
+  assert.equal(server.stdout.length, 2, 'one refusal, one answer');
+});
+
+test('the server stops reading while its output is not being read', async () => {
+  const { PassThrough, Writable } = require('node:stream');
+  const mcp = require('../mcp/minuteshelf-mcp');
+  const input = new PassThrough(), pending = [];
+  const output = new Writable({ highWaterMark: 1, write(chunk, encoding, done) { pending.push(done); } });
+  mcp.serve({ input, output, dataDirectory: os.tmpdir() });
+  input.write(['1', '2', '3'].map(id => JSON.stringify({ jsonrpc: '2.0', id: Number(id), method: 'ping' })).join('\n') + '\n');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(input.isPaused(), true);
+  while (pending.length) { pending.shift()(); await new Promise(resolve => setImmediate(resolve)); }
+  assert.equal(input.isPaused(), false);
+});
+
 test('the desktop service writes the agent contract atomically, only when it changes', t => {
   const { writeAgentContract } = require('../tools/desktop-server');
   const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'minuteshelf-contract-')));
@@ -507,6 +728,7 @@ test('a retry with the same client request ID returns the same proposal and writ
 
 test('proposal arguments are checked before anything is written', async t => {
   const context = fixture(t), server = start(t, context.link);
+  await server.request('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test-agent', version: '1' } });
   const long = 'x'.repeat(49), many = Array.from({ length: 201 }, (_, i) => ({ term: `term ${i}` }));
   for (const [name, args, pattern] of [
     ['propose_context', contextArgs({ glossary: [{ term: long }] }), /longer than 48/],
@@ -519,6 +741,8 @@ test('proposal arguments are checked before anything is written', async t => {
     ['propose_context', contextArgs({ glossary: [{ term: 'SINDy' }, { term: 'sindy' }] }), /twice/],
     ['propose_context', contextArgs({ brief_markdown: 'b'.repeat(60001) }), /longer than 60000/],
     ['propose_context', contextArgs({ sources: [{ title: 'x', url: 'file:///etc/passwd' }] }), /http or https address/],
+    ['propose_context', contextArgs({ sources: [{ title: 'x', url: `https://example.com/${'é'.repeat(1000)}` }] }), /longer than 2048 characters once encoded/],
+    ['propose_context', contextArgs({ brief_markdown: '\u0958'.repeat(40000) }), /longer than 60000 characters once normalized/],
     ['propose_context', contextArgs({ sources: [{ title: 'x', retrieved_at: 'yesterday' }] }), /not a date/],
     ['propose_context', contextArgs({ upcoming_id: UPCOMING }), /exactly one of meeting_id or upcoming_id/],
     ['propose_context', { glossary: [], client_request_id: 'x' }, /exactly one/],
@@ -546,6 +770,7 @@ test('proposal arguments are checked before anything is written', async t => {
 test('the proposal write stays inside the real inbox folder and never follows or replaces a link', async t => {
   const context = fixture(t), inbox = path.join(context.root, 'agent-inbox'), pending = path.join(inbox, 'pending');
   const server = start(t, context.link);
+  await server.request('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test-agent', version: '1' } });
   // A pending folder that is a link out of the data folder is refused.
   fs.rmSync(pending, { recursive: true }); fs.mkdirSync(path.join(context.outside, 'pending')); fs.symlinkSync(path.join(context.outside, 'pending'), pending);
   let result = await server.call('propose_context', contextArgs());
@@ -565,18 +790,61 @@ test('the proposal write stays inside the real inbox folder and never follows or
 
   // A link planted at the proposal's own file name is left alone; the outside file is untouched.
   fs.mkdirSync(pending, { recursive: true });
-  const { proposalId } = require('../server/agent-inbox'), id = proposalId('unknown-agent', 'req-1');
+  const { proposalId } = require('../server/agent-inbox'), id = proposalId('test-agent', 'req-1');
   fs.symlinkSync(path.join(context.outside, 'secret.md'), path.join(pending, `${id}.json`));
-  await server.call('propose_context', contextArgs());
+  result = await server.call('propose_context', contextArgs());
+  assert.equal(result.isError, true, 'nothing was queued, so it does not report success');
+  assert.match(text(result), /already holds another proposal file/);
   assert.equal(fs.readFileSync(path.join(context.outside, 'secret.md'), 'utf8'), 'OUTSIDE-SECRET notes');
   assert.ok(fs.lstatSync(path.join(pending, `${id}.json`)).isSymbolicLink());
   assert.deepEqual(fs.readdirSync(pending), [`${id}.json`], 'no temporary file is left behind');
+
+  // A damaged file, or another proposal, already at the name: a collision, not success.
+  const damaged = proposalId('test-agent', 'req-damaged'), other = proposalId('test-agent', 'req-other');
+  fs.writeFileSync(path.join(pending, `${damaged}.json`), '{not json');
+  fs.writeFileSync(path.join(pending, `${other}.json`), JSON.stringify({ schemaVersion: 1, id: other, kind: 'upcoming-meeting', clientRequestId: 'req-other', agent: { name: 'test-agent' }, createdAt: '2026-12-01T00:00:00.000Z', payload: { title: 'x' } }));
+  for (const request of ['req-damaged', 'req-other']) {
+    result = await server.call('propose_context', contextArgs({ client_request_id: request }));
+    assert.equal(result.isError, true, request);
+    assert.match(text(result), /already (holds another proposal file|used for a different proposal)/);
+  }
 
   // A full inbox refuses more proposals.
   for (let i = 0; i < 200; i++) fs.writeFileSync(path.join(pending, `p-${String(i).padStart(32, '0')}.json`), '{}');
   result = await server.call('propose_context', contextArgs({ client_request_id: 'req-full' }));
   assert.equal(result.isError, true);
   assert.match(text(result), /proposals waiting/);
+});
+
+test('proposals are refused when agent storage is full, the disk is low, or 200 prepared meetings are open', async t => {
+  const context = fixture(t), server = start(t, context.link), done = path.join(context.root, 'agent-inbox', 'done');
+  const mcp = require('../mcp/minuteshelf-mcp'), { LIMITS } = require('../server/agent-inbox');
+  assert.deepEqual(mcp.LIMITS, LIMITS, 'the MCP server and the app apply the same limits');
+  await server.request('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'claude-code', version: '2.1.296' } });
+  // Receipts count: a quota's worth of them leaves no room.
+  const filler = path.join(done, `p-${'f'.repeat(32)}.json`);
+  fs.writeFileSync(filler, '{}'); fs.truncateSync(filler, LIMITS.quotaBytes - 1000);
+  let result = await server.call('propose_context', contextArgs({ brief_markdown: 'x'.repeat(2000) }));
+  assert.equal(result.isError, true);
+  assert.match(text(result), /storage MinuteShelf allows for agent proposals/);
+  assert.deepEqual(pendingFiles(context.root), []);
+  fs.rmSync(filler);
+  // So do open upcoming meetings, by number.
+  for (let i = 0; i < LIMITS.maxOpenUpcoming; i++) {
+    const id = `u-${String(i).padStart(32, '0')}`;
+    write(path.join(context.root, 'upcoming', id, 'upcoming.json'), { schemaVersion: 1, id, title: 'Open', startsAt: null, projectId: null, participants: [], state: 'open', meetingId: null, createdAt: '2026-12-01T00:00:00.000Z', origin: null });
+  }
+  result = await server.call('propose_upcoming_meeting', { title: 'One too many', client_request_id: 'up-full' });
+  assert.equal(result.isError, true);
+  assert.match(text(result), /200 prepared meetings are open/);
+  assert.equal((await server.call('propose_context', contextArgs())).isError, false, 'context for an existing meeting is still accepted');
+  // Low disk, checked in the same process with a smaller free-space reading.
+  const low = mcp.createContext(context.link, { freeBytes: () => LIMITS.minFreeBytes - 1 });
+  const reply = mcp.handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'propose_context', arguments: contextArgs({ client_request_id: 'low-disk' }),
+    _meta: { ...MODERN, 'io.modelcontextprotocol/clientInfo': { name: 'claude-code', version: '2.1.296' } } } }, low);
+  assert.equal(reply.result.isError, true);
+  assert.match(text(reply.result), /less than 5 GB free/);
+  assert.equal(pendingFiles(context.root).length, 1);
 });
 
 test('list_upcoming shows open upcoming meetings with their context pack, as data', async t => {
@@ -624,6 +892,10 @@ test('end to end: an agent prepares a meeting through MCP, the app applies it, a
   assert.equal(outcome.result.upcomingId, upcoming.upcomingId);
   assert.equal(data(await server.call('get_proposal', { proposal_id: forUpcoming.proposalId })).status, 'applied');
   assert.deepEqual(data(await server.call('get_proposal', { proposal_id: forExisting.proposalId })).result, { upcomingId: null, meetingId: existing.id });
+  // Receipts keep a digest of the payload: a retry is still recognized, and changed content still refused.
+  const repeated = data(await server.call('propose_context', { meeting_id: existing.id, glossary: [{ term: 'Koopman' }], client_request_id: 'prep-existing' }));
+  assert.deepEqual([repeated.proposalId, repeated.status, repeated.repeated], [forExisting.proposalId, 'applied', true]);
+  assert.match(text(await server.call('propose_context', { meeting_id: existing.id, glossary: [{ term: 'Changed' }], client_request_id: 'prep-existing' })), /already used for a different proposal/);
 
   // The existing meeting's pack, through the route and through get_meeting.
   const routed = await http('GET', `/api/meetings/${existing.id}/context-pack`);

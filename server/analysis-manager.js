@@ -14,6 +14,8 @@ const fail = (message, statusCode = 400) => Object.assign(new Error(message), { 
 const stamp = () => new Date().toISOString();
 const save = (file, value) => atomicWrite(file, JSON.stringify(value, null, 2) + '\n');
 const ACTIVE = ['queued', 'processing'];
+// Background files whose text the summary reads (see context()); others are kept but not sent.
+const TEXT_DOCUMENT = /\.(txt|md|csv|json|jsonl|tex|yaml|yml)$/i, MAX_TEXT_DOCUMENT = 2 * 1024 * 1024;
 const RUN = /^[a-f0-9-]{36}$/;
 function fileHash(file) {
   const hash = crypto.createHash('sha256'), buffer = Buffer.allocUnsafe(1024 * 1024), descriptor = fs.openSync(file, 'r');
@@ -100,25 +102,61 @@ class AnalysisManager {
     return { jobs: this.jobs(id), settings, settingsRevision: settings ? settingsAPI.revision(settings) : null, settingsError, settingsNotice: settings?.notice || null,
       installation: this.install?.state || null, busy: Boolean(this.worker || this.install?.running), recording: Boolean(this.store.active().length) };
   }
+  // The upload review. Per remote provider, `content` gives the permission
+  // categories it needs and `inputs` every kind of content it receives. The
+  // revision covers the settings and the reviewed content (notes, documents,
+  // the context pack's brief and sources), so a confirmation is bound to what
+  // was shown: settingsRevision and reviewRevision carry the same value.
   preview(id, options = {}) {
     const settings = this.settings(), plan = this.dependencies.exportPlan(this.store, id), uploads = [];
+    const reviewed = this.reviewed(id, options);
     for (const [task, config] of Object.entries(settings.tasks)) {
       if (config.provider === 'disabled') continue;
       const kinds = task === 'transcription' ? ['audio'] : task === 'vision' ? ['images'] : ['transcriptsAndNotes'];
-      if (task === 'summary' && options.includeContext !== false && (this.artifacts.documents(id).length || this.brief(id)?.text)) kinds.push('contextDocuments');
+      if (task === 'summary' && reviewed.context && (reviewed.context.documents.length || reviewed.context.brief?.text)) kinds.push('contextDocuments');
       settingsAPI.authorize(config, settings, kinds);
-      if (settingsAPI.remote(config)) uploads.push({ task, provider: config.provider, model: config.model, endpoint: config.endpoint || null, content: kinds });
+      if (settingsAPI.remote(config)) uploads.push({ task, provider: config.provider, model: config.model, endpoint: config.endpoint || null, content: kinds,
+        inputs: this.uploadInputs(task, settings, plan, reviewed) });
     }
     if (Object.values(settings.tasks).every(c => c.provider === 'disabled')) throw fail('Enable at least one analysis provider in Settings → Analysis.');
-    return { settingsRevision: settingsAPI.revision(settings), uploads, durationSeconds: plan.durationSeconds,
+    const revision = `${settingsAPI.revision(settings)}.${settingsAPI.revision({ uploads, reviewed })}`;
+    return { settingsRevision: revision, reviewRevision: revision, uploads, durationSeconds: plan.durationSeconds,
       audioSources: plan.audioSources, maxSelectedImages: settings.tasks.vision.provider === 'disabled' ? 0 : 60,
       includeContext: options.includeContext !== false, transcriptImportRequired: settings.tasks.transcription.provider === 'imported-transcript',
       limitations: ['Images are selected locally; sparse analysis can miss brief visual changes.', 'Audio sources are preserved, but automatic speaker diarization and real-name matching are not yet available.', 'Background context is separately cited and cannot replace missing recording evidence.'] };
   }
+  // The meeting content a review covers, as start() will read it. A pasted
+  // transcript is not included: it travels in the confirming request itself.
+  reviewed(id, options) {
+    const notes = this.store.meeting(id).notes || '', digest = text => crypto.createHash('sha256').update(text).digest('hex');
+    if (options.includeContext === false) return { notes: digest(notes), hasNotes: Boolean(notes.trim()), context: null };
+    const brief = this.brief(id);
+    return { notes: digest(notes), hasNotes: Boolean(notes.trim()),
+      context: { documents: this.artifacts.documents(id).map(doc => ({ id: doc.id, name: doc.name, bytes: doc.bytes, sha256: doc.sha256 })),
+        brief: brief?.text ? { text: digest(brief.text), characters: brief.text.length, sources: brief.sources, origin: brief.origin, updatedAt: brief.updatedAt } : null } };
+  }
+  // Every kind of content a remote provider for this task receives.
+  uploadInputs(task, settings, plan, reviewed) {
+    if (task === 'transcription') return [{ kind: 'audio', label: 'Recorded audio', sources: plan.audioSources }];
+    if (task === 'vision') return [{ kind: 'images', label: 'Screen images', maxImages: 60 }];
+    const inputs = [], { transcription, vision } = settings.tasks, context = reviewed.context;
+    if (transcription.provider !== 'disabled') inputs.push({ kind: 'transcript', label: transcription.provider === 'imported-transcript' ? 'The transcript you paste' : 'Transcript' });
+    if (reviewed.hasNotes) inputs.push({ kind: 'notes', label: 'Your notes' });
+    if (vision.provider !== 'disabled') inputs.push({ kind: 'screenDescriptions', label: 'Screen descriptions and extracted text', producedBy: settingsAPI.remote(vision) ? 'remote' : 'local' });
+    if (context?.brief) {
+      inputs.push({ kind: 'brief', label: 'Prepared brief', characters: context.brief.characters, preparedBy: { by: context.brief.origin.by, agent: context.brief.origin.agent }, updatedAt: context.brief.updatedAt });
+      if (context.brief.sources.length) inputs.push({ kind: 'sourceLinks', label: 'Source titles and links', count: context.brief.sources.length });
+    }
+    if (context?.documents.length) inputs.push({ kind: 'documents', label: 'Attached documents', documents: context.documents.map(doc => ({ id: doc.id, name: doc.name,
+      textSent: (TEXT_DOCUMENT.test(doc.name) && doc.bytes <= MAX_TEXT_DOCUMENT) || (/\.pdf$/i.test(doc.name) && Boolean(this.dependencies.extractDocuments)) })) });
+    return inputs;
+  }
   start(id, options = {}) {
     if (this.stopping || this.store.active().length || this.install?.running || this.exports?.active().length) throw fail('Wait for the recording, model setup, or media export to finish before analysis.', 409);
-    const preview = this.preview(id, options), settings = this.settings();
-    if (options.settingsRevision !== preview.settingsRevision || settingsAPI.revision(settings) !== preview.settingsRevision) throw fail('Analysis settings changed. Review the upload plan again.', 409);
+    const preview = this.preview(id, options), settings = this.settings(), current = settingsAPI.revision(settings);
+    const confirmed = String(options.reviewRevision ?? options.settingsRevision);
+    if (confirmed.split('.')[0] !== current || preview.reviewRevision.split('.')[0] !== current) throw fail('Analysis settings changed. Review the upload plan again.', 409);
+    if (confirmed !== preview.reviewRevision) throw fail('Meeting content changed. Review what will be sent again.', 409);
     if (this.jobs(id).some(j => ACTIVE.includes(j.status))) throw fail('This meeting already has a queued or running analysis.', 409);
     const plan = this.dependencies.exportPlan(this.store, id), root = this.artifacts.ensure(id);
     let inputOptions = options;
@@ -319,7 +357,7 @@ class AnalysisManager {
       work.controller.signal.throwIfAborted();
       const file = relativeFile(work.root, doc.path);
       if (fileHash(file) !== doc.sha256) throw fail(`The document changed while analysis was running: ${doc.name}. Import a new copy and start a new analysis.`);
-      if (/\.(txt|md|csv|json|jsonl|tex|yaml|yml)$/i.test(doc.name) && fs.statSync(file).size <= 2 * 1024 * 1024) add(fs.readFileSync(file, 'utf8'), { documentId: doc.id, path: doc.path, sha256: doc.sha256 });
+      if (TEXT_DOCUMENT.test(doc.name) && fs.statSync(file).size <= MAX_TEXT_DOCUMENT) add(fs.readFileSync(file, 'utf8'), { documentId: doc.id, path: doc.path, sha256: doc.sha256 });
       else if (/\.pdf$/i.test(doc.name) && this.dependencies.extractDocuments) {
         const results = await this.dependencies.extractDocuments({ meetingRoot: work.root, runDirectory: work.directory, documents: [doc.path], signal: work.controller.signal });
         const result = results[0];

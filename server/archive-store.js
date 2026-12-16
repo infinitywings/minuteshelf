@@ -70,6 +70,8 @@ class ArchiveStore {
     const id = `${new Date().toISOString().replace(/[:.]/g, '-').toLowerCase()}-${crypto.randomBytes(4).toString('hex')}`;
     fs.mkdirSync(this.raw(id), { recursive: true, mode: 0o700 });
     for (const directory of ['context/documents', 'outputs', 'exports']) fs.mkdirSync(path.join(this.dir(id), directory), { recursive: true, mode: 0o700 });
+    // Agent access is decided before the manifest makes the meeting visible. Optional: never stops a recording.
+    try { this.beforeManifest?.(this.dir(id)); } catch (error) { console.error(`New meeting ${id}: ${error.message}`); }
     const manifest = { schemaVersion: 1, id, title: String(title || 'Untitled meeting').slice(0, 300),
       createdAt: new Date().toISOString(), status: 'starting', selection, preset,
       clock: 'SCK-presentation-time', upstreamCommit: '8d048f7034b8ff75b04640f48cf0c4f569b3c274',

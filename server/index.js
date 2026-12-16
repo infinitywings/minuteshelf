@@ -70,8 +70,10 @@ function createRecorderServer(options = {}) {
   const analysis = options.analysis || new AnalysisManager({ store, artifacts, dataDirectory: dataDir, exports, dependencies: options.analysisDependencies });
   const lifecycle = new MeetingLifecycle({ store, projects, sessions, analysis, exports });
   const agentAccess = new AgentAccess({ store, lifecycle });
+  store.beforeManifest = directory => agentAccess.applyDefault(directory);
   const upcoming = new UpcomingStore(dataDir);
-  const inbox = new AgentInbox({ dataDir, store, lifecycle, agentAccess, upcoming, projects });
+  const inbox = new AgentInbox({ dataDir, store, lifecycle, agentAccess, upcoming, projects,
+    busy: () => sessions.starting || store.active().length > 0 });
   // A recording started for an upcoming meeting takes its context pack and project.
   // Called after the recorder is running: a broken pack must not stop a recording.
   const attachUpcoming = (upcomingId, meetingId) => {
@@ -151,6 +153,8 @@ function createRecorderServer(options = {}) {
         }));
         if (url.pathname === '/api/trash' && req.method === 'GET') return json(res, 200, lifecycle.list());
         if (url.pathname === '/api/upcoming' && req.method === 'GET') return json(res, 200, upcoming.list());
+        if (url.pathname === '/api/settings/agent-access-default' && req.method === 'GET') return json(res, 200, agentAccess.readDefault());
+        if (url.pathname === '/api/settings/agent-access-default' && req.method === 'PUT') return json(res, 200, agentAccess.writeDefault((await body(req)).read));
         const upcomingMatch = /^\/api\/upcoming\/(u-[a-f0-9]{32})\/dismiss$/.exec(url.pathname);
         if (upcomingMatch && req.method === 'POST') { await body(req); return json(res, 200, upcoming.dismiss(upcomingMatch[1])); }
         const restoreMatch = /^\/api\/trash\/([a-z0-9-]{1,100})\/restore$/.exec(url.pathname);

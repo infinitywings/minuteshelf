@@ -6,6 +6,8 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const crypto = require('node:crypto');
+const { Writable } = require('node:stream');
 const { ArchiveStore } = require('../server/archive-store');
 const { ProjectStore } = require('../server/project-store');
 const { defaults } = require('../server/archive-config');
@@ -80,6 +82,19 @@ test('the pack parser accepts the contract and names every rule it refuses', () 
   }
 });
 
+test('limits apply to the stored values, so an accepted pack always reads back', () => {
+  // NFC turns each U+0958 into two code units; a percent-encoded URL is longer than the text.
+  const expands = { brief: '\u0958'.repeat(40000) };
+  assert.match(packs.parseContent(expands).reasons[0], /brief is longer than 60000/);
+  const url = { glossary: [{ term: 'x' }], sources: [{ title: 'Long', url: `https://example.com/${'é'.repeat(1000)}` }] };
+  assert.match(packs.parseContent(url).reasons[0], /url must be an http or https address of at most 2048/);
+  // Whatever parses, its pack parses again to the same value.
+  for (const input of [{ brief: '\u0958'.repeat(30000) }, { glossary: [{ term: ' Cafe\u0301 ' }], brief: ' x ', sources: [{ title: 'S', url: `https://example.com/${'é'.repeat(300)}`, retrievedAt: '2026-12-05T10:00:00+01:00' }] }]) {
+    const first = packs.parseContent(input).value, again = packs.parseContent(JSON.parse(JSON.stringify(packs.makePack(first, { by: 'agent' }))));
+    assert.deepEqual(again.value, first);
+  }
+});
+
 test('the transcriber gets terms only, highest weight first, ties in list order', () => {
   const glossary = [{ term: 'b', aliases: ['x'], kind: 'term', weight: 3 }, { term: 'a', aliases: [], kind: 'person', weight: 5 }, { term: 'c', aliases: [], kind: 'acronym', weight: 3 }, { term: 'd', aliases: [], kind: 'term', weight: 1 }];
   assert.deepEqual(packs.transcriberTerms({ glossary }), ['a', 'b', 'c', 'd']);
@@ -101,8 +116,12 @@ test('the inbox applies an upcoming meeting and context packs, writes receipts a
   assert.deepEqual(fs.readdirSync(f.pending), []);
   assert.deepEqual(f.receipt(up).result, { upcomingId });
   assert.deepEqual(f.receipt(toMeeting).result, { meetingId: f.meeting.id });
+  // A receipt keeps what get_proposal needs and a digest of the payload, not the payload.
   const done = JSON.parse(fs.readFileSync(path.join(f.done, `${toMeeting}.json`), 'utf8'));
-  assert.equal(done.payload.brief, 'Background', 'the receipt keeps the proposal');
+  const submitted = { target: { meetingId: f.meeting.id }, glossary: GLOSSARY, brief: 'Background', sources: [{ title: 'Mail', url: null, retrievedAt: null }] };
+  assert.deepEqual(Object.keys(done).sort(), ['agent', 'clientRequestId', 'createdAt', 'id', 'kind', 'payloadDigest', 'receipt', 'schemaVersion', 'target']);
+  assert.equal(done.payloadDigest, crypto.createHash('sha256').update(JSON.stringify(submitted)).digest('hex'));
+  assert.deepEqual(done.target, { meetingId: f.meeting.id });
 
   const upcoming = f.runtime.upcoming.get(upcomingId);
   assert.deepEqual({ title: upcoming.title, startsAt: upcoming.startsAt, projectId: upcoming.projectId, participants: upcoming.participants, state: upcoming.state, origin: upcoming.origin },
@@ -125,8 +144,11 @@ test('the inbox applies an upcoming meeting and context packs, writes receipts a
 
 test('the inbox rejects what it cannot trust, with plain reasons, and changes nothing', t => {
   const f = fixture(t);
-  const trashed = f.make('Trashed');
+  const trashed = f.make('Trashed'), trashedOff = f.make('Trashed with access off');
   f.runtime.lifecycle.trash(trashed.id);
+  // Access off, then deleted: the reason does not reveal that it was deleted.
+  fs.writeFileSync(path.join(f.store.dir(trashedOff.id), 'agent-access.json'), JSON.stringify({ schemaVersion: 1, read: false }));
+  f.runtime.lifecycle.trash(trashedOff.id);
   fs.writeFileSync(path.join(f.store.dir(f.other.id), 'agent-access.json'), JSON.stringify({ schemaVersion: 1, read: false, updatedAt: new Date().toISOString() }));
   const valid = { glossary: GLOSSARY, brief: 'b' };
   const cases = [
@@ -134,6 +156,7 @@ test('the inbox rejects what it cannot trust, with plain reasons, and changes no
     [f.submit('context', { target: { meetingId: f.meeting.id }, ...valid }, { change: v => ({ ...v, schemaVersion: 2 }) }), /schema version: 2/],
     [f.submit('context', { target: { meetingId: '2026-01-01t00-00-00-000z-00000000' }, ...valid }), /No meeting has the ID/],
     [f.submit('context', { target: { meetingId: trashed.id }, ...valid }), /Recently Deleted/],
+    [f.submit('context', { target: { meetingId: trashedOff.id }, ...valid }), /^Agent access is off for the meeting/],
     [f.submit('context', { target: { meetingId: f.other.id }, ...valid }), /Agent access is off/],
     [f.submit('context', { target: { upcomingId: 'u-00000000000000000000000000000000' }, ...valid }), /No upcoming meeting/],
     [f.submit('context', { target: { meetingId: '../../etc' }, ...valid }), /target meeting ID is invalid/],
@@ -226,6 +249,206 @@ test('each tick does a bounded amount of small work; old receipts and stale temp
   assert.equal(fs.readdirSync(f.done).length, 7);
 });
 
+test('agent storage has a quota, receipts stay small, and nothing is applied when the disk is low', t => {
+  const f = fixture(t), { LIMITS } = require('../server/agent-inbox');
+  assert.deepEqual(LIMITS, { quotaBytes: 64 * 1024 * 1024, minFreeBytes: 5 * 1024 ** 3, maxOpenUpcoming: 200, maxReceipts: 2000, maxPending: 200 });
+  // A large brief: the receipt is small, the pack holds the content.
+  const big = f.submit('context', { target: { meetingId: f.meeting.id }, glossary: GLOSSARY, brief: '会'.repeat(60000) });
+  f.inbox.processPending();
+  assert.equal(f.receipt(big).status, 'applied');
+  assert.ok(fs.statSync(path.join(f.done, `${big}.json`)).size < 2048);
+  // Low disk: rejected, nothing written.
+  f.inbox.freeBytes = () => LIMITS.minFreeBytes - 1;
+  const low = f.submit('context', { target: { meetingId: f.meeting.id }, glossary: [{ term: 'Low disk' }] });
+  const lowUpcoming = f.submit('upcoming-meeting', { title: 'Low disk' });
+  f.inbox.processPending();
+  assert.match(f.receipt(low).reasons[0], /less than 5 GB free/);
+  assert.equal(f.receipt(lowUpcoming).status, 'rejected');
+  assert.deepEqual(f.meetingPack(f.meeting.id).glossary.map(e => e.term), ['SINDy', 'Alice Zhang']);
+  assert.equal(fs.existsSync(path.join(f.root, 'upcoming', idForProposal(lowUpcoming))), false);
+  f.inbox.freeBytes = () => 100 * 1024 ** 3;
+  // Over the quota: receipts and open upcoming meetings count; the proposal is rejected.
+  const filler = path.join(f.done, `${proposalId('filler', 'x')}.json`);
+  fs.writeFileSync(filler, '{}'); fs.truncateSync(filler, LIMITS.quotaBytes);
+  const over = f.submit('context', { target: { meetingId: f.meeting.id }, glossary: [{ term: 'Over quota' }] });
+  f.inbox.processPending();
+  assert.match(f.receipt(over).reasons[0], /storage MinuteShelf allows for agent proposals/);
+  fs.rmSync(filler);
+  // At most 200 open upcoming meetings.
+  for (let i = 0; i < LIMITS.maxOpenUpcoming; i++) f.runtime.upcoming.create({ title: `Open ${i}`, startsAt: null, projectId: null, participants: [] }, { by: 'agent', agent: null, proposalId: null });
+  const tooMany = f.submit('upcoming-meeting', { title: 'One too many' });
+  f.inbox.processPending();
+  assert.match(f.receipt(tooMany).reasons[0], /200 prepared meetings are open/);
+  // Receipts: the newest 2000 are kept.
+  const now = Date.now() / 1000;
+  for (let i = 0; i < LIMITS.maxReceipts + 5; i++) { const file = path.join(f.done, `${proposalId('many', String(i))}.json`); fs.writeFileSync(file, '{}'); fs.utimesSync(file, now - 10000 + i, now - 10000 + i); }
+  f.inbox.prune();
+  assert.equal(fs.readdirSync(f.done).length, LIMITS.maxReceipts);
+  assert.equal(fs.existsSync(path.join(f.done, `${proposalId('many', String(LIMITS.maxReceipts + 4))}.json`)), true, 'the newest stays');
+});
+
+test('a context folder or pack that is a link is never read, used or deleted, even when it points into another meeting', async t => {
+  const f = fixture(t), request = await listen(t, f);
+  const { meetingGlossary } = require('../server/local-speech');
+  const { AnalysisManager } = require('../server/analysis-manager');
+  // The other meeting has a pack; this meeting's context folder links to the other's.
+  packs.writePack(f.store.dir(f.other.id), packs.makePack(packs.parseContent({ glossary: [{ term: 'OTHER-TERM' }], brief: 'OTHER-BRIEF' }).value, { by: 'operator' }));
+  const context = path.join(f.store.dir(f.meeting.id), 'context'), otherPack = packs.packFile(f.store.dir(f.other.id), true);
+  fs.rmSync(context, { recursive: true }); fs.symlinkSync(path.join(f.store.dir(f.other.id), 'context'), context);
+  const route = `/api/meetings/${f.meeting.id}/context-pack`;
+  for (const [method, body] of [['GET'], ['DELETE', {}], ['PUT', { glossary: [{ term: 'x' }] }]]) {
+    const response = await request(method, route, body);
+    assert.equal(response.status, 409, method);
+    assert.doesNotMatch(JSON.stringify(response.body), /OTHER/);
+  }
+  assert.equal(fs.existsSync(otherPack), true, 'the other meeting keeps its pack');
+  assert.deepEqual(meetingGlossary(f.store.dir(f.meeting.id)), []);
+  const analysis = new AnalysisManager({ store: f.store, artifacts: f.runtime.artifacts, dataDirectory: f.root, exports: { active: () => [] } });
+  assert.match(analysis.brief(f.meeting.id).error, /not a regular local folder/);
+  // A pack file that is a link, in a real context folder.
+  fs.unlinkSync(context); fs.mkdirSync(context); fs.symlinkSync(otherPack, path.join(context, 'pack.json'));
+  assert.equal((await request('GET', route)).status, 409);
+  assert.equal((await request('DELETE', route, {})).status, 409);
+  assert.deepEqual(meetingGlossary(f.store.dir(f.meeting.id)), []);
+  assert.equal(fs.existsSync(otherPack), true);
+  // The meetings folder itself as a link: nothing below it is used.
+  const real = path.join(f.root, 'real-meetings');
+  fs.renameSync(f.store.root, real); fs.symlinkSync(real, f.store.root);
+  assert.equal((await request('GET', `/api/meetings/${f.other.id}/context-pack`)).status, 409);
+  assert.deepEqual(meetingGlossary(f.store.dir(f.other.id)), []);
+});
+
+test('a pack that cannot be read or validated is never replaced by an agent', t => {
+  const f = fixture(t), file = packs.packFile(f.store.dir(f.meeting.id), true);
+  // Damaged JSON, and an operator's pack that reads but has one invalid field.
+  const operator = JSON.stringify({ schemaVersion: 1, glossary: [{ term: 'x'.repeat(49) }], brief: 'Operator notes', sources: [], origin: { by: 'operator' }, updatedAt: '2026-12-01T00:00:00.000Z' });
+  for (const content of ['{damaged', operator]) {
+    fs.writeFileSync(file, content);
+    const id = f.submit('context', { target: { meetingId: f.meeting.id }, glossary: [{ term: 'Agent' }] });
+    f.inbox.processPending();
+    assert.equal(f.receipt(id).status, 'rejected');
+    assert.match(f.receipt(id).reasons[0], /current context pack cannot be read/);
+    assert.equal(fs.readFileSync(file, 'utf8'), content, 'the file is kept as it was');
+  }
+});
+
+test('an old proposal never overwrites a newer pack after its receipt could not be written', t => {
+  const f = fixture(t);
+  const older = f.submit('context', { target: { meetingId: f.meeting.id }, glossary: [{ term: 'Older' }] });
+  const newer = f.submit('context', { target: { meetingId: f.meeting.id }, glossary: [{ term: 'Newer' }] });
+  const past = Date.now() / 1000 - 10;
+  fs.utimesSync(path.join(f.pending, `${older}.json`), past, past); fs.utimesSync(path.join(f.pending, `${newer}.json`), past + 1, past + 1);
+  fs.chmodSync(f.done, 0o500); // The older one applies, then its receipt fails.
+  try { f.inbox.processPending(); } finally { fs.chmodSync(f.done, 0o700); }
+  assert.deepEqual(f.meetingPack(f.meeting.id).glossary.map(e => e.term), ['Older']);
+  assert.equal(fs.existsSync(path.join(f.pending, `${newer}.json`)), true, 'the newer one waits for the older one');
+  for (let i = 0; i < 3 && fs.readdirSync(f.pending).length; i++) { f.inbox.now = () => Date.now() + (i + 1) * 3600e3; f.inbox.processPending(); }
+  assert.deepEqual([f.receipt(older).status, f.receipt(newer).status], ['applied', 'applied']);
+  assert.deepEqual(f.meetingPack(f.meeting.id).glossary.map(e => e.term), ['Newer']);
+});
+
+test('failing entries cannot starve the queue: permanent failures are rejected, temporary ones wait and give up', t => {
+  const f = fixture(t), past = Date.now() / 1000 - 100;
+  const broken = f.make('Broken context');
+  fs.mkdirSync(packs.packFile(f.store.dir(broken.id), true)); // pack.json is a folder: a permanent shape failure
+  const stuck = f.make('Read-only');
+  const doomed = Array.from({ length: 5 }, (_, i) => f.submit('context', { target: { meetingId: broken.id }, glossary: [{ term: `d${i}` }] }));
+  const waiting = Array.from({ length: 5 }, (_, i) => f.submit('context', { target: { meetingId: stuck.id }, glossary: [{ term: `w${i}` }] }));
+  const folder = path.join(f.pending, `${proposalId('claude-code', 'folder')}.json`); fs.mkdirSync(folder);
+  [...doomed, ...waiting].forEach((id, i) => fs.utimesSync(path.join(f.pending, `${id}.json`), past + i, past + i));
+  fs.utimesSync(folder, past - 1, past - 1);
+  const healthy = f.submit('context', { target: { meetingId: f.meeting.id }, glossary: [{ term: 'Healthy' }] });
+  const readOnly = path.join(f.store.dir(stuck.id), 'context');
+  fs.chmodSync(readOnly, 0o500);
+  try {
+    for (let i = 0; i < 4; i++) f.inbox.processPending();
+    for (const id of doomed) assert.match(f.receipt(id).reasons[0], /not a regular file/);
+    assert.equal(f.receipt(proposalId('claude-code', 'folder')).status, 'rejected');
+    assert.equal(fs.existsSync(folder), false, 'a folder in its place is removed');
+    assert.equal(f.receipt(healthy).status, 'applied', 'a healthy proposal behind failing ones is applied');
+    assert.equal(fs.existsSync(path.join(f.done, `${waiting[0]}.json`)), false, 'a temporary failure is retried, not rejected at once');
+    // A temporary failure that persists gives up after a bounded number of attempts, one proposal at a time.
+    let ticks = 0;
+    for (; ticks < 100 && fs.readdirSync(f.pending).length; ticks++) { f.inbox.now = () => Date.now() + (ticks + 1) * 3600e3; f.inbox.processPending(); }
+    for (const id of waiting) assert.match(f.receipt(id).reasons[0], /could not apply this proposal after 8 attempts \(EACCES\)/);
+    assert.ok(ticks <= 8 * waiting.length, `${ticks} ticks`);
+    assert.deepEqual(fs.readdirSync(f.pending), []);
+  } finally { fs.chmodSync(readOnly, 0o700); }
+});
+
+test('context for an upcoming meeting waits while the meeting itself is still being created', t => {
+  const f = fixture(t), now = Date.now() / 1000;
+  const create = f.submit('upcoming-meeting', { title: 'Prepared' });
+  const context = f.submit('context', { target: { upcomingId: idForProposal(create) }, glossary: GLOSSARY });
+  // Same or earlier time: the context is looked at first.
+  fs.utimesSync(path.join(f.pending, `${context}.json`), now - 5, now - 5); fs.utimesSync(path.join(f.pending, `${create}.json`), now - 5, now - 5);
+  fs.utimesSync(path.join(f.pending, `${context}.json`), now - 6, now - 6);
+  f.inbox.processPending();
+  f.inbox.processPending();
+  assert.equal(f.receipt(create).status, 'applied');
+  assert.equal(f.receipt(context).status, 'applied');
+  assert.deepEqual(f.runtime.upcoming.pack(idForProposal(create)).glossary.map(e => e.term), ['SINDy', 'Alice Zhang']);
+});
+
+test('new meetings take the data folder\'s agent-access default, written before the meeting is visible', async t => {
+  const f = fixture(t), request = await listen(t, f), route = '/api/settings/agent-access-default';
+  const sidecar = id => JSON.parse(fs.readFileSync(path.join(f.store.dir(id), 'agent-access.json'), 'utf8'));
+  // No setting: readable, as before.
+  assert.deepEqual((await request('GET', route)).body, { read: true, updatedAt: null });
+  const open = f.make('Open by default');
+  assert.equal(sidecar(open.id).read, true);
+  // Off: written before the manifest, so no reader ever sees the meeting readable.
+  const saved = await request('PUT', route, { read: false });
+  assert.equal(saved.status, 200);
+  assert.equal(saved.body.read, false);
+  assert.deepEqual((await request('GET', route)).body, saved.body);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(f.root, 'settings', 'agent-access-default.json'), 'utf8')), { schemaVersion: 1, ...saved.body });
+  const seen = [], original = f.store.save.bind(f.store);
+  f.store.save = value => { if (!fs.existsSync(path.join(f.store.dir(value.id), 'manifest.json'))) seen.push(fs.existsSync(path.join(f.store.dir(value.id), 'agent-access.json'))); return original(value); };
+  const started = await request('POST', '/api/record/start', { title: 'Private by default' });
+  assert.deepEqual(seen, [true], 'the access file exists when the first manifest is written');
+  assert.equal(sidecar(started.body.id).read, false);
+  assert.equal((await request('GET', `/api/meetings/${started.body.id}/agent-access`)).body.read, false);
+  assert.equal(sidecar(open.id).read, true, 'existing meetings keep their own setting');
+  // Refused values, and a damaged setting counts as off.
+  assert.equal((await request('PUT', route, { read: 'no' })).status, 400);
+  fs.writeFileSync(path.join(f.root, 'settings', 'agent-access-default.json'), '{damaged');
+  assert.equal((await request('GET', route)).body.read, false);
+  assert.equal(sidecar(f.make('Damaged default').id).read, false);
+});
+
+test('the inbox does no work while a recording is starting, running or being saved', t => {
+  const f = fixture(t);
+  const id = f.submit('upcoming-meeting', { title: 'Waits for the recording' });
+  const old = Date.now() / 1000 - 31 * 24 * 3600, receipt = path.join(f.done, `${proposalId('a', 'old')}.json`);
+  fs.writeFileSync(receipt, '{}'); fs.utimesSync(receipt, old, old);
+  const sessions = f.runtime.sessions, raw = f.store.raw(f.other.id), status = path.join(raw, 'capture-status.json');
+  sessions.starting = true;
+  f.inbox.tick();
+  assert.deepEqual(fs.readdirSync(f.pending), [`${id}.json`], 'starting');
+  sessions.starting = false;
+  for (const state of ['recording', 'paused', 'finalizing']) {
+    fs.writeFileSync(status, JSON.stringify({ state, pid: process.pid, updatedAt: new Date().toISOString() }));
+    f.inbox.tick();
+    assert.deepEqual(fs.readdirSync(f.pending), [`${id}.json`], state);
+  }
+  assert.equal(fs.existsSync(receipt), true, 'no pruning during a recording either');
+  fs.rmSync(status);
+  f.inbox.tick();
+  assert.deepEqual(fs.readdirSync(f.pending), []);
+  assert.equal(f.receipt(id).status, 'applied');
+  assert.equal(fs.existsSync(receipt), false);
+});
+
+test('one tick looks at a bounded number of pending entries, however full the folder is', t => {
+  const f = fixture(t);
+  for (let i = 0; i < 3000; i++) fs.writeFileSync(path.join(f.pending, `p-${crypto.randomBytes(16).toString('hex')}.json`), '{not json');
+  const lstat = t.mock.method(fs, 'lstatSync');
+  f.inbox.processPending();
+  const looked = lstat.mock.calls.filter(call => String(call.arguments[0]).startsWith(f.pending)).length;
+  assert.ok(looked <= 1020, `${looked} lstat calls in agent-inbox/pending`); // 1000 entries, plus the few it processes
+});
+
 test('routes read, replace and delete a meeting pack, list and dismiss upcoming meetings', async t => {
   const f = fixture(t), request = await listen(t, f), route = `/api/meetings/${f.meeting.id}/context-pack`;
   assert.deepEqual((await request('GET', route)).body, { pack: null });
@@ -290,7 +513,7 @@ test('starting a recording for an upcoming meeting copies its pack and project; 
   assert.equal((await request('POST', '/api/record/start', { title: 'Plain' })).body.upcoming, undefined);
 });
 
-test('the desktop service creates the inbox and processes it on start, and stops the timer on shutdown', async t => {
+test('the desktop service listens first, then processes the inbox, and stops the timer on shutdown', { timeout: 20000 }, async t => {
   const { startDesktopServer } = require('../tools/desktop-server');
   const { PassThrough } = require('node:stream');
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'minuteshelf-inbox-desktop-')));
@@ -299,14 +522,26 @@ test('the desktop service creates the inbox and processes it on start, and stops
   fs.mkdirSync(pending, { recursive: true });
   const id = proposalId('codex', 'boot');
   fs.writeFileSync(path.join(pending, `${id}.json`), JSON.stringify({ schemaVersion: 1, id, kind: 'upcoming-meeting', clientRequestId: 'boot', agent: { name: 'codex', version: '1' }, createdAt: new Date().toISOString(), payload: { title: 'Boot' } }));
-  const input = new PassThrough(), output = new PassThrough();
+  // Listening comes first: the app waits for the address line, and inbox work must not delay it.
+  const written = [], waiters = [];
+  const output = new Writable({ write(chunk, encoding, done) { written.push(String(chunk)); waiters.splice(0).forEach(resolve => resolve()); done(); } });
+  const next = () => new Promise(resolve => waiters.push(resolve));
+  const { AgentInbox } = require('../server/agent-inbox');
+  const original = AgentInbox.prototype.processPending, seenAt = [];
+  t.after(() => { AgentInbox.prototype.processPending = original; });
+  AgentInbox.prototype.processPending = function (...args) { seenAt.push(written.length); return original.apply(this, args); };
+  const input = new PassThrough();
   const runtime = startDesktopServer({ dataDir: root, input, output, inboxIntervalMs: 50, config: defaults });
-  await new Promise(resolve => output.once('data', resolve));
+  t.after(() => { runtime.inbox.stop(); if (runtime.server.listening) runtime.server.close(); });
+  assert.deepEqual(seenAt, [], 'no inbox work before the service listens');
+  await next();
+  assert.match(written[0], /"url":"http:\/\/127\.0\.0\.1:/);
+  while (!fs.existsSync(path.join(root, 'agent-inbox', 'done', `${id}.json`))) await new Promise(resolve => setTimeout(resolve, 10));
+  assert.ok(seenAt[0] >= 1, 'the first tick runs after the address is reported');
   assert.equal(JSON.parse(fs.readFileSync(path.join(root, 'agent-inbox', 'done', `${id}.json`), 'utf8')).receipt.status, 'applied');
   assert.ok(runtime.inbox.timer);
-  await new Promise(resolve => { runtime.inbox.processPending = () => resolve(); });
   input.write('{"command":"shutdown"}\n');
-  await new Promise(resolve => output.on('data', chunk => { if (String(chunk).includes('shutdown')) resolve(); }));
+  while (!written.some(line => line.includes('shutdown'))) await next();
   assert.equal(runtime.inbox.timer, null);
 });
 
