@@ -155,17 +155,29 @@ protocol RecordingNotifier: AnyObject {
         }
         return finished.sorted()
     }
-    // A recording the operator did not stop is announced; a Stop is not.
+    // The save did not finish (stop timeout) or left .partial media behind.
+    static func needsRecovery(_ manifest: [String: Any]) -> Bool {
+        (manifest["capture"] as? [String: Any])?["state"] as? String == "needs-recovery"
+            || !((manifest["interruptedTail"] as? [Any])?.isEmpty ?? true)
+    }
+    // A recording the operator did not stop is announced. A Stop is announced
+    // only when its save left media that needs recovery.
     func ended(_ manifest: [String: Any]) {
         guard let id = manifest["id"] as? String else { return }
         let title = manifest["title"] as? String ?? "Meeting"
         let capture = manifest["capture"] as? [String: Any] ?? [:]
-        guard capture["endedBy"] as? String != "operator" else { return }
+        let recovery = Self.needsRecovery(manifest)
+        guard capture["endedBy"] as? String != "operator" else {
+            if recovery {
+                notifier.post(identifier: "ended-" + id, title: "Recording needs recovery",
+                    body: "“\(title)” was stopped, but saving did not finish. Unfinished media was kept: open the meeting in MinuteShelf to recover it.")
+            }
+            return
+        }
         let reason: String
         if let detail = capture["endDetail"] as? String, !detail.isEmpty { reason = detail.hasSuffix(".") ? detail : detail + "." }
         else if capture["endedBy"] as? String == "signal" { reason = "macOS asked the recorder to quit." }
         else { reason = "The recorder ended without saving its final status." }
-        let recovery = capture["state"] as? String == "needs-recovery" || !((manifest["interruptedTail"] as? [Any])?.isEmpty ?? true)
         notifier.post(identifier: "ended-" + id, title: "Recording stopped unexpectedly",
             body: "MinuteShelf is no longer recording “\(title)”. \(reason) "
                 + (recovery ? "Unfinished media was kept: open the meeting in MinuteShelf to recover it." : "What was recorded until then is saved.")
@@ -266,10 +278,13 @@ final class AppearanceFillView: NSView {
     var sleep: () async throws -> Void
     var now: () -> Date = Date.init
     var timeout: TimeInterval = 30
+    // Reads one meeting's manifest after it is saved.
+    var meeting: (String) async -> [String: Any]? = { _ in nil }
     static func needsConfirmation(_ active: [[String: Any]]) -> Bool {
         active.contains { stoppable.contains($0["status"] as? String ?? "") }
     }
-    func run(_ active: [[String: Any]]) async throws {
+    // Returns the titles of the saved recordings whose media needs recovery.
+    @discardableResult func run(_ active: [[String: Any]]) async throws -> [String] {
         let toStop = active.filter { Self.stoppable.contains($0["status"] as? String ?? "") }
         if !toStop.isEmpty { showProgress("Stopping and saving the recording…") }
         for recording in toStop {
@@ -286,6 +301,12 @@ final class AppearanceFillView: NSView {
             }
             try await sleep()
         }
+        var unfinished: [String] = []
+        for recording in active {
+            guard let id = recording["id"] as? String, let manifest = await meeting(id), RecordingAttention.needsRecovery(manifest) else { continue }
+            unfinished.append(manifest["title"] as? String ?? "Meeting")
+        }
+        return unfinished
     }
 }
 struct ArchiveShellSnapshot {

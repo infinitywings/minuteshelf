@@ -102,10 +102,14 @@ import WebKit
             },
             showProgress: { progress.append($0) },
             sleep: { clock.addTimeInterval(0.5) },
-            now: { clock })
+            now: { clock },
+            // The paused recording's save timed out and left media to recover.
+            meeting: { id in ["id": id, "title": id == "held" ? "Held meeting" : "Other", "capture": ["state": id == "held" ? "needs-recovery" : "recorded"],
+                              "interruptedTail": id == "held" ? ["microphone-000002.partial.wav"] : []] })
         try check(RecordingQuitFlow.needsConfirmation(active), "Recording and paused meetings need confirmation before quitting")
         try check(!RecordingQuitFlow.needsConfirmation([["id": "saving", "status": "finalizing"]]), "A recording being saved needs no stop confirmation")
-        try await flow.run(active)
+        let unfinished = try await flow.run(active)
+        try check(unfinished == ["Held meeting"], "Quit reports every stopped recording that needs recovery: \(unfinished)")
         try check(stopped == ["live", "held"], "Quit stops only recordings that are starting, recording or paused")
         try check(progress.last == "Saving the recording…", "Quit shows that it is waiting for the save")
         try check(active.isEmpty && polls == 3, "Quit waits until every recording is saved")
@@ -183,12 +187,14 @@ import WebKit
             "crashed": ["id": "crashed", "title": "Quarterly plan", "interruptedTail": ["video-000003.partial.mp4"],
                         "capture": ["state": "recording"]],
             "stopped": ["id": "stopped", "title": "Quarterly plan", "interruptedTail": [],
-                        "capture": ["state": "recorded", "endedBy": "operator"]]]
+                        "capture": ["state": "recorded", "endedBy": "operator"]],
+            "unsaved": ["id": "unsaved", "title": "Quarterly plan", "interruptedTail": ["video-000001.partial.mp4"],
+                        "capture": ["state": "needs-recovery", "endedBy": "operator"]]]
         let notifier = FakeNotifier(), attention = RecordingAttention(notifier: notifier)
         var polls: [[[String: Any]]] = [
-            [recording("full", free: 2_500_000_000), recording("crashed"), recording("stopped")],
-            [recording("full", free: 1_500_000_000), recording("crashed"), recording("stopped")],
-            [recording("full", free: 1_400_000_000), recording("crashed"), recording("stopped")],
+            [recording("full", free: 2_500_000_000), recording("crashed"), recording("stopped"), recording("unsaved")],
+            [recording("full", free: 1_500_000_000), recording("crashed"), recording("stopped"), recording("unsaved")],
+            [recording("full", free: 1_400_000_000), recording("crashed"), recording("stopped"), recording("unsaved")],
             [], []]
         var clock = start, read: [String] = []
         await RecordingWatch.run(attention: attention, active: { polls.isEmpty ? nil : polls.removeFirst() },
@@ -199,7 +205,7 @@ import WebKit
         let storage = notifier.posted.filter { $0.identifier == "storage-full" }
         try check(storage.count == 1 && storage[0].title == "Storage is running low" && storage[0].body.contains("1.5 GB"),
                   "Free space below 2 GB is announced once, with the amount: \(storage.map(\.body))")
-        try check(read == ["crashed", "full", "stopped"], "Each ended recording is read once")
+        try check(read == ["crashed", "full", "stopped", "unsaved"], "Each ended recording is read once")
         let full = notifier.posted.first { $0.identifier == "ended-full" }
         try check(full?.title == "Recording stopped unexpectedly" && full?.body.contains("Less than 100 MB free") == true
                   && full?.body.contains("Quarterly plan") == true, "A recording ended by the recorder is announced with its reason")
@@ -207,6 +213,9 @@ import WebKit
         try check(crashed?.body.contains("without saving its final status") == true && crashed?.body.contains("recover") == true,
                   "A recorder that vanished is announced, with the recovery it needs")
         try check(!notifier.posted.contains { $0.identifier == "ended-stopped" }, "An operator's Stop is not announced as unexpected")
+        let unsaved = notifier.posted.first { $0.identifier == "ended-unsaved" }
+        try check(unsaved?.title == "Recording needs recovery" && unsaved?.body.contains("recover") == true,
+                  "A Stop whose save did not finish says the recording needs recovery")
     }
 
     final class FakeNotifier: RecordingNotifier {

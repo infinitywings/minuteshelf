@@ -493,11 +493,21 @@ final class UserRecordingNotifier: NSObject, RecordingNotifier, UNUserNotificati
                         prompt.buttons.last?.keyEquivalent = "\u{1b}"
                         guard prompt.runModal() == .alertFirstButtonReturn else { return false }
                     }
-                    try await RecordingQuitFlow(
+                    let unfinished = try await RecordingQuitFlow(
                         activeRecordings: { try await self.activeRecordings() },
                         stop: { id in _ = try await self.request("api/meetings/\(id)/stop", method: "POST") },
                         showProgress: { self.window.subtitle = $0 },
-                        sleep: { try await Task.sleep(nanoseconds: 500_000_000) }).run(active)
+                        sleep: { try await Task.sleep(nanoseconds: 500_000_000) },
+                        meeting: { id in (try? await self.request("api/meetings/\(id)"))?["manifest"] as? [String: Any] }).run(active)
+                    if !unfinished.isEmpty {
+                        window.subtitle = ""
+                        let prompt = NSAlert(); prompt.alertStyle = .warning
+                        prompt.messageText = "The recording needs recovery"
+                        prompt.informativeText = "Saving did not finish for " + unfinished.map { "“\($0)”" }.joined(separator: ", ")
+                            + ". Unfinished media was kept. Open the meeting to recover it now, or recover it the next time you open MinuteShelf."
+                        prompt.addButton(withTitle: "Keep MinuteShelf Open"); prompt.addButton(withTitle: "Quit")
+                        guard prompt.runModal() == .alertSecondButtonReturn else { return false }
+                    }
                 }
             }
             try await server.shutdown(); return true
