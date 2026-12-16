@@ -11,23 +11,23 @@ Give MinuteShelf a context pack for one meeting: a glossary that helps the local
 
 1. Call `status`. If it reports an error, tell the operator what it says and stop.
 2. Find the target meeting.
-   - A meeting not yet recorded: call `list_upcoming`. If it is not there, call `propose_upcoming_meeting` with `title` and a `client_request_id` you make up, and with `starts_at`, `project` and `participants` when you know them. It returns two IDs at once. Use the upcoming meeting ID (starting u-) as `upcoming_id` in step 5 without waiting. Keep the proposal ID (starting p-) for step 6.
+   - A meeting not yet recorded: call `list_upcoming`. It is paged: pass each next cursor as `cursor` until there is none before you decide the meeting is not there. If it is not there, call `propose_upcoming_meeting` with `title` and a `client_request_id` you make up, and with `starts_at`, `project` and `participants` when you know them. It returns two IDs at once. Use the upcoming meeting ID (starting u-) as `upcoming_id` in step 5 without waiting. Keep the proposal ID (starting p-) for step 6.
    - A meeting already recorded or running: find it with `list_meetings` (`query` matches words in the title or the notes; `from` and `to` take dates) and use its ID as `meeting_id`.
    - If more than one meeting could match, ask the operator which one.
 3. Gather background from the sources the operator asks for and this session can reach: calendar, mail, documents, and earlier MinuteShelf meetings of the same project (`list_meetings`, `get_meeting`, `search`). Note the title, link and retrieval time of every source you use.
 4. Write the glossary and the brief by the rules below.
-5. Call `propose_context` once with the target (`upcoming_id` or `meeting_id`), `glossary`, `brief_markdown` and `sources`. Give it its own `client_request_id`, not the one used for the upcoming meeting. Reuse an ID only to retry the same call: the same ID with different content is refused.
-6. Call `get_proposal` with `proposal_id` set to each proposal ID a propose_ tool returned. An upcoming meeting ID is not a proposal ID. Tell the operator the result:
+5. Call `propose_context` once with the target (`upcoming_id` or `meeting_id`), `glossary`, `brief_markdown` and `sources`. Give it its own `client_request_id`, not the one used for the upcoming meeting. Reuse an ID only to retry the same call: the same ID with different content is refused. If a propose_ tool refuses because the disk has less than 5 GB free, or because agent proposals already use the 64 MB MinuteShelf allows them, do not retry: tell the operator, who can free disk space or dismiss prepared meetings that are not needed.
+6. Call `get_proposal` with `proposal_id` set to each proposal ID a propose_ tool returned. An upcoming meeting ID is not a proposal ID. Receipts are kept for 30 days, at most the newest 2,000, so an older proposal ID is no longer known. Tell the operator the result:
    - applied: the number of terms, any reasons listed with it (for example a project that was not found), and that he can edit or remove the context on the meeting's Files tab, or pick the prepared meeting under "Prepared meeting" when he starts a new meeting;
    - rejected: each reason. Fix your content and propose again with a new `client_request_id` only when a reason names something wrong in it. Do not retry when the operator edited the context, agent access is off, the meeting is in Recently Deleted, or the upcoming meeting was already used or dismissed. Tell the operator, and for an edited context give your additions in this chat instead of asking him to delete his edits;
    - pending: if MinuteShelf is not running, the proposals wait and are applied when the operator opens it; tell him so. If it is running, check once more after a few seconds.
 
 ## Glossary
 
-The glossary decides how names and terms are spelled in the transcript. The transcriber receives the terms only, most important first. It never sees aliases, kinds, the brief or any sentence.
+The glossary helps the local transcriber spell names and terms in English speech. The Neural Engine transcriber uses it only on passages it recognizes as English, and leaves out the least important terms when they do not all fit; Chinese speech is transcribed without it. The transcriber receives the terms only, most important first. It never sees aliases, kinds, the brief or any sentence.
 
 - Include only terms that will probably be spoken and are easy to mishear or misspell: people, organizations, product and project names, acronyms, technical terms.
-- Write each `term` exactly as it should appear in the transcript, in the language it will be spoken in. Write a Chinese name in Chinese characters if people will say it in Chinese.
+- Write each `term` exactly as it should appear in the transcript, in the language it will be spoken in. Write a Chinese name in Chinese characters if people will say it in Chinese: it does not change how Chinese speech is transcribed, but a summary or proofreading uses the glossary to correct names.
 - Put likely mishearings and other spellings in `aliases` (at most 8), for example the term "SINDy" with the aliases "cindy" and "sindy".
 - Set `kind` to `person`, `organization`, `acronym` or `term`.
 - Set `weight` from 1 to 5 by how likely the term is to be spoken and how much a wrong spelling would hurt. Give 5 to the few names and terms the meeting is about.

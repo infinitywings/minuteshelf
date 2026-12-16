@@ -73,6 +73,19 @@ test('meeting-prep uses the inbox tools and keeps the glossary to spoken terms',
   assert.match(text, /Files tab/);
 });
 
+// Batch 2 changed what the tools return: skills must read past a shortened
+// get_meeting, page list_upcoming, and know why a proposal is refused or gone.
+test('the skills follow the paged and bounded MCP results', () => {
+  const skill = name => fs.readFileSync(path.join(integrations, 'claude-code/plugins/minuteshelf/skills', name, 'SKILL.md'), 'utf8');
+  for (const name of ['meeting-recall', 'meeting-summary']) assert.match(skill(name), /"more"[^\n]*`part`[^\n]*`cursor`/, `${name} reads the parts get_meeting shortened`);
+  const prep = skill('meeting-prep');
+  assert.match(prep, /`list_upcoming`[^\n]*paged[^\n]*`cursor`/);
+  assert.match(prep, /30 days/); assert.match(prep, /2,000/);
+  assert.match(prep, /5 GB free/); assert.match(prep, /64 MB/);
+  assert.match(prep, /English speech/, 'the glossary is used on English speech only');
+  assert.match(skill('meeting-recall'), /marked for review/);
+});
+
 // A skill that names a tool or argument the server does not have makes the
 // agent's call fail. Every name a skill writes in code style must be a tool,
 // an argument at any depth or one of its allowed values, and every example
