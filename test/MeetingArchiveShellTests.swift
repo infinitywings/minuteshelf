@@ -73,6 +73,7 @@ import WebKit
         try await quitWhileSaving()
         try await recordingWatchRunsUntilCancelled()
         try staleRecorderSnapshot()
+        try recordingCommandsIgnoreUnrelatedWork()
         try await recordingEndsOnItsOwn()
         print("MeetingArchiveShellTests: \(checks) checks passed (no UI, permissions, or user data opened).")
     }
@@ -216,6 +217,21 @@ import WebKit
         let unsaved = notifier.posted.first { $0.identifier == "ended-unsaved" }
         try check(unsaved?.title == "Recording needs recovery" && unsaved?.body.contains("recover") == true,
                   "A Stop whose save did not finish says the recording needs recovery")
+    }
+
+    // Stop, Pause/Resume and the microphone depend only on the connection and
+    // the recording's state: unrelated work in the page never disables them.
+    @MainActor static func recordingCommandsIgnoreUnrelatedWork() throws {
+        func snapshot(busy: Bool = false, connected: Bool = true, status: String = "recording") -> ArchiveShellSnapshot {
+            ArchiveShellSnapshot(["version": 1, "view": "home", "projects": [], "meetings": [], "busy": busy, "connected": connected,
+                "activeRecording": ["id": "live", "title": "Standup", "status": status, "micEnabled": true, "microphoneSelected": true]])!
+        }
+        try check(RecordingCommands.target(snapshot(busy: true))?.id == "live", "A busy page (a meeting load, rename or permission check) does not block recording commands")
+        try check(RecordingCommands.target(snapshot(status: "paused"))?.id == "live", "A paused recording can be resumed or stopped")
+        try check(RecordingCommands.target(snapshot(connected: false)) == nil, "Without the local service no recording command is offered")
+        for status in ["starting", "finalizing"] {
+            try check(RecordingCommands.target(snapshot(status: status)) == nil, "A recording that is \(status) offers no command")
+        }
     }
 
     final class FakeNotifier: RecordingNotifier {

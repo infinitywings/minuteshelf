@@ -241,6 +241,17 @@ protocol RecordingNotifier: AnyObject {
         }
     }
 }
+// Stop, Pause/Resume and the microphone depend only on the connection and the
+// recording's state. Unrelated page work (`busy`), a meeting sheet or a quit in
+// progress never disables them: the page runs recording commands on their own queue.
+enum RecordingCommands {
+    // The recording a command applies to, or nil when none can be sent now.
+    static func target(_ snapshot: ArchiveShellSnapshot?) -> ArchiveRecordingState? {
+        guard let snapshot, snapshot.connected, let active = snapshot.activeRecording,
+              ["recording", "paused"].contains(active.status) else { return nil }
+        return active
+    }
+}
 // One name for the microphone control in the bar, the app menu and VoiceOver.
 // The menu-bar recorder (ArchiveCapture.swift) uses the same two strings.
 enum MicrophoneControl {
@@ -718,6 +729,8 @@ private final class ArchiveProjectDisclosure: NSButton { var projectId = "" }
         errorLabel.stringValue = snapshot.message.isEmpty && !snapshot.connected ? "The local service is disconnected. Your saved recordings remain on this Mac." : snapshot.message
         updateLibrary(); updateRecordingBar(); updateSettings(); refreshControls()
     }
+    // interactionEnabled is false once the local service has stopped.
+    private var recordingTarget: ArchiveRecordingState? { interactionEnabled ? RecordingCommands.target(snapshot) : nil }
     private var canAct: Bool { interactionEnabled && !quitLocked && !meetingSheetOpen && snapshot?.connected == true && snapshot?.busy != true }
     func setInteractionEnabled(_ enabled: Bool) { interactionEnabled = enabled; refreshControls() }
     func setDataDirectory(_ directory: URL) {
@@ -774,8 +787,8 @@ private final class ArchiveProjectDisclosure: NSButton { var projectId = "" }
         newButton.isEnabled = canAct && snapshot?.activeRecording == nil; emptyNewButton.isEnabled = newButton.isEnabled
         settingsButton.isEnabled = interactionEnabled && !quitLocked
         sidebarButton.isEnabled = !quitLocked
-        let active = snapshot?.activeRecording
-        let controllable = canAct && active.map { ["recording", "paused"].contains($0.status) } == true
+        let active = recordingTarget
+        let controllable = active != nil
         pauseButton.isEnabled = controllable; stopButton.isEnabled = controllable
         micButton.isEnabled = controllable && active?.microphoneSelected == true
         let permissionsEnabled = canAct && snapshot?.settingsChecking != true
@@ -1028,15 +1041,15 @@ private final class ArchiveProjectDisclosure: NSButton { var projectId = "" }
     @objc private func openSettings() { guard interactionEnabled, !quitLocked else { return }; onSettings?() }
     @objc private func toggleSidebar() { guard !quitLocked else { return }; split.toggleSidebar(nil) }
     @objc private func togglePause() {
-        guard canAct, let active = snapshot?.activeRecording, ["paused", "recording"].contains(active.status) else { return }
+        guard let active = recordingTarget else { return }
         onAction?(active.status == "paused" ? "resume" : "pause", ["id": active.id])
     }
     @objc private func toggleMic() {
-        guard canAct, let active = snapshot?.activeRecording, active.microphoneSelected, ["paused", "recording"].contains(active.status) else { return }
+        guard let active = recordingTarget, active.microphoneSelected else { return }
         onAction?("mic", ["id": active.id, "enabled": !active.micEnabled])
     }
     @objc private func stopRecording() {
-        guard canAct, let active = snapshot?.activeRecording, ["paused", "recording"].contains(active.status) else { return }
+        guard let active = recordingTarget else { return }
         onAction?("stop", ["id": active.id])
     }
     // Without a tab, Settings opens on the tab last shown, as ⌘, does on macOS.

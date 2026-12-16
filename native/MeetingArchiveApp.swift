@@ -314,8 +314,7 @@ final class UserRecordingNotifier: NSObject, RecordingNotifier, UNUserNotificati
             menuItem.title = MicrophoneControl.title(recording: nativeShell?.snapshot?.activeRecording?.micEnabled == true)
         }
         if [#selector(toggleRecordingMic), #selector(toggleRecordingPause), #selector(stopRecording)].contains(menuItem.action) {
-            guard ready, !quitting, !closingWindow, let snapshot = nativeShell.snapshot, snapshot.connected, !snapshot.busy,
-                  let recording = snapshot.activeRecording, ["recording", "paused"].contains(recording.status) else { return false }
+            guard ready, server.isRunning, let recording = RecordingCommands.target(nativeShell.snapshot) else { return false }
             return menuItem.action != #selector(toggleRecordingMic) || recording.microphoneSelected
         }
         if [#selector(newMeeting), #selector(save), #selector(search), #selector(settings)].contains(menuItem.action) { return ready && !quitting && !closingWindow }
@@ -338,15 +337,15 @@ final class UserRecordingNotifier: NSObject, RecordingNotifier, UNUserNotificati
     @objc func showWindow(_ sender: Any?) { window?.makeKeyAndOrderFront(sender); NSApp.activate(ignoringOtherApps: true) }
     @objc private func newMeeting() { guard nativeShell.snapshot?.activeRecording == nil else { return }; perform("new") }
     @objc private func toggleRecordingMic() {
-        guard let active = nativeShell.snapshot?.activeRecording, active.microphoneSelected, ["recording", "paused"].contains(active.status) else { return }
+        guard let active = RecordingCommands.target(nativeShell.snapshot), active.microphoneSelected else { return }
         perform("mic", payload: ["id": active.id, "enabled": !active.micEnabled])
     }
     @objc private func toggleRecordingPause() {
-        guard let active = nativeShell.snapshot?.activeRecording, ["recording", "paused"].contains(active.status) else { return }
+        guard let active = RecordingCommands.target(nativeShell.snapshot) else { return }
         perform(active.status == "paused" ? "resume" : "pause", payload: ["id": active.id])
     }
     @objc private func stopRecording() {
-        guard let active = nativeShell.snapshot?.activeRecording, ["recording", "paused"].contains(active.status) else { return }
+        guard let active = RecordingCommands.target(nativeShell.snapshot) else { return }
         perform("stop", payload: ["id": active.id])
     }
     @objc private func search() { perform("search") }
@@ -357,7 +356,9 @@ final class UserRecordingNotifier: NSObject, RecordingNotifier, UNUserNotificati
         nativeShell.showSettings(tab: tab)
     }
     private func perform(_ action: String, payload: [String: Any] = [:]) {
-        guard ready, !quitting, !closingWindow,
+        // Recording commands are never held back by a quit or window close in progress.
+        let recordingCommand = ["pause", "resume", "stop", "mic"].contains(action)
+        guard ready, recordingCommand || (!quitting && !closingWindow),
               ["library", "meeting", "meeting-rename", "meeting-trash", "meeting-restore", "project", "new-project", "new", "save", "search", "settings-refresh", "settings-request-permission", "settings-open-permission", "pause", "resume", "stop", "mic"].contains(action) else { return }
         // Typing can produce many text changes before draft saving/navigation
         // finishes. One transition to the native library is enough. Never
