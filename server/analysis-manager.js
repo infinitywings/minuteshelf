@@ -32,8 +32,9 @@ function transcriptSegments(value, durationMs) {
   const raw = typeof value === 'string' ? (() => { try { return JSON.parse(value); } catch { return [{ text: value, startMs: 0, endMs: durationMs, timingAccuracy: 'whole-meeting-import' }]; } })() : value;
   const segments = Array.isArray(raw) ? raw : raw?.segments;
   if (!Array.isArray(segments) || !segments.length || segments.length > 20000) throw fail('Supply transcript text or a JSON array with text, startMs, and endMs.');
-  return segments.map((s, index) => {
-    const text = cleanText(s.text, 16000), startMs = Number(s.startMs), endMs = Number(s.endMs);
+  // Meeting-time order before IDs are given: a transcriber may return its sources one after the other.
+  return segments.map(s => ({ s, startMs: Number(s.startMs), endMs: Number(s.endMs) })).sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs).map(({ s, startMs, endMs }, index) => {
+    const text = cleanText(s.text, 16000);
     if (!text.trim() || !Number.isFinite(startMs) || !Number.isFinite(endMs) || startMs < 0 || endMs < startMs || endMs > durationMs + 1000) throw fail('Transcript timestamps must be finite and within the recording timeline.');
     return { id: `t${String(index + 1).padStart(6, '0')}`, source: ['system', 'microphone'].includes(s.source) ? s.source : 'imported', startMs, endMs, text,
       speaker: null, language: cleanText(s.language, 100) || null, timingAccuracy: cleanText(s.timingAccuracy || s.timing, 100) || 'ASR-estimated',

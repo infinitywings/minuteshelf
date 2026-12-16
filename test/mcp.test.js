@@ -444,6 +444,16 @@ test('get_transcript pages every line once, filters by time and source, and stat
   assert.match(data(none).message, /Review & analyze/);
 });
 
+test('get_transcript returns a run written with one source after the other in meeting-time order', async t => {
+  const context = fixture(t), standup = path.join(context.root, 'meetings', ID.standup);
+  // Runs from 0.3.1 to 0.4.0 could list every microphone line before earlier system-audio lines.
+  run(standup, RUN_NEW, 'ready', '2026-11-02T13:00:00.000Z', { 'transcript.jsonl': jsonl([
+    { id: 't000001', source: 'microphone', startMs: 3000, endMs: 4000, text: 'M1' }, { id: 't000002', source: 'microphone', startMs: 7000, endMs: 8000, text: 'M2' },
+    { id: 't000003', source: 'system', startMs: 1000, endMs: 2000, text: 'S1' }, { id: 't000004', source: 'system', startMs: 5000, endMs: 6000, text: 'S2' }]) });
+  const server = start(t, context.link);
+  assert.deepEqual(data(await server.call('get_transcript', { meeting_id: ID.standup })).lines.map(line => line.text), ['S1', 'M1', 'S2', 'M2']);
+});
+
 test('get_screens returns screen events with evidence IDs and no frame paths', async t => {
   const server = start(t, fixture(t).link);
   const result = await server.call('get_screens', { meeting_id: ID.planning });

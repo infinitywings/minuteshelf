@@ -216,7 +216,7 @@ function transcriptLines(data, id, run) {
     if (!object(value) || typeof value.id !== 'string' || typeof value.text !== 'string') return [];
     return [{ id: value.id, startMs: num(value.startMs), endMs: num(value.endMs), source: str(value.source, 50), speaker: str(value.speaker, 200),
       language: str(value.language, 100), text: value.text, ...(value.reviewRequired === true ? { reviewRequired: true } : {}) }];
-  });
+  }).sort((a, b) => (a.startMs ?? 0) - (b.startMs ?? 0) || (a.endMs ?? 0) - (b.endMs ?? 0)); // Older runs may list one source after the other.
 }
 
 function screenEvents(data, id, run) {

@@ -176,6 +176,21 @@ test('the context pack glossary reaches the Neural Engine transcriber as ordered
   settings.tasks.transcription = { provider: 'local-qwen', model: 'synthetic-stt', endpoint: '', authentication: 'none' }; f.setSettings(settings); write([{ term: 'PyTorch', aliases: [], kind: 'acronym', weight: 5 }]);
   start(f); await idle(f.manager); assert.deepEqual(seen[3], [], 'other transcribers get no glossary');
 });
+test('a two-source transcript is in meeting-time order, and its line IDs follow that order', async t => {
+  // The Neural Engine helper plans each source on its own and flushes them by source name: all microphone windows can
+  // arrive before earlier system-audio windows.
+  const arrival = [{ source: 'microphone', startMs: 3000, endMs: 4000, text: 'M1' }, { source: 'microphone', startMs: 7000, endMs: 8000, text: 'M2' },
+    { source: 'system', startMs: 1000, endMs: 2000, text: 'S1' }, { source: 'system', startMs: 5000, endMs: 6000, text: 'S2' }, { source: 'system', startMs: 7000, endMs: 7500, text: 'S3' }];
+  const f = fixture(t, { prepareMedia: async () => ({ audio: [{ path: 'audio.wav', source: 'system' }], frames: [], uncertainties: [] }),
+    transcribeLocal: async () => ({ segments: arrival, uncertainties: [] }) });
+  const settings = preferences(); settings.tasks.transcription = { provider: 'local-qwen', model: 'synthetic-stt', endpoint: '', authentication: 'none' }; f.setSettings(settings);
+  const job = start(f); await idle(f.manager);
+  const lines = f.manager.result(f.meeting.id, job.id).transcript;
+  assert.deepEqual(lines.map(l => l.text), ['S1', 'M1', 'S2', 'S3', 'M2'], 'ordered by start, then end');
+  assert.deepEqual(lines.map(l => l.id), ['t000001', 't000002', 't000003', 't000004', 't000005']);
+  const file = fs.readFileSync(path.join(f.store.dir(f.meeting.id), 'outputs', job.id, 'transcript.jsonl'), 'utf8').trim().split('\n').map(JSON.parse);
+  assert.deepEqual(file.map(l => l.text), ['S1', 'M1', 'S2', 'S3', 'M2'], 'the transcript file agents read has the same order');
+});
 test('changed transcript refuses checkpoint reuse instead of mixing evidence runs', async t => {
   const f = fixture(t); const job = start(f); await idle(f.manager);
   assert.throws(() => start(f, { retryRunId: job.id, transcript: 'Changed imported transcript.' }), /changed/);
