@@ -6,6 +6,8 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const crypto = require('node:crypto');
+const { Writable } = require('node:stream');
 const { ArchiveStore } = require('../server/archive-store');
 const { ProjectStore } = require('../server/project-store');
 const { defaults } = require('../server/archive-config');
@@ -226,6 +228,38 @@ test('each tick does a bounded amount of small work; old receipts and stale temp
   assert.equal(fs.readdirSync(f.done).length, 7);
 });
 
+test('the inbox does no work while a recording is starting, running or being saved', t => {
+  const f = fixture(t);
+  const id = f.submit('upcoming-meeting', { title: 'Waits for the recording' });
+  const old = Date.now() / 1000 - 31 * 24 * 3600, receipt = path.join(f.done, `${proposalId('a', 'old')}.json`);
+  fs.writeFileSync(receipt, '{}'); fs.utimesSync(receipt, old, old);
+  const sessions = f.runtime.sessions, raw = f.store.raw(f.other.id), status = path.join(raw, 'capture-status.json');
+  sessions.starting = true;
+  f.inbox.tick();
+  assert.deepEqual(fs.readdirSync(f.pending), [`${id}.json`], 'starting');
+  sessions.starting = false;
+  for (const state of ['recording', 'paused', 'finalizing']) {
+    fs.writeFileSync(status, JSON.stringify({ state, pid: process.pid, updatedAt: new Date().toISOString() }));
+    f.inbox.tick();
+    assert.deepEqual(fs.readdirSync(f.pending), [`${id}.json`], state);
+  }
+  assert.equal(fs.existsSync(receipt), true, 'no pruning during a recording either');
+  fs.rmSync(status);
+  f.inbox.tick();
+  assert.deepEqual(fs.readdirSync(f.pending), []);
+  assert.equal(f.receipt(id).status, 'applied');
+  assert.equal(fs.existsSync(receipt), false);
+});
+
+test('one tick looks at a bounded number of pending entries, however full the folder is', t => {
+  const f = fixture(t);
+  for (let i = 0; i < 3000; i++) fs.writeFileSync(path.join(f.pending, `p-${crypto.randomBytes(16).toString('hex')}.json`), '{not json');
+  const lstat = t.mock.method(fs, 'lstatSync');
+  f.inbox.processPending();
+  const looked = lstat.mock.calls.filter(call => String(call.arguments[0]).startsWith(f.pending)).length;
+  assert.ok(looked <= 1020, `${looked} lstat calls in agent-inbox/pending`); // 1000 entries, plus the few it processes
+});
+
 test('routes read, replace and delete a meeting pack, list and dismiss upcoming meetings', async t => {
   const f = fixture(t), request = await listen(t, f), route = `/api/meetings/${f.meeting.id}/context-pack`;
   assert.deepEqual((await request('GET', route)).body, { pack: null });
@@ -290,7 +324,7 @@ test('starting a recording for an upcoming meeting copies its pack and project; 
   assert.equal((await request('POST', '/api/record/start', { title: 'Plain' })).body.upcoming, undefined);
 });
 
-test('the desktop service creates the inbox and processes it on start, and stops the timer on shutdown', async t => {
+test('the desktop service listens first, then processes the inbox, and stops the timer on shutdown', { timeout: 20000 }, async t => {
   const { startDesktopServer } = require('../tools/desktop-server');
   const { PassThrough } = require('node:stream');
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'minuteshelf-inbox-desktop-')));
@@ -299,14 +333,26 @@ test('the desktop service creates the inbox and processes it on start, and stops
   fs.mkdirSync(pending, { recursive: true });
   const id = proposalId('codex', 'boot');
   fs.writeFileSync(path.join(pending, `${id}.json`), JSON.stringify({ schemaVersion: 1, id, kind: 'upcoming-meeting', clientRequestId: 'boot', agent: { name: 'codex', version: '1' }, createdAt: new Date().toISOString(), payload: { title: 'Boot' } }));
-  const input = new PassThrough(), output = new PassThrough();
+  // Listening comes first: the app waits for the address line, and inbox work must not delay it.
+  const written = [], waiters = [];
+  const output = new Writable({ write(chunk, encoding, done) { written.push(String(chunk)); waiters.splice(0).forEach(resolve => resolve()); done(); } });
+  const next = () => new Promise(resolve => waiters.push(resolve));
+  const { AgentInbox } = require('../server/agent-inbox');
+  const original = AgentInbox.prototype.processPending, seenAt = [];
+  t.after(() => { AgentInbox.prototype.processPending = original; });
+  AgentInbox.prototype.processPending = function (...args) { seenAt.push(written.length); return original.apply(this, args); };
+  const input = new PassThrough();
   const runtime = startDesktopServer({ dataDir: root, input, output, inboxIntervalMs: 50, config: defaults });
-  await new Promise(resolve => output.once('data', resolve));
+  t.after(() => { runtime.inbox.stop(); if (runtime.server.listening) runtime.server.close(); });
+  assert.deepEqual(seenAt, [], 'no inbox work before the service listens');
+  await next();
+  assert.match(written[0], /"url":"http:\/\/127\.0\.0\.1:/);
+  while (!fs.existsSync(path.join(root, 'agent-inbox', 'done', `${id}.json`))) await new Promise(resolve => setTimeout(resolve, 10));
+  assert.ok(seenAt[0] >= 1, 'the first tick runs after the address is reported');
   assert.equal(JSON.parse(fs.readFileSync(path.join(root, 'agent-inbox', 'done', `${id}.json`), 'utf8')).receipt.status, 'applied');
   assert.ok(runtime.inbox.timer);
-  await new Promise(resolve => { runtime.inbox.processPending = () => resolve(); });
   input.write('{"command":"shutdown"}\n');
-  await new Promise(resolve => output.on('data', chunk => { if (String(chunk).includes('shutdown')) resolve(); }));
+  while (!written.some(line => line.includes('shutdown'))) await next();
   assert.equal(runtime.inbox.timer, null);
 });
 

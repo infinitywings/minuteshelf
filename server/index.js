@@ -71,7 +71,8 @@ function createRecorderServer(options = {}) {
   const lifecycle = new MeetingLifecycle({ store, projects, sessions, analysis, exports });
   const agentAccess = new AgentAccess({ store, lifecycle });
   const upcoming = new UpcomingStore(dataDir);
-  const inbox = new AgentInbox({ dataDir, store, lifecycle, agentAccess, upcoming, projects });
+  const inbox = new AgentInbox({ dataDir, store, lifecycle, agentAccess, upcoming, projects,
+    busy: () => sessions.starting || store.active().length > 0 });
   // A recording started for an upcoming meeting takes its context pack and project.
   // Called after the recorder is running: a broken pack must not stop a recording.
   const attachUpcoming = (upcomingId, meetingId) => {

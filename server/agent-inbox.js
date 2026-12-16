@@ -18,6 +18,9 @@ const { idForProposal, ID: UPCOMING_ID } = require('./upcoming');
 const MAX_BYTES = 256 * 1024;
 const MAX_PENDING = 200;
 const PER_TICK = 5;
+// Directory entries one tick looks at. The MCP server keeps at most MAX_PENDING
+// proposals there, so this only matters when something else fills the folder.
+const MAX_SCAN = 1000;
 const KEEP_RECEIPTS_MS = 30 * 24 * 3600 * 1000;
 const STALE_TEMPORARY_MS = 10 * 60 * 1000;
 const PROPOSAL = /^p-[a-f0-9]{32}$/;
@@ -56,8 +59,10 @@ function oneLine(value, max, label) {
 }
 
 class AgentInbox {
-  constructor({ dataDir, store, lifecycle, agentAccess, upcoming, projects, log = message => console.error(`Agent inbox: ${message}`) }) {
-    Object.assign(this, { store, lifecycle, agentAccess, upcoming, projects, log });
+  // busy: true while a recording starts, runs or is saved. The inbox shares the
+  // recorder service's event loop, so it waits until then.
+  constructor({ dataDir, store, lifecycle, agentAccess, upcoming, projects, busy = () => false, log = message => console.error(`Agent inbox: ${message}`) }) {
+    Object.assign(this, { store, lifecycle, agentAccess, upcoming, projects, busy, log });
     this.root = path.join(dataDir, 'agent-inbox');
     this.pending = path.join(this.root, 'pending'); this.done = path.join(this.root, 'done');
     this.timer = null; this.lastPrune = 0;
@@ -65,38 +70,54 @@ class AgentInbox {
   ensure() {
     for (const directory of [this.root, this.pending, this.done]) { fs.mkdirSync(directory, { recursive: true, mode: 0o700 }); packs.realDirectory(directory); }
   }
-  // Runs at service start, then on a short timer. Never throws.
+  // Called once the service listens: the first tick runs on the next turn of the
+  // event loop, then on a short timer. Never throws.
   start(intervalMs = 2000) {
-    const tick = () => { try { this.processPending(); this.prune(); } catch (error) { this.log(error.message); } };
     try { this.ensure(); } catch (error) { this.log(error.message); }
-    tick();
-    this.timer = setInterval(tick, intervalMs); this.timer.unref();
+    this.timer = setInterval(() => this.tick(), intervalMs); this.timer.unref();
+    setImmediate(() => { if (this.timer) this.tick(); });
     return this;
   }
   stop() { clearInterval(this.timer); this.timer = null; }
+  // No inbox work and no pruning while a recording starts, runs or is saved.
+  tick() {
+    try {
+      let busy;
+      try { busy = this.busy(); } catch { busy = true; } // Unknown counts as recording.
+      if (busy) return;
+      this.processPending(); this.prune();
+    } catch (error) { this.log(error.message); }
+  }
 
   // Oldest first, a bounded number per call: the work per tick stays small.
   processPending(limit = PER_TICK) {
     this.ensure();
-    const now = Date.now(), files = [];
-    for (const entry of fs.readdirSync(this.pending, { withFileTypes: true })) {
-      const file = path.join(this.pending, entry.name);
-      if (/^\..*\.tmp$/.test(entry.name)) {
-        // An MCP write that crashed before its rename. Only regular files, only when old.
-        try { const stat = fs.lstatSync(file); if (stat.isFile() && now - stat.mtimeMs > STALE_TEMPORARY_MS) fs.unlinkSync(file); } catch {}
-        continue;
-      }
-      const match = /^(p-[a-f0-9]{32})\.json$/.exec(entry.name);
-      if (!match) continue;
-      let stat; try { stat = fs.lstatSync(file); } catch { continue; }
-      files.push({ id: match[1], file, stat, mtimeMs: stat.mtimeMs });
-    }
+    const files = this.scanPending();
     files.sort((a, b) => a.mtimeMs - b.mtimeMs || a.id.localeCompare(b.id));
     const results = [];
     for (const item of files.slice(0, Math.min(limit, MAX_PENDING))) {
       try { results.push(this.processOne(item)); } catch (error) { this.log(`${item.id}: ${error.message}`); }
     }
     return results;
+  }
+  // At most MAX_SCAN directory entries; stale temporaries are removed on the way.
+  scanPending(now = Date.now()) {
+    const files = [], directory = fs.opendirSync(this.pending);
+    try {
+      for (let entry, scanned = 0; scanned < MAX_SCAN && (entry = directory.readSync()); scanned++) {
+        const file = path.join(this.pending, entry.name);
+        if (/^\..*\.tmp$/.test(entry.name)) {
+          // An MCP write that crashed before its rename. Only regular files, only when old.
+          try { const stat = fs.lstatSync(file); if (stat.isFile() && now - stat.mtimeMs > STALE_TEMPORARY_MS) fs.unlinkSync(file); } catch {}
+          continue;
+        }
+        const match = /^(p-[a-f0-9]{32})\.json$/.exec(entry.name);
+        if (!match) continue;
+        let stat; try { stat = fs.lstatSync(file); } catch { continue; }
+        files.push({ id: match[1], file, stat, mtimeMs: stat.mtimeMs });
+      }
+    } finally { directory.closeSync(); }
+    return files;
   }
   processOne({ id, file, stat }) {
     const receiptFile = path.join(this.done, `${id}.json`);
