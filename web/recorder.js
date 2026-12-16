@@ -834,7 +834,7 @@ function renderMeeting(value, initial) {
   $('mic-toggle').hidden = !active || !m.capture?.micAuthorized; $('mic-toggle').textContent = m.capture?.micEnabled ? 'Stop Recording Microphone' : 'Record Microphone';
   renderRecordingCommand(); renderEndedNotice(m);
   $('recover').hidden = live || !m.interruptedTail?.length;
-  $('bookmark').disabled = !active;
+  $('bookmark').disabled = $('bookmark-text').disabled = !active;
   $('clock').textContent = `Duration ${seconds(m.durationSeconds)}`;
   $('size').textContent = `${(m.bytes / 1e9).toFixed(3)} GB${m.durationSeconds > 60 ? ` · ${(m.bytes / 1e9 * 3600 / m.durationSeconds).toFixed(2)} GB/hour` : ''}`;
   $('level-mic').textContent = active ? audioMeterText(m.capture, 'microphone', 'Microphone', m.capture?.micEnabled) : '';
@@ -845,7 +845,7 @@ function renderMeeting(value, initial) {
     : m.status === 'paused' ? 'Recording paused' : unavailable ? m.capture?.videoWarning || 'No current picture from the selected source' : (active && Number.isFinite(elapsed) ? `Last picture write ${elapsed.toFixed(1)} seconds ago` : 'Original media saved');
   $('timeline').max = Math.max(1, m.durationSeconds || 1);
   $('manifest').href = `/api/meetings/${selected}/manifest`;
-  if (initial) { rawPlaying = false; rawPosition = 0; playbackGroup = 'raw'; videoLoadError = null; resetPictures(); resetMeetingAudio(); notesMeetingId = m.id; $('notes').value = value.notes; sizeNotes(); notesDirty = false; notesRevision++; $('notes-state').textContent = value.notes ? 'Saved' : ''; $('meeting-project').value = value.projectId || ''; }
+  if (initial) { $('bookmark-text').value = bookmarkDrafts.get(m.id) || ''; rawPlaying = false; rawPosition = 0; playbackGroup = 'raw'; videoLoadError = null; resetPictures(); resetMeetingAudio(); notesMeetingId = m.id; $('notes').value = value.notes; sizeNotes(); notesDirty = false; notesRevision++; $('notes-state').textContent = value.notes ? 'Saved' : ''; $('meeting-project').value = value.projectId || ''; }
   $('open-project').hidden = !value.projectId;
   updateList('gaps', [m.id, m.gaps, m.interruptedTail, origin()], root => {
   root.replaceChildren();
@@ -1622,7 +1622,17 @@ for (const permission of ['screen','microphone']) {
 $('stop').onclick = () => dispatchRecordingCommand({ action:'stop', payload:{ id:selected } });
 $('pause').onclick = () => dispatchRecordingCommand({ action:current.manifest.status === 'paused' ? 'resume' : 'pause', payload:{ id:selected } });
 $('mic-toggle').onclick = () => dispatchRecordingCommand({ action:'mic', payload:{ id:selected, enabled:!current.manifest.capture?.micEnabled } });
-$('bookmark').onclick = run(async () => { await post(`/api/meetings/${selected}/bookmark`, { text:$('bookmark-text').value }); $('bookmark-text').value = ''; await refresh(); });
+// A bookmark draft belongs to its meeting; a finished request clears only
+// the text it sent, so words typed meanwhile stay.
+const bookmarkDrafts = new Map();
+$('bookmark-text').oninput = () => { if (current) bookmarkDrafts.set(current.manifest.id, $('bookmark-text').value); };
+$('bookmark').onclick = run(async () => {
+  const id = selected, text = $('bookmark-text').value;
+  await post(`/api/meetings/${id}/bookmark`, { text });
+  if (bookmarkDrafts.get(id) === text) bookmarkDrafts.delete(id);
+  if (selected === id && $('bookmark-text').value === text) $('bookmark-text').value = '';
+  await refresh();
+});
 $('recover').onclick = run(async () => { const result = await post(`/api/meetings/${selected}/recover`); showMessage(`Recovered ${countLabel(result.filter(r=>r.recovered).length, 'tail file')}; ${result.filter(r=>r.status==='unrecoverable').length} still unrecoverable. Originals preserved.`, 'info'); await refresh(); });
 $('notes').oninput = () => { if (meetingLoading || meetingMutationInFlight || !notesMeetingId) return; sizeNotes(); notesDirty = true; notesRevision++; $('notes-state').textContent = 'Unsaved'; clearTimeout(notesTimer); notesTimer = setTimeout(() => saveNotes().catch(error => showMessage(error.message)), 900); publishDesktopState(); };
 $('notes').onblur = () => { if (notesDirty) saveNotes().catch(error => showMessage(error.message)); };

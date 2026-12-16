@@ -443,7 +443,7 @@ test('bookmark and segment polling retain focus and use stable controls when fil
   data.manifest.segments = [{ kind:'video', file:'video.mp4', startPTS:{ seconds:0 }, endPTS:{ seconds:5 } }];
   ui.load(data); const mark = ui.get('bookmarks').children[0]; mark.focus(); ui.load(data); assert.equal(ui.document.activeElement, mark);
   data.manifest.bookmarks[0].text = 'Updated'; ui.load(data); assert.equal(ui.document.activeElement.dataset.focusKey, 'mark1');
-  data.manifest.bookmarks = []; ui.load(data); assert.equal(ui.document.activeElement, ui.get('bookmark-text'));
+  data.manifest.bookmarks = []; ui.load(data); assert.equal(ui.document.activeElement, ui.get('heading'), 'a saved meeting has no bookmark field to focus');
   const timeline = ui.get('timeline'); timeline.focus(); ui.load(data); assert.equal(ui.document.activeElement, timeline);
   assert.equal(ui.get('segments').children.length, 0);
 });
@@ -2469,4 +2469,21 @@ test('low storage during a recording is in the health line, also when paused', (
   assert.match(ui.get('capture-warning').textContent, /^Low storage: 1\.5 GB free/);
   value.manifest.status = 'recording'; value.manifest.capture.freeBytes = 5e9; ui.load(value);
   assert.equal(ui.get('capture-warning').hidden, true);
+});
+
+// ui 34: a bookmark draft belongs to its meeting.
+test('bookmark text can be typed only for a running recording and stays with its meeting', async () => {
+  const sent = deferred(), posts = [];
+  const ui = harness((url, options) => { if (url.endsWith('/bookmark')) { posts.push([url, JSON.parse(options.body).text]); return sent.promise; } throw new Error(url); });
+  const live = id => { const value = meeting(id); value.manifest.status = 'recording'; value.manifest.selection = { window:{ app:'Test', title:'Test' }, microphone:false, systemAudio:true }; value.manifest.capture = { videoAvailable:true }; return value; };
+  ui.load(meeting('S')); assert.equal(ui.get('bookmark-text').disabled, true, 'a saved meeting takes no bookmark text');
+  ui.load(live('A')); assert.equal(ui.get('bookmark-text').disabled, false);
+  ui.get('bookmark-text').value = 'Revisit the budget'; ui.get('bookmark-text').oninput();
+  ui.load(meeting('S')); assert.equal(ui.get('bookmark-text').value, '', 'the draft does not follow to another meeting');
+  ui.load(live('A')); assert.equal(ui.get('bookmark-text').value, 'Revisit the budget');
+  const adding = ui.get('bookmark').onclick(); await tick();
+  ui.get('bookmark-text').value = 'A second thought'; ui.get('bookmark-text').oninput();
+  sent.resolve({}); await adding.catch(() => {});
+  assert.deepEqual(posts, [['/api/meetings/A/bookmark', 'Revisit the budget']]);
+  assert.equal(ui.get('bookmark-text').value, 'A second thought', 'a finished request clears only the text it sent');
 });
