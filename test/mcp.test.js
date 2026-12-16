@@ -760,6 +760,23 @@ test('a retry with the same client request ID returns the same proposal and writ
   assert.equal(data(modern.result).proposalId, proposalId('codex-mcp-client', 'req-1'));
 });
 
+test('two servers racing with one client request ID and different content: one is queued, the other is told, never both', async t => {
+  const context = fixture(t);
+  for (let round = 0; round < 5; round++) {
+    const servers = [start(t, context.link), start(t, context.link)];
+    for (const server of servers) await server.request('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'racer', version: '1' } });
+    const request = `race-${round}`;
+    const results = await Promise.all(servers.map((server, i) => server.call('propose_context', contextArgs({ client_request_id: request, brief_markdown: `Writer ${i}` }))));
+    const won = results.filter(r => !r.isError), lost = results.filter(r => r.isError);
+    assert.equal(won.length, 1, `round ${round}: exactly one call reports it was queued`);
+    assert.match(text(lost[0]), /already used for a different proposal/);
+    const { id, payload } = JSON.parse(fs.readFileSync(path.join(context.root, 'agent-inbox', 'pending', `${data(won[0]).proposalId}.json`), 'utf8'));
+    assert.equal(id, data(won[0]).proposalId);
+    assert.equal(payload.brief, `Writer ${results.indexOf(won[0])}`, 'the queued file holds the winner\'s content');
+    for (const server of servers) server.child.kill();
+  }
+});
+
 test('proposal arguments are checked before anything is written', async t => {
   const context = fixture(t), server = start(t, context.link);
   await server.request('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test-agent', version: '1' } });
