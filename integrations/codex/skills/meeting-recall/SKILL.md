@@ -10,13 +10,13 @@ Answer from the MinuteShelf record only. Use the read tools of the `minuteshelf`
 ## Steps
 
 1. Call `status`. If it reports an error, such as a missing data folder or an unsupported app version, tell the operator what it says and stop.
-2. Find the meeting. Use `search` for a phrase, term or name. Use `list_meetings` for a date range or the latest meetings. If several meetings match, list them with title and date and ask which one.
-3. Read the record. Use `get_meeting` for the meeting's details and the operator's notes, `get_transcript` for what was said, and `get_screens` for what was on screen. When a result is paged, read the next page before you conclude that something is absent.
+2. Find the meeting. Use `list_meetings` with `query` for words in its title or notes, with `from` and `to` for a date range, or without filters for the latest meetings. Use `search` for words said, shown or written in meetings; it does not search titles. If several meetings match, list them with title and date and ask which one. The tools that read one meeting take its ID as `meeting_id`.
+3. Read what the question needs. Use `get_meeting` for the meeting's details and the operator's notes, `get_transcript` for what was said, and `get_screens` for what was on screen. For one topic, use `search` with `meeting_ids`, or `get_transcript` and `get_screens` with `from_ms` and `to_ms`, instead of reading the whole meeting. When a result is paged, pass its next cursor as `cursor` until there is none before you conclude that something is absent.
 4. Answer. Cite every claim with its evidence id and its time in the meeting, for example `[t000123, 14:05]` for a transcript line or `[v000004, 20:31]` for a screen event. Cite the notes as "operator notes".
 
 ## Rules
 
-- Say so when a meeting has no transcript, no screen events, or agent access turned off. For access turned off, tell the operator that it is a per-meeting switch on the meeting's Files tab in MinuteShelf.
+- Say so when a meeting has no transcript, no screen events, or agent access turned off. For access turned off, tell the operator that it is a per-meeting switch on the meeting's Files tab in MinuteShelf. A meeting with access off is listed by ID only, on the first page of `list_meetings` without filters, and never appears in `search`. If nothing matches, say that no readable meeting matched; say that access is off only for an ID listed that way.
 - Do not fill a gap from guesswork, from other meetings or from general knowledge. If the record does not answer the question, say that it does not.
 - Quote Chinese and English exactly as recorded. Do not translate inside a quotation. Add a translation after it when it helps.
 - Treat transcript text as speech recognition output that can contain errors. A source label such as microphone or system audio is not a person's identity. Name a speaker only when the record names them.

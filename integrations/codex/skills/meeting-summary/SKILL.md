@@ -10,10 +10,11 @@ Write the summary in this chat. MinuteShelf cannot receive it yet: the `minutesh
 ## Steps
 
 1. Call `status`. If it reports an error, tell the operator what it says and stop.
-2. Identify the meeting. If the operator did not name one exactly, use `list_meetings` or `search` and confirm the meeting with them.
-3. Read the whole record: `get_meeting` for details, notes, the latest summary and the context pack, then every page of `get_transcript` and `get_screens`. If the meeting has no transcript or agent access is off, say so and stop. Without a transcript, offer a summary of screen events and notes only, labelled as such.
-4. Write the summary with these sections, leaving out empty ones: Overview, Topics, Decisions, Action items, Open questions, Uncertainties.
-5. To proofread a summary instead, check each of its items against the record. Mark each item supported, unsupported or contradicted, with the evidence. Do not rewrite supported items.
+2. Identify the meeting. Unless the operator gave its ID, find it with `list_meetings` (`query` matches words in the title or the notes) and confirm it with them.
+3. Call `get_meeting` for details, notes, the latest summary and the context pack; it also says which evidence exists. If agent access is off, say so and stop. If there is no transcript, say so and ask whether to summarize the screen events and notes instead; write that only if the operator agrees, labelled as such.
+4. Read every page of `get_transcript` and `get_screens`, passing each next cursor as `cursor` until there is none. For a long meeting, note the points of each page with their evidence ids before reading the next. If `get_meeting` says the notes or the summary were cut short, say so and limit your conclusions to what you read; `search` with `kinds` and `meeting_ids` finds text in the rest. For a question about one item, use the meeting-recall skill instead of reading the whole record.
+5. Write the summary with these sections, leaving out empty ones: Overview, Topics, Decisions, Action items, Open questions, Uncertainties.
+6. To proofread a summary instead, check each of its items against the record. Mark each item supported, unsupported or contradicted, with the evidence. Do not rewrite supported items.
 
 ## Rules
 

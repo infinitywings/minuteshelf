@@ -11,16 +11,16 @@ Give MinuteShelf a context pack for one meeting: a glossary that helps the local
 
 1. Call `status`. If it reports an error, tell the operator what it says and stop.
 2. Find the target meeting.
-   - A meeting not yet recorded: call `list_upcoming`. If it is not there, call `propose_upcoming_meeting` with `title`, and with `starts_at`, `project` and `participants` when you know them. Then call `get_proposal` for its `upcomingId`. If it is still pending, ask the operator to open MinuteShelf and check again.
-   - A meeting already recorded or running: find it with `list_meetings` or `search`.
+   - A meeting not yet recorded: call `list_upcoming`. If it is not there, call `propose_upcoming_meeting` with `title` and a `client_request_id` you make up, and with `starts_at`, `project` and `participants` when you know them. It returns two IDs at once. Use the upcoming meeting ID (starting u-) as `upcoming_id` in step 5 without waiting. Keep the proposal ID (starting p-) for step 6.
+   - A meeting already recorded or running: find it with `list_meetings` (`query` matches words in the title or the notes; `from` and `to` take dates) and use its ID as `meeting_id`.
    - If more than one meeting could match, ask the operator which one.
 3. Gather background from the sources the operator asks for and this session can reach: calendar, mail, documents, and earlier MinuteShelf meetings of the same project (`list_meetings`, `get_meeting`, `search`). Note the title, link and retrieval time of every source you use.
 4. Write the glossary and the brief by the rules below.
-5. Call `propose_context` once with the target (`upcoming_id` or `meeting_id`), `glossary`, `brief_markdown` and `sources`. Make up a `client_request_id` for this preparation and reuse it if you retry the same call, so a retry does not create a second proposal.
-6. Call `get_proposal` with the returned proposal id and tell the operator the result:
-   - applied: the number of terms, and that he can edit or remove the context on the meeting's Files tab, or pick the prepared meeting under "Prepared meeting" when he starts a new meeting;
-   - rejected: each reason; fix what it names and propose again with a new `client_request_id`;
-   - pending: MinuteShelf applies proposals while it runs; ask him to open the app, then check again.
+5. Call `propose_context` once with the target (`upcoming_id` or `meeting_id`), `glossary`, `brief_markdown` and `sources`. Give it its own `client_request_id`, not the one used for the upcoming meeting. Reuse an ID only to retry the same call: the same ID with different content is refused.
+6. Call `get_proposal` with `proposal_id` set to each proposal ID a propose_ tool returned. An upcoming meeting ID is not a proposal ID. Tell the operator the result:
+   - applied: the number of terms, any reasons listed with it (for example a project that was not found), and that he can edit or remove the context on the meeting's Files tab, or pick the prepared meeting under "Prepared meeting" when he starts a new meeting;
+   - rejected: each reason. Fix your content and propose again with a new `client_request_id` only when a reason names something wrong in it. Do not retry when the operator edited the context, agent access is off, the meeting is in Recently Deleted, or the upcoming meeting was already used or dismissed. Tell the operator, and for an edited context give your additions in this chat instead of asking him to delete his edits;
+   - pending: if MinuteShelf is not running, the proposals wait and are applied when the operator opens it; tell him so. If it is running, check once more after a few seconds.
 
 ## Glossary
 
@@ -28,7 +28,7 @@ The glossary decides how names and terms are spelled in the transcript. The tran
 
 - Include only terms that will probably be spoken and are easy to mishear or misspell: people, organizations, product and project names, acronyms, technical terms.
 - Write each `term` exactly as it should appear in the transcript, in the language it will be spoken in. Write a Chinese name in Chinese characters if people will say it in Chinese.
-- Put likely mishearings and other spellings in `aliases` (at most 8), for example `SINDy` with `cindy` and `sindy`.
+- Put likely mishearings and other spellings in `aliases` (at most 8), for example the term "SINDy" with the aliases "cindy" and "sindy".
 - Set `kind` to `person`, `organization`, `acronym` or `term`.
 - Set `weight` from 1 to 5 by how likely the term is to be spoken and how much a wrong spelling would hurt. Give 5 to the few names and terms the meeting is about.
 - Leave out sentences, explanations, definitions and common words that any transcriber spells correctly.
@@ -42,7 +42,24 @@ Write the brief in Markdown, for the operator and for whoever summarizes the mee
 - After each fact taken from mail, a document or another meeting, name its source and retrieval time, or cite the MinuteShelf evidence id.
 - Mark anything you inferred rather than read as inferred.
 - Leave out private material, such as unrelated mail, personal details and confidential figures, unless the operator asked for it to be included.
-- List every source in `sources` with `title`, `url` and `retrievedAt`.
+- List every source in `sources` with its `title` and `retrieved_at`, and its `url` when it has a web address. An earlier meeting or a local document has none.
+
+## Example calls
+
+Example `propose_upcoming_meeting` arguments:
+```json
+{"title": "Weekly research meeting", "starts_at": "2026-12-17T15:00:00-05:00", "participants": ["Advisor"], "client_request_id": "weekly-2026-12-17-meeting"}
+```
+
+Example `propose_context` arguments, with a source that has no web address:
+```json
+{"upcoming_id": "u-0123456789abcdef0123456789abcdef", "client_request_id": "weekly-2026-12-17-context", "glossary": [{"term": "SINDy", "aliases": ["cindy", "sindy"], "kind": "term", "weight": 5}], "brief_markdown": "## Purpose\nReview the model.", "sources": [{"title": "Previous group meeting", "retrieved_at": "2026-12-16T15:00:00-05:00"}]}
+```
+
+Example `get_proposal` arguments:
+```json
+{"proposal_id": "p-0123456789abcdef0123456789abcdef"}
+```
 
 ## Storage
 

@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { parseArguments, isWithin, parseLibraries, parseRpaths, resolveLibrary, parseSmokeResult, validateSmokeResult, validateCodexVersion, validateCodexProtocol } from '../tools/test-standalone.mjs';
+import { createRequire } from 'node:module';
 import { appIdentity, integrationFiles, runtimeModules, shippedFiles, validateBundleContents, validateBuildInformation, validateBundlePlist, validateAppSignature } from '../tools/bundle-policy.mjs';
 
 function fixture(t) {
@@ -70,6 +71,38 @@ test('meeting-prep uses the inbox tools and keeps the glossary to spoken terms',
   assert.match(text, /The transcriber receives the terms only/);
   assert.match(text, /Leave out sentences, explanations, definitions and common words/);
   assert.match(text, /Files tab/);
+});
+
+// A skill that names a tool or argument the server does not have makes the
+// agent's call fail. Every name a skill writes in code style must be a tool,
+// an argument at any depth or one of its allowed values, and every example
+// call must pass the server's own argument check.
+const { TOOLS, handle } = createRequire(import.meta.url)('../mcp/minuteshelf-mcp.js');
+function schemaNames(schema, names = new Set()) {
+  for (const [key, value] of Object.entries(schema.properties || {})) { names.add(key); schemaNames(value, names); }
+  if (schema.items) schemaNames(schema.items, names);
+  for (const value of schema.enum || []) names.add(value);
+  return names;
+}
+test('every tool and argument a skill names exists in the MCP server, and its example calls are valid', () => {
+  const tools = new Set(TOOLS.map(tool => tool.name)), names = new Set(TOOLS.flatMap(tool => [...schemaNames(tool.inputSchema)]));
+  const examples = {};
+  for (const name of ['meeting-prep', 'meeting-recall', 'meeting-summary']) {
+    const text = fs.readFileSync(path.join(integrations, 'claude-code/plugins/minuteshelf/skills', name, 'SKILL.md'), 'utf8');
+    for (const [, token] of text.matchAll(/`([A-Za-z_][A-Za-z0-9_]*)`/g)) {
+      if (token === 'minuteshelf') continue; // The server's name.
+      if (token.endsWith('_')) assert.ok([...tools].some(tool => tool.startsWith(token)), `${name}/SKILL.md names \`${token}\`, which starts no MCP tool name.`);
+      else assert.ok(tools.has(token) || names.has(token), `${name}/SKILL.md names \`${token}\`, which is no MCP tool, argument or allowed value.`);
+    }
+    examples[name] = [];
+    for (const [, tool, json] of text.matchAll(/^Example `([a-z_]+)` arguments[^\n]*:\n```json\n([\s\S]*?)\n```$/gm)) {
+      examples[name].push(tool);
+      const response = handle({ jsonrpc:'2.0', id:1, method:'tools/call', params:{ name:tool, arguments:JSON.parse(json) } }, { data:{ resolve:() => false, requested:'(test)' } });
+      const reply = response.result?.content?.[0]?.text || JSON.stringify(response);
+      assert.match(reply, /data folder does not exist/, `${name}/SKILL.md example for ${tool} is not a valid call: ${reply}`);
+    }
+  }
+  assert.deepEqual(examples['meeting-prep'], ['propose_upcoming_meeting', 'propose_context', 'get_proposal'], 'meeting-prep shows one valid call for each inbox tool it uses');
 });
 
 test('standalone CLI supports paths with spaces and explicit output without ambiguous sources', () => {
