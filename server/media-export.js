@@ -18,31 +18,57 @@ function prune(directory) {
   }
 }
 
-function exportPlan(archives, id, { audioSources = ['system', 'microphone'] } = {}) {
+// problem names what is wrong, for Recover's reason when a recovered file cannot be placed (admitRecovered).
+const problem = (message, kind, details = {}) => Object.assign(fail(message), { problem: kind, ...details });
+// One file of timeline media, placed as the export plan places it: seconds from the origin and, for audio, its sample
+// spans. Throws when it cannot be placed.
+function planItem(root, s, origin) {
+  if (!['video', 'microphone', 'system'].includes(s.kind)) throw problem('Media does not say which source recorded it.', 'description');
+  if (!Number.isFinite(s.startPTS?.seconds) || !Number.isFinite(s.endPTS?.seconds) || s.endPTS.seconds <= s.startPTS.seconds) throw problem('Invalid media time range.', 'description');
+  const relative = `${s.recovered ? 'derived/recovery' : 'raw'}/${s.file}`;
+  try { relativeFile(root, relative); } catch (error) { if (error.statusCode === 404) error.problem = 'missing'; throw error; }
+  const item = { path: relative, startSeconds: s.startPTS.seconds - origin, durationSeconds: s.endPTS.seconds - s.startPTS.seconds };
+  if (item.startSeconds < -JITTER_SECONDS) throw problem('Media PTS precedes the session origin.', 'before-origin');
+  item.startSeconds = Math.max(0, item.startSeconds);
+  if (s.kind === 'video') return item;
+  let index;
+  try { index = relativeFile(root, `raw/${s.index}`); }
+  catch (error) { if (error.statusCode === 404) throw problem(`Audio is missing its PTS index: ${s.file}. Without it the audio cannot be placed on the meeting timeline.`, 'index'); throw error; }
+  return { ...item, source: s.kind, sampleRate: s.sampleRate, spans: audioSpans(s, indexRecords(s, index), origin) };
+}
+// Media of one source may meet with at most the PTS jitter overlapping. The export worker trims that much and refuses
+// more (native/ArchiveExport.swift), and the analysis helper refuses more too (native/AnalysisMedia.swift). Checked
+// in their order: pictures by start; audio by each file's first span, then its spans in index order.
+function checkOverlaps(video, audio) {
+  const check = (label, runs) => {
+    let previous = null;
+    for (const run of runs) {
+      if (previous && run.start < previous.end - JITTER_SECONDS) {
+        throw problem(`Overlapping ${label} PTS require review: ${path.basename(run.path)} overlaps ${path.basename(previous.path)}.`, 'overlap',
+          { files: [previous.path, run.path].map(file => path.basename(file)), overlapSeconds: previous.end - run.start });
+      }
+      previous = run;
+    }
+  };
+  check('video', [...video].sort((a, b) => a.startSeconds - b.startSeconds).map(v => ({ path: v.path, start: v.startSeconds, end: v.startSeconds + v.durationSeconds })));
+  for (const source of new Set(audio.map(a => a.source))) {
+    check('audio', audio.filter(a => a.source === source).sort((a, b) => a.spans[0].startSeconds - b.spans[0].startSeconds)
+      .flatMap(a => a.spans.map(span => ({ path: a.path, start: span.startSeconds, end: span.startSeconds + span.frames / a.sampleRate }))));
+  }
+}
+function exportPlan(archives, id, { audioSources = ['system', 'microphone'], audioOnly = false } = {}) {
   const manifest = archives.refresh(id);
   if (isLive(archives.status(id)) || ['starting', 'recording', 'paused', 'finalizing'].includes(manifest.status)) throw fail('Stop and save the recording before exporting.', 409);
   if (!Array.isArray(audioSources) || audioSources.some(s => !['system', 'microphone'].includes(s))) throw fail('Invalid audio source.');
   const origin = manifest.timeline?.originPTS?.seconds;
   if (!Number.isFinite(origin)) throw fail('The recording has no unified timeline and cannot be merged safely.');
-  const segments = timelineMedia(manifest).filter(s => s.kind === 'video' || audioSources.includes(s.kind));
-  const video = [], audio = [];
-  for (const s of segments) {
-    if (!Number.isFinite(s.startPTS?.seconds) || !Number.isFinite(s.endPTS?.seconds) || s.endPTS.seconds <= s.startPTS.seconds) throw fail('Invalid media time range.');
-    const directory = s.recovered ? 'derived/recovery' : 'raw', relative = `${directory}/${s.file}`;
-    relativeFile(archives.dir(id), relative);
-    const item = { path: relative, startSeconds: s.startPTS.seconds - origin, durationSeconds: s.endPTS.seconds - s.startPTS.seconds };
-    if (item.startSeconds < -JITTER_SECONDS) throw fail('Media PTS precedes the session origin.');
-    item.startSeconds = Math.max(0, item.startSeconds);
-    if (s.kind === 'video') video.push(item);
-    else {
-      let index;
-      try { index = relativeFile(archives.dir(id), `raw/${s.index}`); }
-      catch (error) { if (error.statusCode === 404) throw fail(`Audio is missing its PTS index: ${s.file}. Without it the audio cannot be placed on the meeting timeline.`); throw error; }
-      audio.push({ ...item, source: s.kind, sampleRate: s.sampleRate, spans: audioSpans(s, indexRecords(s, index), origin) });
-    }
-  }
+  // Playback preparation makes audio only: a picture it does not use cannot stop it.
+  const segments = timelineMedia(manifest).filter(s => (s.kind === 'video' && !audioOnly) || audioSources.includes(s.kind));
+  const items = segments.map(s => planItem(archives.dir(id), s, origin));
+  const video = items.filter(item => !item.source), audio = items.filter(item => item.source);
   if (!video.length && !audio.length) throw fail('No committed media is available to export.');
   video.sort((a, b) => a.startSeconds - b.startSeconds);
+  checkOverlaps(video, audio);
   const usedSources = [...new Set(audio.map(a => a.source))];
   // The meeting timeline's length (archive-timeline.js), which the page checks prepared audio against.
   const durationSeconds = manifest.durationSeconds;
@@ -57,6 +83,41 @@ function exportPlan(archives, id, { audioSources = ['system', 'microphone'] } = 
     interruptedTail: manifest.interruptedTail, rawUnchanged: true };
 }
 const MAX_DURATION_SECONDS = 86400;
+const tailName = file => file.replace('-recovered', '.partial');
+// What the operator reads when a recovered file is not used. Each names the problem and what it means.
+function refusalReason(error, r) {
+  const base = r.file.replace('-recovered', '').replace(/\.(wav|mp4)$/, '');
+  switch (error.problem) {
+    case 'description': return `Its description file (${base}.json) is missing or incomplete, so MinuteShelf cannot tell which source recorded it or when it started.`;
+    case 'missing': return 'Its recovered copy is missing from the meeting folder. Try recovery again to make it again.';
+    case 'before-origin': return `Its ${r.kind === 'video' ? 'picture is' : 'audio is'} timed before the recording started, so it cannot be placed on the meeting timeline.`;
+    case 'index': return `Its timing index (${base}.pts.jsonl) is missing or does not run continuously from its first sample, so the audio cannot be placed on the meeting timeline.`;
+    case 'overlap': return `It overlaps ${error.files.find(file => file !== r.file) || r.file}, recorded media of the same source, by ${error.overlapSeconds.toFixed(1)} s, so both cannot be placed on the meeting timeline.`;
+    default: return `It cannot be placed on the meeting timeline: ${error.message}`;
+  }
+}
+// Recovered media join the meeting only while the meeting, with them, still plans as playback, export and analysis
+// plan it: each recovered file, in the order it was recovered, is placed by planItem with the saved segments and the
+// files admitted before it. A file that does not fit is refused with the reason, as { file: its unfinished file,
+// reason }, and the rest of the meeting is planned without it. Saved segments are never refused.
+function admitRecovered(root, manifest) {
+  const origin = manifest.timeline?.originPTS?.seconds, recovered = manifest.recovered || [];
+  if (!Number.isFinite(origin) || !recovered.length) return { recovered, refused: [] };
+  const placed = manifest.segments.flatMap(s => { try { return [planItem(root, s, origin)]; } catch { return []; } });
+  const overlaps = items => { try { checkOverlaps(items.filter(i => !i.source), items.filter(i => i.source)); return null; } catch (error) { if (error.problem) return error; throw error; } };
+  const admitted = [], refused = [];
+  for (const r of recovered) {
+    try {
+      const item = planItem(root, r, origin);
+      const overlap = !overlaps(placed) && overlaps([...placed, item]);
+      if (overlap) throw overlap;
+      admitted.push(r); placed.push(item);
+    } catch (error) {
+      refused.push({ file: tailName(r.file), reason: refusalReason(error, r) });
+    }
+  }
+  return { recovered: admitted, refused };
+}
 function clock(seconds) {
   const whole = Math.round(seconds), h = Math.floor(whole / 3600), m = Math.floor(whole % 3600 / 60), s = whole % 60;
   return `${h} h ${m} min ${s} s`;
@@ -183,9 +244,8 @@ class MediaExports {
     if (!fs.existsSync(this.binary)) throw fail('Build the media export helper with npm run build:native first.');
     if (this.archives.active().length) throw fail('A recording is in progress. Export after it is saved.', 409);
     const plan = exportPlan(this.archives, id, options), root = this.artifacts.ensure(id), jobId = crypto.randomUUID();
-    // A playback cache merges every captured audio source once, retaining PTS
-    // gaps. It never waits for full-resolution video re-encoding.
-    if (options.audioOnly === true) plan.video = [];
+    // A playback cache (audioOnly) merges every captured audio source once, retaining PTS gaps. It never waits for
+    // full-resolution video re-encoding.
     const directory = path.join(root, 'exports', jobId); fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
     atomicWrite(path.join(directory, 'export-plan.json'), JSON.stringify(plan, null, 2));
     const stateFile = path.join(directory, 'export-status.json'), createdAt = new Date().toISOString();
@@ -269,4 +329,4 @@ class MediaExports {
     }
   }
 }
-module.exports = { MediaExports, exportPlan, audioSpans, audioRuns, workerLive };
+module.exports = { MediaExports, exportPlan, admitRecovered, tailName, audioSpans, audioRuns, workerLive };

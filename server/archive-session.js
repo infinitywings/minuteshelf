@@ -3,6 +3,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { spawn } = require('node:child_process');
 const { atomicWrite, readJSON, isLive, jsonLines, indexRecords, recoverWav } = require('./archive-store');
+const { tailName } = require('./media-export');
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 // Bind consent to both kind and ID. Window and display IDs can overlap; a
@@ -216,7 +217,7 @@ class SessionManager {
           if (!check.playable || !check.durationSeconds) throw new Error(unreadable);
           fs.copyFileSync(source, output);
           results.push({ ...meta, file: outputName, kind: 'video', bytes: fs.statSync(output).size,
-            recovered: true, status: 'recovered', endPTS: { seconds: meta.startPTS.seconds + check.durationSeconds } });
+            recovered: true, status: 'recovered', endPTS: { seconds: meta.startPTS?.seconds + check.durationSeconds } });
         }
       } catch (error) { results.push({ file, status: 'unrecoverable', error: error.message }); }
     }
@@ -226,11 +227,14 @@ class SessionManager {
     const recovered = new Set(current.recovered.map(r => r.file.replace('-recovered', '.partial')));
     current.unrecoverable = [...(current.unrecoverable || []).filter(u => !tried.has(u.file)),
       ...results.filter(r => !r.recovered).map(r => ({ file: r.file, reason: r.error }))].filter(u => !recovered.has(u.file));
-    current.recoveryResults = results; this.store.save(current);
+    this.store.save(current);
     // The status, length and coverage derived from the recovered media are saved now, not when the app next reads it:
-    // agents read the saved manifest.
-    this.store.refresh(id);
-    return results;
+    // agents read the saved manifest. The refresh also refuses a recovered file the rest of the app cannot use, so
+    // this attempt reports it as unrecoverable, not recovered.
+    const refused = new Map((this.store.refresh(id).unrecoverable || []).map(u => [u.file, u.reason]));
+    const outcome = results.map(r => r.recovered && refused.has(tailName(r.file)) ? { file: tailName(r.file), status: 'unrecoverable', error: refused.get(tailName(r.file)) } : r);
+    const saved = this.store.manifest(id); saved.recoveryResults = outcome; this.store.save(saved);
+    return outcome;
   }
 }
 module.exports = { SessionManager, captureTarget };

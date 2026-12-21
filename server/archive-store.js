@@ -30,26 +30,27 @@ function jsonLines(file) {
 }
 const JITTER_SECONDS = 0.002;
 const RECORDER_GONE = 'The recorder ended without saving its final status.';
-const spanError = message => Object.assign(new Error(message), { statusCode: 400 });
+// problem names what is wrong, for Recover's reason when a recovered file cannot be placed (media-export.js).
+const spanError = (message, problem) => Object.assign(new Error(message), { statusCode: 400, problem });
 // Map sample spans to PTS. Coalesce only if accumulated drift stays below 2ms;
 // pauses/discontinuities create new spans, never disappear by concatenation.
 // A recovered WAV is used up to what its index covers: the recorder writes samples before their index entry, so a
 // crash can leave the last samples unindexed. Those are not placed on the meeting timeline.
 function audioSpans(segment, records, origin) {
-  if (!(segment.sampleRate > 0) || !Number.isSafeInteger(segment.frames) || segment.frames < 1) throw spanError('Audio format or frame count is missing.');
-  if (!records.length) throw spanError(`Audio is missing its PTS index: ${segment.file}`);
+  if (!(segment.sampleRate > 0) || !Number.isSafeInteger(segment.frames) || segment.frames < 1) throw spanError('Audio format or frame count is missing.', 'description');
+  if (!records.length) throw spanError(`Audio is missing its PTS index: ${segment.file}`, 'index');
   const spans = []; let previousFrame = 0;
   for (const record of records) {
     if (!Number.isFinite(record.pts?.seconds) || !Number.isSafeInteger(record.frameOffset) || !Number.isSafeInteger(record.frames)
-      || record.frames < 1 || record.frameOffset !== previousFrame || record.frameOffset + record.frames > segment.frames) throw spanError(`The audio PTS index is not contiguous: ${segment.file}`);
+      || record.frames < 1 || record.frameOffset !== previousFrame || record.frameOffset + record.frames > segment.frames) throw spanError(`The audio PTS index is not contiguous: ${segment.file}`, 'index');
     const start = record.pts.seconds - origin;
-    if (start < -JITTER_SECONDS) throw spanError('Audio PTS precedes the session origin.');
+    if (start < -JITTER_SECONDS) throw spanError('Audio PTS precedes the session origin.', 'before-origin');
     const last = spans.at(-1), prediction = last && last.startSeconds + last.frames / segment.sampleRate;
     if (last && Math.abs(start - prediction) <= JITTER_SECONDS) last.frames += record.frames;
     else spans.push({ startSeconds: Math.max(0, start), frameOffset: record.frameOffset, frames: record.frames });
     previousFrame = record.frameOffset + record.frames;
   }
-  if (!segment.recovered && previousFrame !== segment.frames) throw spanError(`The audio PTS index does not cover the complete file: ${segment.file}`);
+  if (!segment.recovered && previousFrame !== segment.frames) throw spanError(`The audio PTS index does not cover the complete file: ${segment.file}`, 'index');
   return spans;
 }
 // The index records that place a segment's samples. A recovered WAV keeps only those its complete samples cover.
@@ -154,6 +155,14 @@ class ArchiveStore {
     });
     if (Array.isArray(manifest.recovered)) manifest.recovered = manifest.recovered.map(r => ({ ...r, ...this.recordedSpans(r, raw, stats, cached, sidecars) }));
     manifest.timeline = effectiveTimeline(manifest.timeline, manifest.segments, events);
+    // Recovered media stay on the meeting timeline only while playback, export and analysis can use them; a file
+    // that cannot be placed moves to unrecoverable with the reason, including one an earlier version recovered.
+    if (Array.isArray(manifest.recovered) && manifest.recovered.length) {
+      const { recovered, refused } = require('./media-export').admitRecovered(this.dir(id), manifest);
+      const moved = new Set(refused.map(item => item.file));
+      manifest.recovered = recovered;
+      manifest.unrecoverable = [...(Array.isArray(manifest.unrecoverable) ? manifest.unrecoverable : []).filter(item => !moved.has(item?.file)), ...refused];
+    }
     // A tail that Recover turned into a derived copy, or tried and could not recover, is no longer waiting for Recover.
     // An unfinished file with nothing in it is neither: an earlier version listed such files as unrecoverable.
     const empty = f => /\.partial\.(mp4|wav)$/.test(f) && stats.get(f)?.isFile() && !holdsMedia(path.join(raw, f), stats.get(f).size);

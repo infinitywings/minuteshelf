@@ -516,6 +516,102 @@ test('an unfinished file that cannot be recovered says why in a plain sentence',
   assert.equal(reasons['video-000001.partial.mp4'], 'MinuteShelf could not read any picture from this unfinished video file.');
   assert.deepEqual(store.refresh(m.id).unrecoverable.map(u => u.reason), Object.values(reasons));
 });
+// Recovered media count only when the rest of the app can use them: the meeting with them must still plan for
+// playback, export and analysis. Otherwise the file is unrecoverable with a reason, and everything else keeps working.
+function placeTail(raw, kind, n, { start = 100, seconds = 4, records } = {}) {
+  const base = `${kind}-00000${n}`;
+  fs.writeFileSync(path.join(raw, `${base}.partial.wav`), wavBytes(seconds * 100));
+  atomicWrite(path.join(raw, `${base}.json`), JSON.stringify({ kind, file: `${base}.wav`, status: 'recording', sampleRate: 100, startPTS: { seconds: start } }));
+  const index = records || Array.from({ length: seconds }, (_, i) => ({ frameOffset: i * 100, frames: 100, pts: { seconds: start + i } }));
+  fs.writeFileSync(path.join(raw, `${base}.pts.jsonl`), index.map(r => JSON.stringify(r) + '\n').join(''));
+}
+async function recoverAndPlan(store, sessions, id, options) {
+  const results = Object.fromEntries((await sessions.recover(id, options)).map(r => [r.file, [r.status, r.error]]));
+  const after = store.refresh(id), plan = require('../server/media-export').exportPlan(store, id);
+  return { results, after, reasons: Object.fromEntries((after.unrecoverable || []).map(u => [u.file, u.reason])), plan };
+}
+test('recovered audio timed before the recording started is unrecoverable, and the other source still plays and exports', async t => {
+  const { store, manifest: m, sessions } = crashedTwoSources(t);
+  placeTail(store.raw(m.id), 'microphone', 1, { start: 99 });
+  store.refresh(m.id);
+  const { results, after, reasons, plan } = await recoverAndPlan(store, sessions, m.id);
+  assert.equal(results['microphone-000001.partial.wav']?.[0], 'unrecoverable', 'Recover does not report it as recovered');
+  assert.match(reasons['microphone-000001.partial.wav'], /before the recording started/);
+  assert.deepEqual(after.recovered.map(r => r.file), ['system-000001-recovered.wav']);
+  assert.deepEqual(plan.audio.map(a => a.source), ['system'], 'playback, export and analysis plan the rest');
+  assert.deepEqual(after.recordedSpans, { system: [[0, 4]] });
+});
+test('a recovered picture timed before the recording started is unrecoverable, and audio still plays', async t => {
+  const { store, manifest: m, sessions } = crashedTwoSources(t), raw = store.raw(m.id);
+  const box = (type, payload) => { const head = Buffer.alloc(8); head.writeUInt32BE(8 + payload.length); head.write(type, 4); return Buffer.concat([head, payload]); };
+  fs.writeFileSync(path.join(raw, 'video-000001.partial.mp4'), Buffer.concat([box('ftyp', Buffer.from('isom0000')), box('mdat', Buffer.alloc(64, 1))]));
+  atomicWrite(path.join(raw, 'video-000001.json'), JSON.stringify({ kind: 'video', file: 'video-000001.mp4', status: 'recording', startPTS: { seconds: 99 } }));
+  sessions.binary = process.execPath; sessions.native = async () => ({ playable: true, durationSeconds: 3 });
+  store.refresh(m.id);
+  const { results, after, reasons, plan } = await recoverAndPlan(store, sessions, m.id);
+  assert.equal(results['video-000001.partial.mp4']?.[0], 'unrecoverable');
+  assert.match(reasons['video-000001.partial.mp4'], /before the recording started/);
+  assert.deepEqual(plan.video, []);
+  assert.deepEqual(after.recovered.map(r => r.kind).sort(), ['microphone', 'system']);
+});
+test('recovered audio that overlaps another recovered file of its source is unrecoverable and names that file', async t => {
+  const { store, manifest: m, sessions } = crashedTwoSources(t);
+  placeTail(store.raw(m.id), 'system', 2, { start: 102 });
+  store.refresh(m.id);
+  const { results, after, reasons, plan } = await recoverAndPlan(store, sessions, m.id);
+  assert.equal(results['system-000002.partial.wav']?.[0], 'unrecoverable');
+  assert.match(reasons['system-000002.partial.wav'], /overlaps system-000001-recovered\.wav/);
+  assert.deepEqual(after.recovered.map(r => r.file).sort(), ['microphone-000001-recovered.wav', 'system-000001-recovered.wav']);
+  assert.deepEqual(plan.audio.map(a => a.path).sort(), ['derived/recovery/microphone-000001-recovered.wav', 'derived/recovery/system-000001-recovered.wav']);
+});
+test('recovered audio that overlaps a saved segment of its source is unrecoverable and names that segment', async t => {
+  const { store, manifest: m, sessions } = crashedTwoSources(t), raw = store.raw(m.id);
+  atomicWrite(path.join(raw, 'system-000003.json'), JSON.stringify({ kind: 'system', file: 'system-000003.wav', index: 'system-000003.pts.jsonl', status: 'complete',
+    startPTS: { seconds: 101 }, endPTS: { seconds: 103 }, sampleRate: 100, frames: 200 }));
+  fs.writeFileSync(path.join(raw, 'system-000003.wav'), 'audio');
+  fs.writeFileSync(path.join(raw, 'system-000003.pts.jsonl'), JSON.stringify({ frameOffset: 0, frames: 200, pts: { seconds: 101 } }) + '\n');
+  store.refresh(m.id);
+  const { reasons, plan } = await recoverAndPlan(store, sessions, m.id);
+  assert.match(reasons['system-000001.partial.wav'], /overlaps system-000003\.wav/);
+  assert.deepEqual(plan.audio.map(a => a.path).sort(), ['derived/recovery/microphone-000001-recovered.wav', 'raw/system-000003.wav']);
+});
+test('a recovered WAV whose timing index does not start at its first sample or has a hole is unrecoverable', async t => {
+  for (const [label, records] of [['starts late', [{ frameOffset: 50, frames: 100, pts: { seconds: 100 } }]],
+    ['has a hole', [{ frameOffset: 0, frames: 200, pts: { seconds: 100 } }, { frameOffset: 190, frames: 200, pts: { seconds: 102 } }]]]) {
+    const { store, manifest: m, sessions } = crashedTwoSources(t);
+    placeTail(store.raw(m.id), 'microphone', 1, { records });
+    store.refresh(m.id);
+    const { results, reasons, plan } = await recoverAndPlan(store, sessions, m.id);
+    assert.equal(results['microphone-000001.partial.wav']?.[0], 'unrecoverable', label);
+    assert.match(reasons['microphone-000001.partial.wav'], /timing index/, label);
+    assert.deepEqual(plan.audio.map(a => a.source), ['system'], label);
+  }
+});
+test('a recovered WAV without its description file is unrecoverable with a reason that says so', async t => {
+  const { store, manifest: m, sessions } = crashedTwoSources(t);
+  fs.rmSync(path.join(store.raw(m.id), 'microphone-000001.json'));
+  store.refresh(m.id);
+  const { results, reasons, plan } = await recoverAndPlan(store, sessions, m.id);
+  assert.equal(results['microphone-000001.partial.wav']?.[0], 'unrecoverable');
+  assert.match(reasons['microphone-000001.partial.wav'], /microphone-000001\.json/);
+  assert.deepEqual(plan.audio.map(a => a.source), ['system']);
+});
+test('a meeting an earlier build recovered into an unplayable state is repaired when it is read, and retry recovers the fixed file', async t => {
+  const { store, manifest: m, sessions } = crashedTwoSources(t), raw = store.raw(m.id);
+  store.refresh(m.id); await sessions.recover(m.id);
+  // What an earlier build accepted: an index placing the microphone before the origin.
+  const early = Array.from({ length: 4 }, (_, i) => ({ frameOffset: i * 100, frames: 100, pts: { seconds: 99 + i } }));
+  fs.writeFileSync(path.join(raw, 'microphone-000001.pts.jsonl'), early.map(r => JSON.stringify(r) + '\n').join(''));
+  const after = store.refresh(m.id);
+  assert.deepEqual(after.recovered.map(r => r.file), ['system-000001-recovered.wav']);
+  assert.deepEqual(after.unrecoverable.map(u => u.file), ['microphone-000001.partial.wav']);
+  assert.deepEqual(after.interruptedTail, [], 'listed as unrecoverable, with Try recovery again, not as a new tail');
+  assert.deepEqual(require('../server/media-export').exportPlan(store, m.id).audio.map(a => a.source), ['system']);
+  placeTail(raw, 'microphone', 1);
+  const retried = await recoverAndPlan(store, sessions, m.id, { retryUnrecoverable: true });
+  assert.deepEqual(retried.after.unrecoverable, []);
+  assert.deepEqual(retried.plan.audio.map(a => a.source).sort(), ['microphone', 'system']);
+});
 test('a recorder that saved "needs-recovery" itself shows the meeting status once nothing is left to recover', async t => {
   // The recorder's watchdog stopped it: it wrote its own final status and a stopped event that asks for recovery.
   const { store, manifest: m, sessions } = crashedTwoSources(t), raw = store.raw(m.id);
