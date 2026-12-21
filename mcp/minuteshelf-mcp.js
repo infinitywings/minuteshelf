@@ -495,8 +495,9 @@ function propose(context, kind, clientRequestId, payload) {
       if (!existing) throw new ToolError(`The inbox already holds another proposal file named ${id}.json that MinuteShelf cannot read, so nothing was queued. Use a new client_request_id.`);
     }
   }
+  // A rejected upcoming meeting was never created: it has no ID.
   const status = existing ? existing.status : 'pending', base = { proposalId: id, status, ...(existing ? { repeated: true } : {}),
-    ...(kind === 'upcoming-meeting' ? { upcomingId: upcomingIdFor(id) } : {}) };
+    ...(kind === 'upcoming-meeting' && status !== 'rejected' ? { upcomingId: upcomingIdFor(id) } : {}) };
   // A retry of a processed proposal answers with its outcome, as get_proposal would, including when its meeting is off.
   const off = existing && proposalOff(data, id, existing.proposal);
   if (off) return off;
@@ -504,12 +505,19 @@ function propose(context, kind, clientRequestId, payload) {
     const { reasons, result } = outcome(existing.proposal.receipt);
     return { ...base, reasons, result, message: status === 'applied'
       ? `This proposal was already processed and applied${reasons.length ? `, with notes: ${reasons.join(' ')}` : '.'} Nothing new was queued.`
-      : `This proposal was already processed and rejected: ${reasons.join(' ') || 'no reason was recorded.'} Nothing new was queued. Fix the content and send it with a new client_request_id.` };
+      : `This proposal was already processed and rejected: ${reasons.join(' ') || 'no reason was recorded.'} Nothing new was queued. ${RETRY_ADVICE[existing.proposal.receipt?.cause] || RETRY_ADVICE.unknown}` };
   }
   return { ...base, appRunning: appRunning(data), proposalsWait: recordingActive(data),
     message: `${existing ? 'This proposal was already queued' : 'Queued for MinuteShelf'}. The app validates and applies it. ${whenApplied(data)} Call get_proposal with ${id} to see whether it was applied or rejected, and why.`
       + (kind === 'upcoming-meeting' ? ` Once applied, the upcoming meeting has the ID ${upcomingIdFor(id)}; propose_context can target it now.` : '') };
 }
+// What to do about a rejection, by the cause the app's receipt records. Older receipts have none.
+const RETRY_ADVICE = {
+  content: 'Fix the content and send it with a new client_request_id.',
+  'operator-edited': 'Do not send it again: the operator\'s edits stay. Tell the operator what you would change.',
+  storage: 'Do not send the same content again until the operator frees disk space or dismisses prepared meetings in MinuteShelf. Tell the operator.',
+  unknown: 'If the reasons are about the content, fix it and send it with a new client_request_id; otherwise do not send it again and tell the operator.'
+};
 const outcome = receipt => ({ reasons: strings(object(receipt) ? receipt.reasons : [], 1000, 50),
   result: { upcomingId: str(receipt?.result?.upcomingId, 40), meetingId: str(receipt?.result?.meetingId, 100) } });
 

@@ -208,6 +208,7 @@ test('an operator-edited pack is never replaced by an agent proposal', async t =
   assert.equal(f.receipt(first).status, 'applied');
   assert.equal(f.receipt(second).status, 'rejected');
   assert.match(f.receipt(second).reasons[0], /operator edited this meeting's context pack/);
+  assert.equal(f.receipt(second).cause, 'operator-edited', 'the agent is told not to resend it');
   assert.deepEqual(f.meetingPack(f.meeting.id).glossary.map(e => e.term), ['MinuteShelf']);
 });
 
@@ -323,6 +324,7 @@ test('agent storage has a quota, receipts stay small, and nothing is applied whe
   const lowUpcoming = f.submit('upcoming-meeting', { title: 'Low disk' });
   f.inbox.processPending();
   assert.match(f.receipt(low).reasons[0], /less than 5 GB free/);
+  assert.equal(f.receipt(low).cause, 'storage');
   assert.equal(f.receipt(lowUpcoming).status, 'rejected');
   assert.deepEqual(f.meetingPack(f.meeting.id).glossary.map(e => e.term), ['SINDy', 'Alice Zhang']);
   assert.equal(fs.existsSync(path.join(f.root, 'upcoming', idForProposal(lowUpcoming))), false);
@@ -333,6 +335,11 @@ test('agent storage has a quota, receipts stay small, and nothing is applied whe
   const over = f.submit('context', { target: { meetingId: f.meeting.id }, glossary: [{ term: 'Over quota' }] });
   f.inbox.processPending();
   assert.match(f.receipt(over).reasons[0], /storage MinuteShelf allows for agent proposals/);
+  assert.equal(f.receipt(over).cause, 'storage');
+  const bad = f.submit('context', { target: { meetingId: f.meeting.id }, glossary: [{ term: 'x'.repeat(49) }] });
+  fs.truncateSync(filler, 0); f.inbox.processPending();
+  assert.equal(f.receipt(bad).status, 'rejected');
+  assert.equal(f.receipt(bad).cause, 'content', 'a content error can be fixed and sent again');
   fs.rmSync(filler);
   // At most 200 open upcoming meetings.
   for (let i = 0; i < LIMITS.maxOpenUpcoming; i++) f.runtime.upcoming.create({ title: `Open ${i}`, startsAt: null, projectId: null, participants: [] }, { by: 'agent', agent: null, proposalId: null });
