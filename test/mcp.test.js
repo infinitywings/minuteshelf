@@ -1041,6 +1041,29 @@ test('retrying a rejected proposal says it was rejected and why', async t => {
   assert.match(again.message, /already processed and rejected: The operator edited/);
   assert.doesNotMatch(again.message, /already queued|validates and applies/);
   assert.deepEqual(pendingFiles(context.root), [], 'nothing is queued again');
+  // The advice fits why it was rejected.
+  const receiptFile = path.join(inbox, 'done', `${first.proposalId}.json`), stored = JSON.parse(fs.readFileSync(receiptFile, 'utf8'));
+  for (const [cause, advice, not] of [['operator-edited', /Do not send it again/, /Fix the content/], ['storage', /Do not send the same content again until/, /Fix the content/],
+    ['content', /Fix the content and send it with a new client_request_id/, /Do not send/]]) {
+    write(receiptFile, { ...stored, receipt: { ...stored.receipt, cause } });
+    const message = data(await server.call('propose_context', contextArgs())).message;
+    assert.match(message, advice, cause); assert.doesNotMatch(message, not, cause);
+  }
+});
+
+test('a rejected upcoming meeting has no upcomingId: the meeting was never created', async t => {
+  const context = fixture(t), server = start(t, context.link), inbox = path.join(context.root, 'agent-inbox');
+  await server.request('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'claude-code', version: '2.1.296' } });
+  const args = { title: 'Budget sync', client_request_id: 'low-disk-1' }, first = data(await server.call('propose_upcoming_meeting', args));
+  assert.match(first.upcomingId, /^u-/, 'a queued proposal names the ID it will have');
+  const pendingFile = path.join(inbox, 'pending', `${first.proposalId}.json`), { payload, ...envelope } = JSON.parse(fs.readFileSync(pendingFile, 'utf8'));
+  write(path.join(inbox, 'done', `${first.proposalId}.json`), { ...envelope, payloadDigest: crypto.createHash('sha256').update(JSON.stringify(payload)).digest('hex'),
+    receipt: { status: 'rejected', cause: 'storage', reasons: ['The disk has less than 5 GB free.'], processedAt: '2026-12-01T00:00:01.000Z', result: {} } });
+  fs.rmSync(pendingFile);
+  const again = data(await server.call('propose_upcoming_meeting', args));
+  assert.equal(again.status, 'rejected');
+  assert.equal('upcomingId' in again, false);
+  assert.doesNotMatch(again.message, /Fix the content/);
 });
 
 test('retrying a processed proposal for a meeting whose agent access is now off answers as get_proposal does', async t => {
@@ -1075,7 +1098,14 @@ test('get_meeting counts recovered media, a summary only with content, and keeps
     'summary.json': { schemaVersion: 1, overview: [], topics: [], decisions: [], actionItems: [], openQuestions: [], uncertainties: [{ text: 'Meeting summary was disabled.', evidence_refs: [] }] } });
   const meeting = data(await server.call('get_meeting', { meeting_id: ID.standup }));
   assert.deepEqual(meeting.coverageSeconds, { microphone: 8.1, picture: 5 });
+  // Recover keeps the samples written after the recorder's last status: coverage stops at the meeting's end. Spans inside one file
+  // count their samples only.
+  write(path.join(standup, 'manifest.json'), manifest(ID.standup, 'Standup', '2026-11-02T12:00:00.000Z', { status: 'partial', durationSeconds: 6,
+    recovered: [{ kind: 'microphone', file: 'microphone-000001-recovered.wav', recovered: true, status: 'recovered', startPTS: { seconds: 100 }, endPTS: { seconds: 106.1 } },
+      { kind: 'system', file: 'system-000001-recovered.wav', recovered: true, status: 'recovered', startPTS: { seconds: 100 }, endPTS: { seconds: 106.1 }, audioSpans: [[100, 102], [103, 106.1]] }] }));
+  assert.deepEqual(data(await server.call('get_meeting', { meeting_id: ID.standup })).coverageSeconds, { microphone: 6, system: 5 });
   assert.equal(meeting.hasSummary, false, 'warnings alone are not a summary');
+  assert.equal(meeting.summary, null, 'and no summary object is returned');
   assert.equal(meeting.hasTranscript, true);
   assert.deepEqual(meeting.gaps.map(g => [g.event, g.enabled]), [['mic', false], ['mic', true]]);
   assert.equal(data(await server.call('status', {})).meetings.withSummary, 1, 'only the planning summary has content');

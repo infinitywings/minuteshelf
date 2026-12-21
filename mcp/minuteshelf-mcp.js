@@ -495,8 +495,9 @@ function propose(context, kind, clientRequestId, payload) {
       if (!existing) throw new ToolError(`The inbox already holds another proposal file named ${id}.json that MinuteShelf cannot read, so nothing was queued. Use a new client_request_id.`);
     }
   }
+  // A rejected upcoming meeting was never created: it has no ID.
   const status = existing ? existing.status : 'pending', base = { proposalId: id, status, ...(existing ? { repeated: true } : {}),
-    ...(kind === 'upcoming-meeting' ? { upcomingId: upcomingIdFor(id) } : {}) };
+    ...(kind === 'upcoming-meeting' && status !== 'rejected' ? { upcomingId: upcomingIdFor(id) } : {}) };
   // A retry of a processed proposal answers with its outcome, as get_proposal would, including when its meeting is off.
   const off = existing && proposalOff(data, id, existing.proposal);
   if (off) return off;
@@ -504,12 +505,19 @@ function propose(context, kind, clientRequestId, payload) {
     const { reasons, result } = outcome(existing.proposal.receipt);
     return { ...base, reasons, result, message: status === 'applied'
       ? `This proposal was already processed and applied${reasons.length ? `, with notes: ${reasons.join(' ')}` : '.'} Nothing new was queued.`
-      : `This proposal was already processed and rejected: ${reasons.join(' ') || 'no reason was recorded.'} Nothing new was queued. Fix the content and send it with a new client_request_id.` };
+      : `This proposal was already processed and rejected: ${reasons.join(' ') || 'no reason was recorded.'} Nothing new was queued. ${RETRY_ADVICE[existing.proposal.receipt?.cause] || RETRY_ADVICE.unknown}` };
   }
   return { ...base, appRunning: appRunning(data), proposalsWait: recordingActive(data),
     message: `${existing ? 'This proposal was already queued' : 'Queued for MinuteShelf'}. The app validates and applies it. ${whenApplied(data)} Call get_proposal with ${id} to see whether it was applied or rejected, and why.`
       + (kind === 'upcoming-meeting' ? ` Once applied, the upcoming meeting has the ID ${upcomingIdFor(id)}; propose_context can target it now.` : '') };
 }
+// What to do about a rejection, by the cause the app's receipt records. Older receipts have none.
+const RETRY_ADVICE = {
+  content: 'Fix the content and send it with a new client_request_id.',
+  'operator-edited': 'Do not send it again: the operator\'s edits stay. Tell the operator what you would change.',
+  storage: 'Do not send the same content again until the operator frees disk space or dismisses prepared meetings in MinuteShelf. Tell the operator.',
+  unknown: 'If the reasons are about the content, fix it and send it with a new client_request_id; otherwise do not send it again and tell the operator.'
+};
 const outcome = receipt => ({ reasons: strings(object(receipt) ? receipt.reasons : [], 1000, 50),
   result: { upcomingId: str(receipt?.result?.upcomingId, 40), meetingId: str(receipt?.result?.meetingId, 100) } });
 
@@ -520,15 +528,17 @@ const atMs = (manifest, pts) => { const origin = originSeconds(manifest), second
 
 // Seconds recorded per source, committed or recovered. Audio counts the runs of samples the app lists per segment (audioSpans), so a gap inside
 // a segment is not counted; a segment without them counts from its start to its end.
+// Each span is clipped to the meeting's timeline: recovered files can hold samples written after the recorder's last status.
 function coverage(manifest) {
-  const covered = {};
+  const covered = {}, origin = originSeconds(manifest), duration = num(manifest.durationSeconds);
+  const from = origin ?? -Infinity, to = origin !== null && duration > 0 ? origin + duration : Infinity;
   // Recovered media is recorded media, as the app counts it.
   for (const segment of [manifest.segments, manifest.recovered].flatMap(list => Array.isArray(list) ? list : [])) {
     const start = num(segment?.startPTS?.seconds), end = num(segment?.endPTS?.seconds);
     if (typeof segment?.kind !== 'string' || start === null || end === null || end < start) continue;
     const spans = segment.kind !== 'video' && Array.isArray(segment.audioSpans) && segment.audioSpans.every(span => Array.isArray(span) && num(span[0]) !== null && num(span[1]) !== null && span[1] >= span[0])
       ? segment.audioSpans : [[start, end]];
-    covered[segment.kind] = (covered[segment.kind] || 0) + spans.reduce((n, [a, b]) => n + (b - a), 0);
+    covered[segment.kind] = (covered[segment.kind] || 0) + spans.reduce((n, [a, b]) => n + Math.max(0, Math.min(b, to) - Math.max(a, from)), 0);
   }
   return Object.fromEntries(Object.entries(covered).map(([kind, seconds]) => [kind === 'video' ? 'picture' : kind, Math.round(seconds * 10) / 10]));
 }
@@ -745,7 +755,8 @@ const TOOLS = [
       const { meeting } = found, parts = meetingParts(data, meeting);
       if (args.part !== undefined) return meetingPart(meeting.id, args.part, parts[args.part](), args.cursor);
       if (args.cursor !== undefined) throw new ToolError('cursor continues a part: give part as well.');
-      const run = meeting.run, latest = run ? summary(data, meeting.id, run) : null, more = {};
+      // Warnings alone, as a run with the summary switched off writes, are not a summary (hasSummary says the same).
+      const run = meeting.run, written = run ? summary(data, meeting.id, run) : null, latest = hasContent(written) ? written : null, more = {};
       // Each part gets a share of one result; what does not fit is counted in "more".
       const list = (name, items, chars) => { const fitted = fitList(items, chars); if (fitted.items.length < fitted.total) more[name] = { shown: fitted.items.length, total: fitted.total }; return fitted.items; };
       const text = (name, value, chars) => { if (value.length > chars) more[name] = { shownCharacters: chars, totalCharacters: value.length }; return value.slice(0, chars); };

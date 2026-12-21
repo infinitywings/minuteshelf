@@ -342,6 +342,10 @@ test('a transcript line from a glossary decode keeps glossaryApplied into transc
 });
 test('plain text that is also valid JSON is imported as text', () => {
   for (const text of ['2026', 'true', '"x"', 'null']) assert.deepEqual(transcriptSegments(text, 10000).map(line => line.text), [text], text);
+  // JSON that is not a list of transcript lines is text too.
+  for (const text of ['[1,2,3]', '["a","b"]', '{}', '[]', '{"segments":"x"}']) assert.deepEqual(transcriptSegments(text, 10000).map(line => line.text), [text], text);
+  assert.throws(() => transcriptSegments('[{"text":"no times"}]', 10000), /timestamps/, 'a list of lines is still checked as a transcript');
+  assert.equal(transcriptSegments('{"segments":[{"text":"a","startMs":0,"endMs":1}]}', 10000).length, 1);
 });
 test('a structured transcript line over the limit is refused before a run is queued', t => {
   const f = fixture(t), outputs = path.join(f.store.dir(f.meeting.id), 'outputs');
@@ -359,6 +363,23 @@ test('the analysis preview names a damaged context pack and says none of it is u
   assert.match(preview.contextPack.effect, /none of it/);
   assert.equal(f.manager.preview(f.meeting.id, { includeContext: false }).contextPack.error !== undefined, true, 'the glossary is used even without background context');
 });
+test('a review covers the glossary terms and whether the pack can be used: changing either needs a new review', t => {
+  const f = fixture(t), file = path.join(f.store.dir(f.meeting.id), 'context', 'pack.json');
+  const settings = preferences(); settings.networkPolicy = 'local-only'; settings.tasks.summary = { ...disabled };
+  settings.tasks.transcription = { provider: 'local-qwen-ane', model: 'raymondchins/qwen3-asr-1.7b-coreml-ane', endpoint: '', authentication: 'none' }; f.setSettings(settings);
+  const write = glossary => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, JSON.stringify({ schemaVersion: 1, glossary, brief: '', sources: [], origin: { by: 'operator', agent: null, proposalId: null, upcomingId: null }, updatedAt: '2026-12-05T00:00:00Z' })); };
+  const revision = () => f.manager.preview(f.meeting.id).reviewRevision;
+  write([{ term: 'x'.repeat(49), aliases: [], kind: 'term', weight: 3 }]);
+  const damaged = revision();
+  write([{ term: 'SINDy', aliases: [], kind: 'term', weight: 3 }]);
+  const valid = revision();
+  assert.notEqual(valid, damaged, 'a damaged pack made valid');
+  assert.throws(() => f.manager.start(f.meeting.id, { reviewRevision: damaged }), error => error.statusCode === 409 && /Meeting content changed/.test(error.message));
+  write([{ term: 'Kalman filter', aliases: [], kind: 'term', weight: 3 }]);
+  assert.notEqual(revision(), valid, 'other glossary terms');
+  write([{ term: 'Kalman filter', aliases: ['common filter'], kind: 'term', weight: 3 }]);
+  assert.equal(f.manager.preview(f.meeting.id).reviewRevision, revision(), 'stable between previews');
+});
 test('local transcription that would need more than 20,000 audio pieces is refused at the preview, with the limit', t => {
   // 20,001 one-second runs of system audio with a second of silence between them.
   const spans = Array.from({ length: 20001 }, (_, i) => ({ startSeconds: 2 * i, frameOffset: i * 16000, frames: 16000 }));
@@ -370,6 +391,14 @@ test('local transcription that would need more than 20,000 audio pieces is refus
   const fine = fixture(t, { exportPlan: () => ({ durationSeconds: 86400, audioSources: ['system'], audio: [{ path: 'raw/system-000001.wav', source: 'system', sampleRate: 16000, spans: [{ startSeconds: 0, frameOffset: 0, frames: 16000 * 86400 }] }], video: [] }) });
   fine.setSettings(settings);
   assert.doesNotThrow(() => fine.manager.preview(fine.meeting.id));
+});
+test('an imported line must start and end inside the recording, with the tolerance the error states', () => {
+  const imported = lines => JSON.stringify(lines.map(([startMs, endMs]) => ({ text: 'late', startMs, endMs })));
+  const outside = error => error.statusCode === 400 && /line 2/.test(error.message) && /0\.25 seconds/.test(error.message);
+  assert.throws(() => transcriptSegments(imported([[0, 1000], [74500, 74999]]), 74000), outside, 'a line entirely after the end');
+  assert.throws(() => transcriptSegments(imported([[0, 1000], [73000, 74251]]), 74000), outside, 'an end beyond the tolerance');
+  assert.equal(transcriptSegments(imported([[0, 1000], [73000, 74250]]), 74000).length, 2, 'within the tolerance');
+  assert.equal(transcriptSegments(imported([[0, 1000], [74250, 74250]]), 74000).length, 2);
 });
 test('speech helper output is not capped at 20,000 lines; an imported transcript says its own limit', () => {
   const lines = Array.from({ length: 20001 }, (_, i) => ({ text: `line ${i}`, startMs: i * 4000, endMs: i * 4000 + 3000, source: 'system' }));

@@ -55,8 +55,11 @@ function proposalId(agentName, clientRequestId) {
 function agentOf(name) { return /claude/i.test(name) ? 'claude-code' : /codex/i.test(name) ? 'codex' : null; }
 
 const accessOff = id => `Agent access is off for the meeting ${id}. The operator controls this in MinuteShelf.`;
-class Rejection extends Error { constructor(reasons) { super(reasons[0]); this.reasons = reasons; } }
+// cause tells the agent whether resending can help: content (fix it and send it again), operator-edited (never: the
+// operator's pack stays) or storage (not until the operator frees space).
+class Rejection extends Error { constructor(reasons, cause = 'content') { super(reasons[0]); this.reasons = reasons; this.cause = cause; } }
 const reject = (...reasons) => { throw new Rejection(reasons); };
+const refuse = (cause, reason) => { throw new Rejection([reason], cause); };
 // Not yet: the proposal stays pending and is looked at again next tick.
 class Deferral extends Error {}
 
@@ -191,9 +194,9 @@ class AgentInbox {
   }
   // A rejection, when applying this proposal would take space the recorder needs.
   checkRoom(proposal, room, size) {
-    if (room.free < LIMITS.minFreeBytes) reject('The disk has less than 5 GB free. MinuteShelf keeps that space for recordings, so it does not apply agent proposals now.');
-    if (room.bytes + size > LIMITS.quotaBytes) reject('Agent proposals, receipts and prepared meetings use all the storage MinuteShelf allows for agent proposals (64 MB). The operator can dismiss prepared meetings in MinuteShelf; old receipts expire after 30 days.');
-    if (proposal.kind === 'upcoming-meeting' && room.openUpcoming >= LIMITS.maxOpenUpcoming) reject(`${LIMITS.maxOpenUpcoming} prepared meetings are open. The operator can dismiss ones that are not needed in MinuteShelf.`);
+    if (room.free < LIMITS.minFreeBytes) refuse('storage', 'The disk has less than 5 GB free. MinuteShelf keeps that space for recordings, so it does not apply agent proposals now.');
+    if (room.bytes + size > LIMITS.quotaBytes) refuse('storage', 'Agent proposals, receipts and prepared meetings use all the storage MinuteShelf allows for agent proposals (64 MB). The operator can dismiss prepared meetings in MinuteShelf; old receipts expire after 30 days.');
+    if (proposal.kind === 'upcoming-meeting' && room.openUpcoming >= LIMITS.maxOpenUpcoming) refuse('storage', `${LIMITS.maxOpenUpcoming} prepared meetings are open. The operator can dismiss ones that are not needed in MinuteShelf.`);
   }
   // At most MAX_SCAN directory entries; stale temporaries are removed on the way.
   scanPending(now = Date.now()) {
@@ -233,8 +236,8 @@ class AgentInbox {
     } catch (error) {
       // A refusal from the app's own checks (a status code) can never pass: reject it.
       // Anything else (a disk or permission error) keeps the file for a retry.
-      if (error instanceof Rejection) outcome = { status: 'rejected', reasons: error.reasons, result: {} };
-      else if (Number.isInteger(error.statusCode) && error.statusCode < 500) outcome = { status: 'rejected', reasons: error.reasons || [error.message], result: {} };
+      if (error instanceof Rejection) outcome = { status: 'rejected', cause: error.cause, reasons: error.reasons, result: {} };
+      else if (Number.isInteger(error.statusCode) && error.statusCode < 500) outcome = { status: 'rejected', cause: 'content', reasons: error.reasons || [error.message], result: {} };
       else throw error;
     }
     return { id, ...this.finish(item, proposal, outcome) };
@@ -330,7 +333,7 @@ class AgentInbox {
     catch (error) { reject(`The ${what}'s current context pack cannot be read (${error.message}). MinuteShelf does not replace it: the operator can repair or remove it in MinuteShelf.`); }
   }
   refuseOperatorEdit(current, what) {
-    if (current?.origin.by === 'operator') reject(`The operator edited this ${what}'s context pack in MinuteShelf, so agent proposals do not replace it. Ask the operator to change it in the app, or to delete it there first.`);
+    if (current?.origin.by === 'operator') refuse('operator-edited', `The operator edited this ${what}'s context pack in MinuteShelf, so agent proposals do not replace it. Ask the operator to change it in the app, or to delete it there first.`);
   }
   meetingDirectory(id) {
     const directory = this.store.dir(id);

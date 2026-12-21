@@ -44,16 +44,24 @@ function importedLines(text) {
   }
   return [...pieces, rest].filter(piece => piece.trim());
 }
+const IMPORT_TOLERANCE_MS = 250;
 function transcriptSegments(value, durationMs) {
   const plain = text => importedLines(text).map(piece => ({ text: piece, startMs: 0, endMs: durationMs, timingAccuracy: 'whole-meeting-import' }));
-  // Text that is not a JSON object or array is plain text, also when it parses as JSON ("2026", "true").
-  const raw = typeof value === 'string' ? (() => { let parsed; try { parsed = JSON.parse(value); } catch { return plain(value); } return parsed && typeof parsed === 'object' ? parsed : plain(value); })() : value;
+  // Pasted text is a structured transcript only when it is a JSON list of line objects, or an object with one under
+  // "segments". Anything else is plain text, also when it parses as JSON ("2026", "true", [1,2,3], {}).
+  const lineList = list => Array.isArray(list) && list.length > 0 && list.every(line => line && typeof line === 'object' && !Array.isArray(line));
+  const raw = typeof value === 'string' ? (() => { let parsed; try { parsed = JSON.parse(value); } catch { return plain(value); } return lineList(parsed) || lineList(parsed?.segments) ? parsed : plain(value); })() : value;
   const segments = Array.isArray(raw) ? raw : raw?.segments;
   if (!Array.isArray(segments) || !segments.length) throw fail('Supply transcript text or a JSON array with text, startMs, and endMs.');
   // An imported transcript only; a transcriber's output for a long meeting can have more lines.
   if (typeof value === 'string' && segments.length > 20000) throw fail(`An imported transcript can have at most 20,000 lines; this one has ${segments.length.toLocaleString('en-US')}.`);
   const long = segments.findIndex(s => typeof s?.text === 'string' && s.text.length > MAX_LINE);
   if (long >= 0) throw fail(`Transcript line ${long + 1} is longer than 16,000 characters. Split it into shorter lines.`);
+  // An imported line lies inside the recording: its start and its end, with a small tolerance for rounded times.
+  if (typeof value === 'string') {
+    const limit = durationMs + IMPORT_TOLERANCE_MS, outside = segments.findIndex(s => [s?.startMs, s?.endMs].map(Number).some(ms => ms > limit));
+    if (outside >= 0) throw fail(`Transcript line ${outside + 1} is outside the recording. Each line must start and end within the recording's ${(durationMs / 1000).toFixed(3)} seconds, with ${IMPORT_TOLERANCE_MS / 1000} seconds tolerance.`);
+  }
   // Meeting-time order before IDs are given: a transcriber may return its sources one after the other.
   return segments.map(s => ({ s, startMs: Number(s.startMs), endMs: Number(s.endMs) })).sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs).map(({ s, startMs, endMs }, index) => {
     const text = cleanText(s.text, MAX_LINE);
@@ -139,8 +147,9 @@ class AnalysisManager {
   // The upload review. Per remote provider, `content` gives the permission
   // categories it needs and `inputs` every kind of content it receives. The
   // revision covers the settings and the reviewed content (notes, documents,
-  // the context pack's brief and sources), so a confirmation is bound to what
-  // was shown: settingsRevision and reviewRevision carry the same value.
+  // the context pack's brief and sources, its glossary terms and whether it can
+  // be used), so a confirmation is bound to what was shown: settingsRevision
+  // and reviewRevision carry the same value.
   preview(id, options = {}) {
     const settings = this.settings(), plan = this.dependencies.exportPlan(this.store, id), uploads = [];
     const reviewed = this.reviewed(id, options), pack = this.pack(id);
@@ -158,7 +167,11 @@ class AnalysisManager {
       const pieces = audioRuns(plan.audio).reduce((n, [start, end]) => n + Math.ceil(Math.round((end - start) * 16000) / (mediaAPI.CHUNK_SECONDS * 16000)), 0);
       if (pieces > 20000) throw fail(`Local transcription would cut this recording's audio into ${pieces.toLocaleString('en-US')} pieces (up to ${mediaAPI.CHUNK_SECONDS} seconds each, and a new one at every break in the audio). The local transcriber takes at most 20,000 in one run. Import a transcript or use another speech provider for this recording.`);
     }
-    const revision = `${settingsAPI.revision(settings)}.${settingsAPI.revision({ uploads, reviewed })}`;
+    // What the run will do with the context pack, as inputs() decides it: whether the pack is usable, and the terms the
+    // Neural Engine transcriber gets. Changing either after a review needs a new review.
+    const ane = settings.tasks.transcription.provider === 'local-qwen-ane';
+    const glossary = { packError: pack.error || null, terms: ane && !pack.error ? packs.transcriberTerms(pack.pack) : [] };
+    const revision = `${settingsAPI.revision(settings)}.${settingsAPI.revision({ uploads, reviewed, glossary })}`;
     return { settingsRevision: revision, reviewRevision: revision, uploads, durationSeconds: plan.durationSeconds,
       limits: { transcriptCharacters: MAX_IMPORTED, segmentCharacters: MAX_LINE, requestBytes: MAX_START_BYTES },
       audioSources: plan.audioSources, maxSelectedImages: settings.tasks.vision.provider === 'disabled' ? 0 : 60,

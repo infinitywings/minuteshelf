@@ -131,9 +131,10 @@ try {
     assert.deepEqual(attempts.map(event => event.ok), [false, true], 'a failed restart is retried after a backoff');
     const restored = {};
     for (const source of ['microphone', 'system']) {
-      const gap = run.events.find(event => event.event === 'gap' && event.source === source);
+      // The stream stop's own gap: under load an audio-PTS-discontinuity gap can come first (seen: 0.27 s late audio).
+      const gap = run.events.find(event => event.event === 'gap' && event.source === source && event.reason === 'stream-stopped');
       assert(gap, `${source}: the stream stop is recorded as a gap`);
-      const gapEnd = run.events.find(event => event.event === 'gap-end' && event.source === source);
+      const gapEnd = run.events.find(event => event.event === 'gap-end' && event.source === source && event.reason === 'stream-restarted');
       assert(gapEnd, `${source}: audio returns after the restart and the gap ends`);
       assert.equal(gapEnd.startPTS.seconds, gap.pts.seconds, `${source}: gap-end closes the gap on the same media clock`);
       assert(gapEnd.pts.seconds > gap.pts.seconds && gapEnd.pts.seconds - gap.pts.seconds < 2);

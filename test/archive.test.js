@@ -300,6 +300,73 @@ test('after a successful Recover the recovered files leave interruptedTail and t
   assert.equal(after.capture.state,'partial');
   assert.equal(after.capture.endedBy,'recorder');
 });
+// The killed recorder also left an unfinished MP4. The recorder binary does not exist, so inspecting it fails.
+function mixedTails(t) {
+  const fx=killedRecorder(t), raw=fx.store.raw(fx.manifest.id);
+  fs.writeFileSync(path.join(raw,'video-000001.partial.mp4'),'unreadable');
+  atomicWrite(path.join(raw,'video-000001.json'),JSON.stringify({kind:'video',file:'video-000001.mp4',status:'recording',startPTS:{seconds:100}}));
+  return { ...fx, sessions:new SessionManager(fx.store,defaults,'/does/not/exist') };
+}
+test('Recover is cumulative: repeating it keeps what was recovered and does not retry a failed tail unless asked', async t => {
+  const {store,manifest:m,sessions}=mixedTails(t), raw=store.raw(m.id);
+  store.refresh(m.id);
+  assert.deepEqual((await sessions.recover(m.id)).map(r=>[r.file,r.status]),[['microphone-000001-recovered.wav','recovered'],['video-000001.partial.mp4','unrecoverable']]);
+  for (const attempt of ['second','third']) {
+    await sessions.recover(m.id);
+    const after=store.refresh(m.id);
+    assert.deepEqual(after.recovered.map(r=>r.file),['microphone-000001-recovered.wav'],`${attempt} Recover keeps the recovered microphone`);
+    assert.deepEqual(after.unrecoverable.map(u=>u.file),['video-000001.partial.mp4'],`${attempt} Recover leaves the failed video listed once`);
+    assert.deepEqual(after.interruptedTail,[],'nothing is left to recover without asking again');
+    assert.equal(after.status,'partial');
+    assert.equal(after.capture.state,'partial','the capture shows the meeting status, not needs-recovery');
+  }
+  assert.match(store.refresh(m.id).unrecoverable[0].reason,/native helper/);
+  assert.ok(fs.existsSync(path.join(raw,'video-000001.partial.mp4'))&&fs.existsSync(path.join(raw,'microphone-000001.partial.wav')),'originals are kept');
+});
+test('Recover retries an unrecoverable tail only when asked, and moves it to recovered when it succeeds', async t => {
+  const {store,manifest:m,sessions}=mixedTails(t);
+  store.refresh(m.id); await sessions.recover(m.id);
+  let inspected=0; sessions.native=async args=>{ inspected++; assert.equal(args[0],'inspect'); return {playable:true,durationSeconds:4}; };
+  assert.deepEqual(await sessions.recover(m.id),[],'a plain Recover does not touch the failed tail');
+  assert.equal(inspected,0);
+  assert.deepEqual((await sessions.recover(m.id,{retryUnrecoverable:true})).map(r=>[r.file,r.status]),[['video-000001-recovered.mp4','recovered']]);
+  const after=store.refresh(m.id);
+  assert.deepEqual(after.recovered.map(r=>r.file).sort(),['microphone-000001-recovered.wav','video-000001-recovered.mp4']);
+  assert.deepEqual(after.unrecoverable,[]);
+  assert.deepEqual(after.interruptedTail,[]);
+});
+test('a second Recover after every tail was recovered changes nothing', async t => {
+  const {store,manifest:m}=killedRecorder(t), sessions=new SessionManager(store,defaults,'/does/not/exist');
+  store.refresh(m.id); await sessions.recover(m.id);
+  const first=store.refresh(m.id);
+  assert.deepEqual(await sessions.recover(m.id),[]);
+  const second=store.refresh(m.id);
+  assert.deepEqual(second.recovered,first.recovered);
+  assert.equal(second.status,'partial','not back to failed');
+  assert.deepEqual(second.interruptedTail,[]);
+});
+test('recovered audio lists the spans its samples cover, as committed audio does', async t => {
+  const {store,manifest:m}=killedRecorder(t), raw=store.raw(m.id), sessions=new SessionManager(store,defaults,'/does/not/exist');
+  // 42 s and 30 s of samples at 100 Hz, one second apart in PTS.
+  const frames=7200, wav=Buffer.alloc(44+frames*2); wav.write('RIFF',0); wav.write('WAVEfmt ',8); wav.writeUInt32LE(16,16); wav.writeUInt16LE(1,20); wav.writeUInt16LE(1,22);
+  wav.writeUInt32LE(100,24); wav.writeUInt32LE(200,28); wav.writeUInt16LE(2,32); wav.writeUInt16LE(16,34); wav.write('data',36);
+  fs.writeFileSync(path.join(raw,'microphone-000001.partial.wav'),wav);
+  atomicWrite(path.join(raw,'microphone-000001.json'),JSON.stringify({kind:'microphone',file:'microphone-000001.wav',status:'recording',sampleRate:100,startPTS:{seconds:100}}));
+  fs.writeFileSync(path.join(raw,'microphone-000001.pts.jsonl'),[{frameOffset:0,frames:4200,pts:{seconds:100}},{frameOffset:4200,frames:3000,pts:{seconds:143}}].map(r=>JSON.stringify(r)).join('\n')+'\n');
+  store.refresh(m.id); await sessions.recover(m.id);
+  const recovered=store.refresh(m.id).recovered[0];
+  assert.deepEqual(recovered.audioSpans,[[100,142],[143,173]]);
+  assert.equal(recovered.audioSpans.reduce((n,[a,b])=>n+b-a,0),72,'72 s of samples, not 73 s from first to last');
+});
+test('the recover route passes retryUnrecoverable', async t => {
+  const {root,store,manifest:m}=killedRecorder(t), seen=[];
+  const sessions={recover:async(id,options)=>{ seen.push([id,options]); return []; }};
+  const runtime=createRecorderServer({dataDir:root,config:defaults,store,sessions,token:'token'});
+  await new Promise(resolve=>runtime.server.listen(0,'127.0.0.1',resolve)); t.after(()=>new Promise(resolve=>runtime.server.close(resolve)));
+  const response=await request(runtime.server.address().port,`/api/meetings/${m.id}/recover`,{method:'POST',headers:{Authorization:'Bearer token'},body:{retryUnrecoverable:true}});
+  assert.equal(response.status,200,response.body.toString());
+  assert.deepEqual(seen,[[m.id,{retryUnrecoverable:true}]]);
+});
 test('a recorder that exits during startup fails the start at once with what it said, and frees the start lock', async t => {
   const {root,store,manifest:old}=fixture(t); old.status='failed'; store.save(old);
   for (const [script,expected] of [
@@ -319,4 +386,19 @@ test('a recorder that exits during startup fails the start at once with what it 
     const failed=store.list().find(m=>m.status==='failed'&&expected.test(m.startError||''));
     assert.ok(failed,'the meeting is marked failed with the reason');
   }
+});
+test('a recorder that never reports recording is stopped when the start times out', async t => {
+  const {root,store,manifest:old}=fixture(t), binary=path.join(root,'silent'); old.status='failed'; store.save(old);
+  fs.writeFileSync(binary,`#!/bin/sh\necho $$ > "$3/pid"\nexec sleep 30\n`,{mode:0o755});
+  const sessions=new SessionManager(store,defaults,binary); sessions.startTimeoutMs=600;
+  sessions.permissions=async()=>({screenRecording:'granted',microphone:'granted'});
+  sessions.sources=async()=>({windows:[{id:8,title:'Test',app:'Test'}],microphones:[]});
+  sessions.previews.set('p',{windowID:8,expires:Date.now()+10000});
+  let pid; t.after(()=>{ try { process.kill(pid,'SIGKILL'); } catch {} });
+  await assert.rejects(sessions.start({previewID:'p',windowID:8,confirmed:true,microphone:false,systemAudio:false,fps:15}),/Recording startup timed out/);
+  const meeting=store.list().find(m=>m.status==='failed'&&/timed out/.test(m.startError||''));
+  assert.ok(meeting,'the meeting is marked failed');
+  pid=Number(fs.readFileSync(path.join(store.raw(meeting.id),'pid'),'utf8'));
+  assert.throws(()=>process.kill(pid,0),{code:'ESRCH'},'the recorder is no longer running');
+  assert.equal(sessions.starting,false);
 });

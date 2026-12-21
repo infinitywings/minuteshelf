@@ -22,7 +22,8 @@ function relativeFile(root, relative) {
 // Index files, control files and unfinished writes (including the system's
 // atomic-write temporaries, "name.sb-<hash>-<random>") are never artifacts.
 function listed(relative) {
-  return relative !== 'artifacts.json' && !relative.startsWith('raw/control/') && !/(?:\.partial(?:\.|$)|\.tmp-|\.sb-|\.lock$)/.test(relative);
+  // recorder-output.log holds what the recorder printed before its event log existed: kept for startup errors, not a meeting file.
+  return !['artifacts.json', 'recorder-output.log'].includes(relative) && !relative.startsWith('raw/control/') && !/(?:\.partial(?:\.|$)|\.tmp-|\.sb-|\.lock$)/.test(relative);
 }
 function safeName(name) {
   if (typeof name !== 'string' || !name || name.length > 500) throw fail('Provide a document filename.');

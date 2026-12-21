@@ -293,7 +293,7 @@ function createRecorderServer(options = {}) {
           if (action === 'notes' && req.method === 'PUT') { store.notes(id, String((await body(req)).notes || '')); return json(res, 200, { ok: true }); }
           if (action === 'stop' && req.method === 'POST') return json(res, 200, await sessions.stop(id));
           if (['pause', 'resume', 'mic', 'bookmark'].includes(action) && req.method === 'POST') return json(res, 200, await sessions.command(id, action, await body(req)));
-          if (action === 'recover' && req.method === 'POST') return json(res, 200, await sessions.recover(id));
+          if (action === 'recover' && req.method === 'POST') return json(res, 200, await sessions.recover(id, { retryUnrecoverable: (await body(req)).retryUnrecoverable === true }));
           if (action === 'manifest' && req.method === 'GET') {
             res.setHeader('Content-Disposition', 'attachment; filename="manifest.json"'); return json(res, 200, store.refresh(id));
           }

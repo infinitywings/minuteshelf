@@ -34,7 +34,7 @@ function startupExit(file, { code, signal }) {
 
 class SessionManager {
   constructor(store, config, binary = path.join(__dirname, '..', '.build', 'archivecap')) {
-    this.store = store; this.config = config; this.binary = binary; this.starting = false;
+    this.store = store; this.config = config; this.binary = binary; this.starting = false; this.startTimeoutMs = 30000;
     this.previews = new Map();
   }
   async native(args, timeoutMs = 30000) {
@@ -125,7 +125,7 @@ class SessionManager {
       child.on('exit', (code, signal) => { exited = { code, signal }; });
       child.unref();
       try { whileStarting?.(meeting.id); } catch (error) { console.error(`Meeting ${meeting.id}: ${error.message}`); }
-      const until = Date.now() + 30000;
+      const until = Date.now() + this.startTimeoutMs;
       while (Date.now() < until) {
         if (spawnError) throw spawnError;
         const gone = exited; // Read before its files, so what it wrote before exiting is seen.
@@ -136,8 +136,18 @@ class SessionManager {
         if (gone) throw new Error(startupExit(output, gone));
         await delay(150);
       }
-      // Do not kill an independently running recorder on an HTTP timeout.
-      throw new Error(`Recording startup timed out. Check the menu bar and permission dialogs. Meeting ID: ${meeting.id}`);
+      // A recorder that never reported recording is stopped: left running it would hold the recording lock, capturing
+      // nothing the app shows. One that reports recording later than this is not touched.
+      if (!exited) {
+        const status = this.store.status(meeting.id);
+        if (isLive(status) && status.state === 'recording') return this.store.refresh(meeting.id);
+        for (const [signal, waitMs] of [['SIGTERM', 2000], ['SIGKILL', 1000]]) {
+          if (exited) break;
+          child.kill(signal);
+          for (const stopBy = Date.now() + waitMs; !exited && Date.now() < stopBy;) await delay(50);
+        }
+      }
+      throw new Error(`Recording startup timed out: the recorder did not start recording within ${Math.round(this.startTimeoutMs / 1000)} seconds and was stopped. Check the menu bar and permission dialogs. Meeting ID: ${meeting.id}`);
     } catch (error) {
       if (meeting && !isLive(this.store.status(meeting.id))) {
         meeting.status = 'failed'; meeting.startError = error.message; this.store.save(meeting);
@@ -174,13 +184,16 @@ class SessionManager {
     }
     return this.store.refresh(id); // honest finalizing state, never AI work
   }
-  async recover(id) {
+  // Cumulative: recovered media is only ever added. A tail that failed moves to manifest.unrecoverable and is tried
+  // again only with retryUnrecoverable. Returns this attempt's results. Originals are never changed.
+  async recover(id, { retryUnrecoverable = false } = {}) {
     const manifest = this.store.refresh(id);
     if (isLive(this.store.status(id))) throw new Error('Stop recording before recovering media.');
     const directory = path.join(this.store.dir(id), 'derived', 'recovery');
     fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
     const results = [];
-    for (const file of manifest.interruptedTail) {
+    const retry = retryUnrecoverable === true ? (manifest.unrecoverable || []).map(u => u.file) : [];
+    for (const file of [...manifest.interruptedTail, ...retry]) {
       const source = path.join(this.store.raw(id), file);
       const base = file.replace('.partial', '').replace(/\.(wav|mp4)$/, '');
       const meta = readJSON(path.join(this.store.raw(id), base + '.json'), {});
@@ -203,8 +216,13 @@ class SessionManager {
         }
       } catch (error) { results.push({ file, status: 'unrecoverable', error: error.message }); }
     }
-    manifest.recovered = results.filter(r => r.recovered);
-    manifest.recoveryResults = results; this.store.save(manifest);
+    // Merge into the manifest as it is now, so a concurrent Recover's results are kept too.
+    const current = this.store.manifest(id), kept = current.recovered || [], tried = new Set(results.map(r => r.file));
+    current.recovered = [...kept, ...results.filter(r => r.recovered && !kept.some(k => k.file === r.file))];
+    const recovered = new Set(current.recovered.map(r => r.file.replace('-recovered', '.partial')));
+    current.unrecoverable = [...(current.unrecoverable || []).filter(u => !tried.has(u.file)),
+      ...results.filter(r => !r.recovered).map(r => ({ file: r.file, reason: r.error }))].filter(u => !recovered.has(u.file));
+    current.recoveryResults = results; this.store.save(current);
     return results;
   }
 }
