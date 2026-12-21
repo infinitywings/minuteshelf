@@ -300,3 +300,23 @@ test('after a successful Recover the recovered files leave interruptedTail and t
   assert.equal(after.capture.state,'partial');
   assert.equal(after.capture.endedBy,'recorder');
 });
+test('a recorder that exits during startup fails the start at once with what it said, and frees the start lock', async t => {
+  const {root,store,manifest:old}=fixture(t); old.status='failed'; store.save(old);
+  for (const [script,expected] of [
+    // An argument the recorder rejects: it reports on stdout before it has an event log.
+    [`#!/bin/sh\nprintf '{"detail":"Unknown option --bogus","event":"error"}\\n'\nexit 2\n`, /Unknown option --bogus/],
+    // A crash with nothing written.
+    [`#!/bin/sh\nexit 3\n`, /recorder stopped before recording started \(exit code 3\)/]]) {
+    const binary=path.join(root,`exits-${crypto.randomUUID()}`); fs.writeFileSync(binary,script,{mode:0o755});
+    const sessions=new SessionManager(store,defaults,binary);
+    sessions.permissions=async()=>({screenRecording:'granted',microphone:'granted'});
+    sessions.sources=async()=>({windows:[{id:8,title:'Test',app:'Test'}],microphones:[]});
+    sessions.previews.set('p',{windowID:8,expires:Date.now()+10000});
+    const started=Date.now();
+    await assert.rejects(sessions.start({previewID:'p',windowID:8,confirmed:true,microphone:false,systemAudio:false,fps:15}),expected);
+    assert.ok(Date.now()-started<5000,`failed after ${Date.now()-started} ms, not after the 30 s startup bound`);
+    assert.equal(sessions.starting,false,'the start lock is free');
+    const failed=store.list().find(m=>m.status==='failed'&&expected.test(m.startError||''));
+    assert.ok(failed,'the meeting is marked failed with the reason');
+  }
+});

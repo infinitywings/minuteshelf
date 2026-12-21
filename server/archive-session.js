@@ -24,6 +24,13 @@ function captureTarget(input) {
   return { kind: target.kind, id: target.id };
 }
 const sameTarget = (a, b) => a?.kind === b?.kind && a?.id === b?.id;
+// Why a recorder exited before it recorded: the last error it printed, else its last line, else its exit.
+function startupExit(file, { code, signal }) {
+  let lines = [];
+  try { lines = fs.readFileSync(file, 'utf8').slice(-4000).split('\n').map(line => line.trim()).filter(Boolean); } catch {}
+  const said = lines.map(line => { try { return JSON.parse(line)?.detail; } catch { return null; } }).findLast(detail => typeof detail === 'string' && detail.trim()) || lines.at(-1);
+  return said ? `The recorder stopped before recording started: ${said.slice(0, 500)}` : `The recorder stopped before recording started (${signal ? `signal ${signal}` : `exit code ${code}`}).`;
+}
 
 class SessionManager {
   constructor(store, config, binary = path.join(__dirname, '..', '.build', 'archivecap')) {
@@ -108,18 +115,25 @@ class SessionManager {
         '--segment-seconds', String(preset.segmentSeconds)];
       if (body.microphone) args.push('--mic', '--mic-device', body.microphoneID);
       if (body.systemAudio) args.push('--system-audio');
-      const child = spawn(this.binary, args, { detached: true, stdio: 'ignore' });
-      let spawnError;
+      // The recorder reports a failure before its event log exists on stdout. A file, not a pipe, keeps it: the
+      // recorder outlives this service.
+      const output = path.join(this.store.dir(meeting.id), 'recorder-output.log'), descriptor = fs.openSync(output, 'a', 0o600);
+      let child;
+      try { child = spawn(this.binary, args, { detached: true, stdio: ['ignore', descriptor, descriptor] }); } finally { fs.closeSync(descriptor); }
+      let spawnError, exited = null;
       child.on('error', error => { spawnError = error; });
+      child.on('exit', (code, signal) => { exited = { code, signal }; });
       child.unref();
       try { whileStarting?.(meeting.id); } catch (error) { console.error(`Meeting ${meeting.id}: ${error.message}`); }
       const until = Date.now() + 30000;
       while (Date.now() < until) {
         if (spawnError) throw spawnError;
+        const gone = exited; // Read before its files, so what it wrote before exiting is seen.
         const status = this.store.status(meeting.id);
         if (isLive(status) && status.state === 'recording') return this.store.refresh(meeting.id);
         const error = jsonLines(path.join(this.store.raw(meeting.id), 'capture_events.jsonl')).findLast(e => e.event === 'error');
         if (error) throw new Error(error.detail);
+        if (gone) throw new Error(startupExit(output, gone));
         await delay(150);
       }
       // Do not kill an independently running recorder on an HTTP timeout.
