@@ -264,3 +264,59 @@ test('an audio segment lists the spans its samples cover: a gap inside the segme
   fs.writeFileSync(path.join(raw,'system-000001.pts.jsonl'),'');
   assert.equal(store.refresh(m.id).segments[0].audioSpans,undefined,'without a readable index the spans are unknown');
 });
+// A recorder that is killed leaves its last "recording" status behind. Its pid belongs to no process any more.
+function killedRecorder(t) {
+  const fx=fixture(t), {store,manifest:m}=fx, raw=store.raw(m.id), pid=require('node:child_process').spawnSync('/usr/bin/true').pid;
+  m.status='recording'; store.save(m);
+  atomicWrite(path.join(raw,'timeline.json'),JSON.stringify({originPTS:{seconds:100}}));
+  atomicWrite(path.join(raw,'capture-status.json'),JSON.stringify({pid,state:'recording',updatedAt:new Date().toISOString(),clockPTS:{seconds:108}}));
+  fs.writeFileSync(path.join(raw,'capture_events.jsonl'),'');
+  // Eight seconds of microphone audio that never reached its sidecar: 100 frames of 16-bit mono.
+  const wav=Buffer.alloc(44+200); wav.write('RIFF',0); wav.write('WAVEfmt ',8); wav.writeUInt32LE(16,16); wav.writeUInt16LE(1,20); wav.writeUInt16LE(1,22);
+  wav.writeUInt32LE(48000,24); wav.writeUInt32LE(96000,28); wav.writeUInt16LE(2,32); wav.writeUInt16LE(16,34); wav.write('data',36);
+  fs.writeFileSync(path.join(raw,'microphone-000001.partial.wav'),wav);
+  atomicWrite(path.join(raw,'microphone-000001.json'),JSON.stringify({kind:'microphone',file:'microphone-000001.wav',status:'recording',sampleRate:48000,startPTS:{seconds:100}}));
+  fs.writeFileSync(path.join(raw,'microphone-000001.pts.jsonl'),JSON.stringify({frameOffset:0,frames:100,pts:{seconds:100}})+'\n');
+  return fx;
+}
+test('a recorder gone without a final status is marked as ended by the recorder, and its stale state is corrected', t => {
+  const {store,manifest:m}=killedRecorder(t);
+  const result=store.refresh(m.id);
+  assert.equal(result.status,'failed');
+  assert.equal(result.capture.endedBy,'recorder');
+  assert.equal(result.capture.endDetail,'The recorder ended without saving its final status.');
+  assert.equal(result.capture.state,'needs-recovery','the stale "recording" state is not shown as current');
+  assert.deepEqual(result.interruptedTail,['microphone-000001.partial.wav']);
+  assert.equal(store.manifest(m.id).capture.endedBy,'recorder','kept in the manifest the page and agents read');
+});
+test('after a successful Recover the recovered files leave interruptedTail and the meeting counts the recovered media', async t => {
+  const {store,manifest:m}=killedRecorder(t), sessions=new SessionManager(store,defaults,'/does/not/exist');
+  store.refresh(m.id);
+  const results=await sessions.recover(m.id);
+  assert.deepEqual(results.map(r=>r.status),['recovered']);
+  const after=store.refresh(m.id);
+  assert.deepEqual(after.interruptedTail,[],'Recover is no longer offered');
+  assert.equal(after.status,'partial','recovered media is recorded media, not a failed recording');
+  assert.equal(after.capture.state,'partial');
+  assert.equal(after.capture.endedBy,'recorder');
+});
+test('a recorder that exits during startup fails the start at once with what it said, and frees the start lock', async t => {
+  const {root,store,manifest:old}=fixture(t); old.status='failed'; store.save(old);
+  for (const [script,expected] of [
+    // An argument the recorder rejects: it reports on stdout before it has an event log.
+    [`#!/bin/sh\nprintf '{"detail":"Unknown option --bogus","event":"error"}\\n'\nexit 2\n`, /Unknown option --bogus/],
+    // A crash with nothing written.
+    [`#!/bin/sh\nexit 3\n`, /recorder stopped before recording started \(exit code 3\)/]]) {
+    const binary=path.join(root,`exits-${crypto.randomUUID()}`); fs.writeFileSync(binary,script,{mode:0o755});
+    const sessions=new SessionManager(store,defaults,binary);
+    sessions.permissions=async()=>({screenRecording:'granted',microphone:'granted'});
+    sessions.sources=async()=>({windows:[{id:8,title:'Test',app:'Test'}],microphones:[]});
+    sessions.previews.set('p',{windowID:8,expires:Date.now()+10000});
+    const started=Date.now();
+    await assert.rejects(sessions.start({previewID:'p',windowID:8,confirmed:true,microphone:false,systemAudio:false,fps:15}),expected);
+    assert.ok(Date.now()-started<5000,`failed after ${Date.now()-started} ms, not after the 30 s startup bound`);
+    assert.equal(sessions.starting,false,'the start lock is free');
+    const failed=store.list().find(m=>m.status==='failed'&&expected.test(m.startError||''));
+    assert.ok(failed,'the meeting is marked failed with the reason');
+  }
+});

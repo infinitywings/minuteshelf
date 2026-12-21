@@ -169,6 +169,9 @@ test('export plan preserves session duration, source options and PTS; rejects mi
   assert.equal(plan.audio[0].spans[0].startSeconds, 2); assert.deepEqual(plan.audioSources, ['system']);
   assert.equal(exportPlan(archives, m.id, { audioSources: [] }).audio.length, 0);
   fs.writeFileSync(path.join(raw, 'system-000001.pts.jsonl'), ''); assert.throws(() => exportPlan(archives, m.id), /PTS/);
+  // A missing index is named in plain words, never as a raw file-system error.
+  fs.rmSync(path.join(raw, 'system-000001.pts.jsonl'));
+  assert.throws(() => exportPlan(archives, m.id), error => error.statusCode === 400 && /missing its PTS index: system-000001\.wav/.test(error.message) && !/ENOENT|lstat|\//.test(error.message));
   atomicWrite(path.join(raw, 'capture-status.json'), JSON.stringify({ pid: process.pid, state: 'recording', updatedAt: new Date().toISOString() }));
   assert.throws(() => exportPlan(archives, m.id), /Stop/);
 });
@@ -366,4 +369,26 @@ test('a superseded playback cache is removed once a newer one is ready; user exp
   assert.equal(f.exports.playback(f.m.id).status, 'ready');
   assert.equal(fs.existsSync(dir(old.jobId)), false);
   assert.deepEqual(user.names(), ['export-status.json', 'recording.m4a']);
+});
+// A plan built from synthetic sidecars only: the store's own inventory is not under test here.
+function planArchive(t, segments, durationSeconds) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'meeting-plan-test-')); t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const raw = path.join(root, 'raw'); fs.mkdirSync(raw); fs.writeFileSync(path.join(raw, 'system-000001.wav'), 'synthetic-placeholder');
+  for (const s of segments) fs.writeFileSync(path.join(raw, s.index), s.records.map(r => JSON.stringify(r)).join('\n') + '\n');
+  const manifest = { id: 'plan', status: 'recorded', timeline: { originPTS: { seconds: 100 } }, durationSeconds, gaps: [], interruptedTail: [],
+    segments: segments.map(({ records, ...s }) => s) };
+  return { refresh: () => manifest, status: () => null, dir: () => root };
+}
+const second = (i, start) => ({ file: 'system-000001.wav', kind: 'system', status: 'complete', sampleRate: 48000, frames: 48000, index: `system-${String(i).padStart(6, '0')}.pts.jsonl`,
+  startPTS: { seconds: start }, endPTS: { seconds: start + 1 }, records: [{ frameOffset: 0, frames: 48000, pts: { seconds: start } }] });
+test('a clean recording in many short segments is not "too fragmented"; real discontinuities still are', t => {
+  // 20,001 one-second segments, each continuing the last: one unbroken run of audio.
+  const clean = exportPlan(planArchive(t, Array.from({ length: 20001 }, (_, i) => second(i, 100 + i)), 20001), 'plan');
+  assert.equal(clean.audio.length, 20001);
+  // One segment whose 20,001 index records each start one second after the last ended: 20,001 separate runs.
+  const broken = { ...second(0, 100), frames: 20001 * 48, endPTS: { seconds: 100 + 40002 }, records: Array.from({ length: 20001 }, (_, i) => ({ frameOffset: i * 48, frames: 48, pts: { seconds: 100 + 2 * i } })) };
+  assert.throws(() => exportPlan(planArchive(t, [broken], 40002), 'plan'), /fragmented/);
+});
+test('a recording over 24 hours is refused with the real limit and its length', t => {
+  assert.throws(() => exportPlan(planArchive(t, [second(0, 100)], 86401), 'plan'), error => error.statusCode === 400 && /24 h 0 min 1 s/.test(error.message) && /at most 24 hours/.test(error.message));
 });

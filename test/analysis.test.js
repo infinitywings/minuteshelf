@@ -336,3 +336,43 @@ test('settings saved with a removed speech option fall back to the default local
     assert.equal(f.manager.state(f.meeting.id).settingsNotice, null);
   }
 });
+test('a transcript line from a glossary decode keeps glossaryApplied into transcript.jsonl and evidence', () => {
+  const lines = transcriptSegments([{ text: 'SINDy model', startMs: 0, endMs: 1000, source: 'system', glossaryApplied: true }, { text: 'plain', startMs: 1000, endMs: 2000, source: 'system', glossaryApplied: 'yes' }], 10000);
+  assert.deepEqual(lines.map(line => line.glossaryApplied), [true, undefined]);
+});
+test('plain text that is also valid JSON is imported as text', () => {
+  for (const text of ['2026', 'true', '"x"', 'null']) assert.deepEqual(transcriptSegments(text, 10000).map(line => line.text), [text], text);
+});
+test('a structured transcript line over the limit is refused before a run is queued', t => {
+  const f = fixture(t), outputs = path.join(f.store.dir(f.meeting.id), 'outputs');
+  const long = JSON.stringify([{ source: 'system', startMs: 0, endMs: 1000, text: 'x'.repeat(16001) }]);
+  assert.throws(() => start(f, { transcript: long }), error => error.statusCode === 400 && /line 1 is longer than 16,000 characters/.test(error.message));
+  assert.deepEqual(fs.existsSync(outputs) ? fs.readdirSync(outputs) : [], [], 'no run was created');
+  assert.equal(f.manager.queue.length, 0);
+});
+test('the analysis preview names a damaged context pack and says none of it is used', t => {
+  const f = fixture(t), context = path.join(f.store.dir(f.meeting.id), 'context');
+  fs.mkdirSync(context, { recursive: true });
+  fs.writeFileSync(path.join(context, 'pack.json'), JSON.stringify({ schemaVersion: 1, glossary: [{ term: 'x'.repeat(49) }, { term: 'Valid' }], brief: 'Agenda', sources: [], origin: { by: 'agent', agent: 'codex' }, updatedAt: '2026-12-01T00:00:00.000Z' }));
+  const preview = f.manager.preview(f.meeting.id);
+  assert.match(preview.contextPack.error, /glossary\[0\]\.term is longer than 48 characters/);
+  assert.match(preview.contextPack.effect, /none of it/);
+  assert.equal(f.manager.preview(f.meeting.id, { includeContext: false }).contextPack.error !== undefined, true, 'the glossary is used even without background context');
+});
+test('local transcription that would need more than 20,000 audio pieces is refused at the preview, with the limit', t => {
+  // 20,001 one-second runs of system audio with a second of silence between them.
+  const spans = Array.from({ length: 20001 }, (_, i) => ({ startSeconds: 2 * i, frameOffset: i * 16000, frames: 16000 }));
+  const f = fixture(t, { exportPlan: () => ({ durationSeconds: 40002, audioSources: ['system'], audio: [{ path: 'raw/system-000001.wav', source: 'system', sampleRate: 16000, spans }], video: [] }) });
+  const settings = preferences(); settings.networkPolicy = 'local-only'; settings.tasks.summary = { ...disabled };
+  settings.tasks.transcription = { provider: 'local-qwen-ane', model: 'raymondchins/qwen3-asr-1.7b-coreml-ane', endpoint: '', authentication: 'none' }; f.setSettings(settings);
+  assert.throws(() => f.manager.preview(f.meeting.id), error => error.statusCode === 400 && /20,001 pieces/.test(error.message) && /at most 20,000/.test(error.message));
+  // The same audio in 30-second runs is far below the limit.
+  const fine = fixture(t, { exportPlan: () => ({ durationSeconds: 86400, audioSources: ['system'], audio: [{ path: 'raw/system-000001.wav', source: 'system', sampleRate: 16000, spans: [{ startSeconds: 0, frameOffset: 0, frames: 16000 * 86400 }] }], video: [] }) });
+  fine.setSettings(settings);
+  assert.doesNotThrow(() => fine.manager.preview(fine.meeting.id));
+});
+test('speech helper output is not capped at 20,000 lines; an imported transcript says its own limit', () => {
+  const lines = Array.from({ length: 20001 }, (_, i) => ({ text: `line ${i}`, startMs: i * 4000, endMs: i * 4000 + 3000, source: 'system' }));
+  assert.equal(transcriptSegments(lines, 20001 * 4000).length, 20001);
+  assert.throws(() => transcriptSegments(JSON.stringify(lines), 20001 * 4000), /at most 20,000 lines; this one has 20,001/);
+});

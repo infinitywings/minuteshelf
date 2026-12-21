@@ -34,7 +34,10 @@ function exportPlan(archives, id, { audioSources = ['system', 'microphone'] } = 
     item.startSeconds = Math.max(0, item.startSeconds); end = Math.max(end, s.endPTS.seconds);
     if (s.kind === 'video') video.push(item);
     else {
-      const records = jsonLines(relativeFile(archives.dir(id), `raw/${s.index}`));
+      let index;
+      try { index = relativeFile(archives.dir(id), `raw/${s.index}`); }
+      catch (error) { if (error.statusCode === 404) throw fail(`Audio is missing its PTS index: ${s.file}. Without it the audio cannot be placed on the meeting timeline.`); throw error; }
+      const records = jsonLines(index);
       // Recovered WAVs may have an unfinished last original PTS entry.
       const complete = s.recovered ? records.filter(r => r.frameOffset + r.frames <= s.frames) : records;
       audio.push({ ...item, source: s.kind, sampleRate: s.sampleRate, spans: audioSpans(s, complete, origin) });
@@ -44,12 +47,37 @@ function exportPlan(archives, id, { audioSources = ['system', 'microphone'] } = 
   video.sort((a, b) => a.startSeconds - b.startSeconds);
   const usedSources = [...new Set(audio.map(a => a.source))];
   const durationSeconds = Math.max(end - origin, manifest.durationSeconds || 0);
-  if (!Number.isFinite(durationSeconds) || durationSeconds <= 0 || durationSeconds > 86400) throw fail('Unsupported meeting duration.');
-  if (audio.reduce((n, a) => n + a.spans.length, 0) > 20000) throw fail('The timeline is too fragmented. Check its PTS before exporting; no potentially unsynchronized file was generated.');
+  if (!Number.isFinite(durationSeconds) || durationSeconds <= 0) throw fail('Unsupported meeting duration.');
+  // The export and analysis helpers (native/ArchiveExport.swift, AnalysisMedia.swift, LocalSpeechCore.swift) take at most 24 hours.
+  if (durationSeconds > MAX_DURATION_SECONDS) throw fail(`This recording is ${clock(durationSeconds)} long. Export and analysis handle at most 24 hours of one recording. The recorded files are kept unchanged.`);
+  // Breaks in the audio, not segment files: a clean recording in short segments is one unbroken run.
+  if (audioRuns(audio).length > 20000) throw fail('The timeline is too fragmented: its audio has more than 20,000 breaks. Check its PTS before exporting; no potentially unsynchronized file was generated.');
   return { schemaVersion: 'meeting-export-plan-1', meetingId: id, originPTS: origin, durationSeconds,
     video, audio, audioSources: usedSources, mixedAudioGainPerSource: usedSources.length > 1 ? 0.5 : 1,
     jitterToleranceMs: JITTER_SECONDS * 1000, gapPolicy: 'preserve-time-black-video-silent-audio', knownGaps: manifest.gaps,
     interruptedTail: manifest.interruptedTail, rawUnchanged: true };
+}
+const MAX_DURATION_SECONDS = 86400;
+function clock(seconds) {
+  const whole = Math.round(seconds), h = Math.floor(whole / 3600), m = Math.floor(whole % 3600 / 60), s = whole % 60;
+  return `${h} h ${m} min ${s} s`;
+}
+// Each source's audio as unbroken runs [start, end] in seconds: spans that continue one another within the PTS jitter
+// tolerance, across segment files, are one run, as the analysis helper reads them.
+function audioRuns(audio) {
+  const bySource = new Map();
+  for (const item of audio) for (const span of item.spans) {
+    if (!bySource.has(item.source)) bySource.set(item.source, []);
+    bySource.get(item.source).push([span.startSeconds, span.startSeconds + span.frames / item.sampleRate]);
+  }
+  return [...bySource.values()].flatMap(spans => {
+    const runs = [];
+    for (const [start, end] of spans.sort((a, b) => a[0] - b[0])) {
+      const last = runs.at(-1);
+      if (last && start - last[1] <= JITTER_SECONDS) last[1] = Math.max(last[1], end); else runs.push([start, end]);
+    }
+    return runs;
+  });
 }
 function workerLive(state) {
   if (!state?.pid || !RUNNING.includes(state.status)) return false;
@@ -235,4 +263,4 @@ class MediaExports {
     }
   }
 }
-module.exports = { MediaExports, exportPlan, audioSpans, workerLive };
+module.exports = { MediaExports, exportPlan, audioSpans, audioRuns, workerLive };

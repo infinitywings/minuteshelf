@@ -11,10 +11,12 @@ function gone(read) {
 function relativeFile(root, relative) {
   if (typeof relative !== 'string' || relative.includes('\\') || relative.includes('\0') || path.isAbsolute(relative)
     || relative.split('/').some(p => !p || p === '.' || p === '..')) throw fail('Invalid archive path.');
-  const file = path.resolve(root, relative), realRoot = fs.realpathSync(root);
+  const file = path.resolve(root, relative), realRoot = fs.realpathSync(root), missing = () => fail('The file is missing or outside this meeting archive.', 404);
   // Every ancestor is checked, including the final file: imported files are
   // copies, and archive links must never follow symlinks outside the meeting.
-  if (!fs.realpathSync(file).startsWith(realRoot + path.sep) || !fs.statSync(file).isFile()) throw fail('The file is missing or outside this meeting archive.', 404);
+  let real;
+  try { real = fs.realpathSync(file); } catch (error) { if (['ENOENT', 'ENOTDIR'].includes(error.code)) throw missing(); throw error; }
+  if (!real.startsWith(realRoot + path.sep) || !fs.statSync(file).isFile()) throw missing();
   return file;
 }
 // Index files, control files and unfinished writes (including the system's

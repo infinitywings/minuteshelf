@@ -29,6 +29,7 @@ function jsonLines(file) {
   });
 }
 const JITTER_SECONDS = 0.002;
+const RECORDER_GONE = 'The recorder ended without saving its final status.';
 const spanError = message => Object.assign(new Error(message), { statusCode: 400 });
 // Map sample spans to PTS. Coalesce only if accumulated drift stays below 2ms;
 // pauses/discontinuities create new spans, never disappear by concatenation.
@@ -145,7 +146,9 @@ class ArchiveStore {
       return stat?.isFile() && stat.size > 0 ? [{ ...m, bytes: stat.size, ...this.recordedSpans(m, raw, stats, cached, sidecars) }] : [];
     });
     manifest.timeline = effectiveTimeline(manifest.timeline, manifest.segments, events);
-    manifest.interruptedTail = live ? [] : files.filter(f => /\.partial\.(mp4|wav)$/.test(f));
+    // A tail that Recover turned into a derived copy is no longer interrupted.
+    const recovered = new Set((Array.isArray(manifest.recovered) ? manifest.recovered : []).map(item => item?.file).filter(Boolean));
+    manifest.interruptedTail = live ? [] : files.filter(f => /\.partial\.(mp4|wav)$/.test(f) && !recovered.has(f.replace('.partial', '-recovered')));
     manifest.gaps = events.filter(e => ['gap', 'gap-end', 'error', 'warning', 'pause', 'resume', 'mic'].includes(e.event)
       || (e.event === 'frame-state' && !e.usable));
     manifest.bookmarks = events.filter(e => e.event === 'bookmark');
@@ -153,10 +156,13 @@ class ArchiveStore {
     if (live) manifest.status = status.state;
     else if (stopped) manifest.status = stopped.clean && !manifest.interruptedTail.length ? 'recorded' : 'partial';
     else if (manifest.status !== 'starting' || Date.now() - Date.parse(manifest.createdAt) > 30000) {
-      manifest.status = manifest.segments.length ? 'partial' : 'failed';
+      manifest.status = manifest.segments.length || recovered.size ? 'partial' : 'failed';
       if (!manifest.gaps.some(g => g.reason === 'native-interrupted')) manifest.gaps.push({ event: 'gap', reason: 'native-interrupted', detail: 'Recording was interrupted. Uncommitted media may need recovery; the end of the gap is unknown.' });
     }
-    manifest.capture = status;
+    // A recorder that is gone left its last running status: say how it ended, as its final status would have.
+    manifest.capture = !live && ['recording', 'paused', 'finalizing'].includes(status?.state)
+      ? { ...status, state: manifest.interruptedTail.length ? 'needs-recovery' : manifest.status, endedBy: status.endedBy || 'recorder', endDetail: status.endDetail || RECORDER_GONE }
+      : status;
     const origin = manifest.timeline?.originPTS?.seconds;
     const end = stopped?.endPTS?.seconds ?? status?.clockPTS?.seconds;
     manifest.durationSeconds = Number.isFinite(origin) && Number.isFinite(end) ? Math.max(0, end - origin) : 0;

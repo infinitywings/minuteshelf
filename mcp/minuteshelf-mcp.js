@@ -10,6 +10,7 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { spawnSync } = require('node:child_process');
 
 const SERVER_NAME = 'minuteshelf';
 const MODERN_VERSIONS = ['2026-07-28'];
@@ -156,11 +157,47 @@ function contract(data) {
     dataDirectory: str(value.dataDirectory, 4096), dataDirectoryMatches: value.dataDirectory === data.real };
 }
 
+// The rule in tools/desktop-server.js (ownerRunning): a pid alone is not the app, because after a crash the pid can
+// belong to another process. The app is the pid whose start time matches the lock.
 function appRunning(data) {
   const lock = data.json(['server.lock']);
-  if (!object(lock)) return false;
-  if (!Number.isSafeInteger(lock.pid) || lock.pid <= 0) return false;
-  try { process.kill(lock.pid, 0); return true; } catch (error) { return error.code === 'EPERM'; }
+  if (!object(lock) || !Number.isSafeInteger(lock.pid) || lock.pid <= 0) return false;
+  try { process.kill(lock.pid, 0); } catch (error) { if (error.code === 'ESRCH') return false; }
+  const ps = spawnSync('/bin/ps', ['-o', 'lstart=', '-p', String(lock.pid)], { encoding: 'utf8' });
+  if (ps.error) return true;
+  const started = Date.parse(ps.stdout.trim());
+  return Number.isFinite(started) && Math.abs(started - Date.parse(lock.startedAt)) < 3000;
+}
+
+// Whether a recording starts, runs or is being saved: the rule in server/archive-store.js (isLive and active()). The
+// app's inbox applies no proposal until then. It says that a recording runs, never which meeting.
+const LIVE_STATES = ['starting', 'recording', 'paused', 'finalizing'];
+function recorderAlive(status) {
+  if (!Number.isSafeInteger(status.pid) || status.pid <= 0) return false;
+  try { process.kill(status.pid, 0); } catch { return false; }
+  // A stalled heartbeat: the pid may have been reused, so it must still be the recorder.
+  if (Date.now() - Date.parse(status.updatedAt) > 15000) {
+    const command = spawnSync('/bin/ps', ['-p', String(status.pid), '-o', 'comm='], { encoding: 'utf8' }).stdout?.trim() || '';
+    return /(?:^|\/)archivecap$/.test(command);
+  }
+  return true;
+}
+function recordingActive(data) {
+  return meetingIds(data).some(id => {
+    try {
+      const status = data.json(['meetings', id, 'raw', 'capture-status.json']);
+      if (object(status) && LIVE_STATES.includes(status.state) && recorderAlive(status)) return true;
+      // A recorder just launched has no status yet.
+      if (object(status) && status.state !== 'starting') return false;
+      const manifest = data.json(['meetings', id, 'manifest.json']);
+      return object(manifest) && manifest.status === 'starting' && Date.now() - Date.parse(manifest.createdAt) <= 30000;
+    } catch (error) { if (!(error instanceof ToolError)) console.error(`minuteshelf-mcp: ${id}: ${error.message}`); return false; } // A damaged meeting is not a recording.
+  });
+}
+// When a waiting proposal is applied.
+function whenApplied(data) {
+  if (recordingActive(data)) return 'A recording is in progress now. MinuteShelf applies proposals once the recording is saved.';
+  return appRunning(data) ? 'The app is running now, so it applies it within a few seconds.' : 'The app is not running now; it applies it when the operator opens MinuteShelf.';
 }
 
 function projects(data) {
@@ -219,7 +256,7 @@ function transcriptLines(data, id, run) {
     let value; try { value = line ? JSON.parse(line) : null; } catch { return []; }
     if (!object(value) || typeof value.id !== 'string' || typeof value.text !== 'string') return [];
     return [{ id: value.id, startMs: num(value.startMs), endMs: num(value.endMs), source: str(value.source, 50), speaker: str(value.speaker, 200),
-      language: str(value.language, 100), text: value.text, ...(value.reviewRequired === true ? { reviewRequired: true, reviewReason: str(value.reviewReason, 1000) || 'Check the original audio.' } : {}) }];
+      language: str(value.language, 100), text: value.text, ...(value.glossaryApplied === true ? { glossaryApplied: true } : {}), ...(value.reviewRequired === true ? { reviewRequired: true, reviewReason: str(value.reviewReason, 1000) || 'Check the original audio.' } : {}) }];
   }).sort((a, b) => (a.startMs ?? 0) - (b.startMs ?? 0) || (a.endMs ?? 0) - (b.endMs ?? 0)); // Older runs may list one source after the other.
 }
 
@@ -232,6 +269,8 @@ function screenEvents(data, id, run) {
     uncertainties: (Array.isArray(e.uncertainties) ? e.uncertainties : []).filter(f => typeof f === 'string') }));
 }
 
+// A summary made with summarizing switched off, or that found nothing, holds warnings (uncertainties) only.
+const hasContent = value => Boolean(value) && SUMMARY_GROUPS.some(group => group !== 'uncertainties' && value[group].length);
 function summary(data, id, run) {
   const value = data.json(['meetings', id, 'outputs', run.id, 'summary.json']);
   if (!object(value)) return null;
@@ -260,15 +299,15 @@ function meetingParts(data, meeting) {
   return {
     notes: () => notes(data, meeting.id),
     bookmarks: () => (Array.isArray(manifest.bookmarks) ? manifest.bookmarks : []).filter(object).map(b => ({ id: str(b.id, 100), atMs: atMs(manifest, b.pts), text: str(b.text, 4000) || '' })),
-    gaps: () => (Array.isArray(manifest.gaps) ? manifest.gaps : []).filter(object).map(g => ({ event: str(g.event, 50), source: str(g.source, 50), reason: str(g.reason, 100), detail: str(g.detail, 500), atMs: atMs(manifest, g.pts) })),
+    gaps: () => (Array.isArray(manifest.gaps) ? manifest.gaps : []).filter(object).map(g => ({ event: str(g.event, 50), source: str(g.source, 50), reason: str(g.reason, 100), detail: str(g.detail, 500), atMs: atMs(manifest, g.pts), ...(typeof g.enabled === 'boolean' ? { enabled: g.enabled } : {}) })),
     contextDocuments: () => data.entries(['meetings', meeting.id, 'context', 'documents']).filter(e => e.isFile() && /^[a-f0-9-]{36}\.json$/.test(e.name)).flatMap(e => {
       const doc = data.json(['meetings', meeting.id, 'context', 'documents', e.name]);
       return object(doc) && doc.meetingId === meeting.id ? [{ id: str(doc.id, 100), name: str(doc.name, 300), bytes: num(doc.bytes), importedAt: str(doc.importedAt, 100) }] : [];
     }).sort((a, b) => String(a.importedAt).localeCompare(String(b.importedAt))),
     pack,
-    terms: () => pack()?.terms || [],
-    brief: () => pack()?.brief || '',
-    sources: () => pack()?.sources || [] };
+    terms: () => usablePack(pack())?.terms || [],
+    brief: () => usablePack(pack())?.brief || '',
+    sources: () => usablePack(pack())?.sources || [] };
 }
 // One part of a meeting, paged: a list by items, a text by characters.
 function meetingPart(id, part, content, cursor) {
@@ -289,12 +328,18 @@ function catalog(data, ids = null) {
     try { meeting = loadMeeting(data, id, index); } catch (error) { if (!(error instanceof ToolError)) console.error(`minuteshelf-mcp: ${id}: ${error.message}`); }
     if (meeting) readable.push(meeting); else unreadable.push(id);
   }
+  // A switched-off meeting in Recently Deleted stays listed as off, as it was before it was deleted.
+  const present = new Set(meetingIds(data));
+  for (const entry of data.entries(['trash'])) {
+    const id = entry.name;
+    if (entry.isDirectory() && MEETING_ID.test(id) && !present.has(id) && (!ids || ids.has(id)) && accessOff(data, id, 'trash')) off.push(id);
+  }
   readable.sort((a, b) => b.createdAt.localeCompare(a.createdAt) || a.id.localeCompare(b.id));
   return { index, readable, off: off.sort(), unreadable: unreadable.sort() };
 }
 
 function requireMeeting(data, id) {
-  if (accessOff(data, id)) return { off: true };
+  if (meetingOff(data, id)) return { off: true };
   const meeting = meetingIds(data).includes(id) ? loadMeeting(data, id, projects(data)) : null;
   if (!meeting) throw new ToolError(`No readable MinuteShelf meeting has the ID ${id}. Use list_meetings or search to find meeting IDs.`);
   return { meeting };
@@ -303,18 +348,96 @@ function requireMeeting(data, id) {
 // ---------- Context packs, upcoming meetings and proposals ----------
 
 const strings = (value, max, limit) => (Array.isArray(value) ? value : []).filter(item => typeof item === 'string').slice(0, limit).map(item => item.slice(0, max));
-// A context pack as the agent sees it: terms, brief, sources and origin.
+
+// The app's context-pack rule (server/context-pack.js readPack and parseContent), copied because this server has no
+// dependencies; a test runs both on the same files. { value: { glossary, brief, sources }, raw } or { error, reasons }.
+const PACK = Object.freeze({ term: 48, aliases: 8, glossary: 200, brief: 60000, sources: 50, title: 300, url: 2048, bytes: 4 * 1024 * 1024 });
+const PACK_KINDS = ['person', 'organization', 'acronym', 'term'], ORIGIN_AGENTS = ['claude-code', 'codex'];
+const CONTROL = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/u;
+const packFailure = (error, reasons = [error]) => ({ error, reasons });
+const TOO_LARGE = 'The context pack file is larger than any valid pack. Delete it and add the context again.';
+function packLine(value, max, label, reasons) {
+  if (typeof value !== 'string') { reasons.push(`${label} must be text.`); return null; }
+  const text = value.normalize('NFC').trim();
+  if (!text) { reasons.push(`${label} is empty.`); return null; }
+  if (CONTROL.test(text)) { reasons.push(`${label} must be one line without control characters.`); return null; }
+  if ([...text].length > max) { reasons.push(`${label} is longer than ${max} characters.`); return null; }
+  return text;
+}
+function checkPack(text) {
+  if (Buffer.byteLength(text) > PACK.bytes) return packFailure(TOO_LARGE);
+  let input; try { input = JSON.parse(text); } catch { return packFailure('The context pack file is damaged. Delete it and add the context again.'); }
+  if (!object(input) || input.schemaVersion !== 1 || !object(input.origin)) return packFailure('The context pack file has an unknown format.');
+  const reasons = [], glossary = [], seen = new Set(), entries = input.glossary === undefined ? [] : input.glossary;
+  if (!Array.isArray(entries)) reasons.push('glossary must be a list.');
+  else if (entries.length > PACK.glossary) reasons.push(`glossary has more than ${PACK.glossary} entries.`);
+  else entries.forEach((entry, index) => {
+    const label = `glossary[${index}]`;
+    if (!object(entry)) return reasons.push(`${label} must be an object with a term.`);
+    const term = packLine(entry.term, PACK.term, `${label}.term`, reasons), aliases = [];
+    if (entry.aliases !== undefined && !Array.isArray(entry.aliases)) reasons.push(`${label}.aliases must be a list.`);
+    else if ((entry.aliases || []).length > PACK.aliases) reasons.push(`${label}.aliases has more than ${PACK.aliases} entries.`);
+    else for (const [i, alias] of (entry.aliases || []).entries()) { const line = packLine(alias, PACK.term, `${label}.aliases[${i}]`, reasons); if (line) aliases.push(line); }
+    const kind = entry.kind === undefined ? 'term' : entry.kind;
+    if (!PACK_KINDS.includes(kind)) reasons.push(`${label}.kind must be one of ${PACK_KINDS.join(', ')}.`);
+    const weight = entry.weight === undefined ? 3 : entry.weight;
+    if (!Number.isInteger(weight) || weight < 1 || weight > 5) reasons.push(`${label}.weight must be a whole number from 1 to 5.`);
+    for (const key of Object.keys(entry)) if (!['term', 'aliases', 'kind', 'weight'].includes(key)) reasons.push(`${label} has an unknown field: ${key}.`);
+    if (term === null) return;
+    if (seen.has(term.toLowerCase())) return reasons.push(`The glossary has the term "${term}" twice.`);
+    seen.add(term.toLowerCase());
+    glossary.push({ term, aliases: [...new Set(aliases)], kind, weight });
+  });
+  let brief = '';
+  if (input.brief !== undefined && input.brief !== null) {
+    if (typeof input.brief !== 'string') reasons.push('brief must be text.');
+    else if (input.brief.includes('\0')) reasons.push('brief contains a NUL character.');
+    else if (input.brief.length > 4 * PACK.brief) reasons.push(`brief is longer than ${PACK.brief} characters.`);
+    else { const normalized = input.brief.normalize('NFC').trim(); if (normalized.length > PACK.brief) reasons.push(`brief is longer than ${PACK.brief} characters.`); else brief = normalized; }
+  }
+  const sources = [], list = input.sources === undefined ? [] : input.sources;
+  if (!Array.isArray(list)) reasons.push('sources must be a list.');
+  else if (list.length > PACK.sources) reasons.push(`sources has more than ${PACK.sources} entries.`);
+  else list.forEach((item, index) => {
+    const label = `sources[${index}]`;
+    if (!object(item)) return reasons.push(`${label} must be an object with a title.`);
+    const title = packLine(item.title, PACK.title, `${label}.title`, reasons);
+    let url = null, retrievedAt = null;
+    if (item.url !== undefined && item.url !== null) {
+      let parsed;
+      try { parsed = typeof item.url === 'string' && item.url.length <= 4 * PACK.url && !CONTROL.test(item.url) ? new URL(item.url) : null; } catch {}
+      if (!parsed || !['http:', 'https:'].includes(parsed.protocol) || parsed.href.length > PACK.url) reasons.push(`${label}.url must be an http or https address of at most ${PACK.url} characters.`);
+      else url = parsed.href;
+    }
+    if (item.retrievedAt !== undefined && item.retrievedAt !== null) {
+      if (typeof item.retrievedAt !== 'string' || item.retrievedAt.length > 40 || !Number.isFinite(Date.parse(item.retrievedAt))) reasons.push(`${label}.retrievedAt must be an ISO 8601 time.`);
+      else retrievedAt = new Date(item.retrievedAt).toISOString();
+    }
+    for (const key of Object.keys(item)) if (!['title', 'url', 'retrievedAt'].includes(key)) reasons.push(`${label} has an unknown field: ${key}.`);
+    if (title !== null) sources.push({ title, url, retrievedAt });
+  });
+  if (!reasons.length && !glossary.length && !brief) reasons.push('The context pack has neither glossary terms nor a brief.');
+  return reasons.length ? packFailure(`The context pack file is invalid: ${reasons[0]}`, reasons) : { value: { glossary, brief, sources }, raw: input };
+}
+// A context pack as the agent sees it: terms, brief, sources and origin, as the app reads them. An invalid pack is
+// { error, reasons }: the app uses none of it, so none of it is offered.
 function contextPack(data, parts, briefLimit = 6000) {
-  const value = data.json(parts);
-  if (value === null) return null;
-  if (!object(value) || value.schemaVersion !== 1) return { error: 'The context pack file is damaged.' };
-  const brief = str(value.brief, 60000) || '';
-  return { terms: (Array.isArray(value.glossary) ? value.glossary : []).filter(e => object(e) && typeof e.term === 'string').slice(0, 200).map(e => e.term.slice(0, 48)),
-    brief: brief.slice(0, briefLimit), ...(brief.length > briefLimit ? { briefTruncated: true, briefCharacters: brief.length } : {}),
-    sources: (Array.isArray(value.sources) ? value.sources : []).filter(object).slice(0, 50).map(s => ({ title: str(s.title, 300), url: str(s.url, 2048), retrievedAt: str(s.retrievedAt, 40) })),
-    origin: object(value.origin) ? { by: str(value.origin.by, 20), agent: str(value.origin.agent, 20), proposalId: str(value.origin.proposalId, 40), upcomingId: str(value.origin.upcomingId, 40) } : null,
-    updatedAt: str(value.updatedAt, 40),
-    briefOrigin: object(value.briefOrigin) ? { by: str(value.briefOrigin.by, 20), agent: str(value.briefOrigin.agent, 20), updatedAt: str(value.briefOrigin.updatedAt, 40) } : null };
+  let text;
+  try { text = data.text(parts); } catch (error) { if (error instanceof ToolError) return packFailure(TOO_LARGE); throw error; }
+  if (text === null) return null;
+  const checked = checkPack(text);
+  if (checked.error) return checked;
+  const { value: { glossary, brief, sources }, raw } = checked, by = who => who === 'operator' ? 'operator' : 'agent', agent = name => ORIGIN_AGENTS.includes(name) ? name : null;
+  return { terms: glossary.map(e => e.term), brief: brief.slice(0, briefLimit), ...(brief.length > briefLimit ? { briefTruncated: true, briefCharacters: brief.length } : {}), sources,
+    origin: { by: by(raw.origin.by), agent: agent(raw.origin.agent), proposalId: typeof raw.origin.proposalId === 'string' ? raw.origin.proposalId : null,
+      upcomingId: typeof raw.origin.upcomingId === 'string' ? raw.origin.upcomingId : null },
+    updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : null,
+    briefOrigin: object(raw.briefOrigin) && brief ? { by: by(raw.briefOrigin.by), agent: agent(raw.briefOrigin.agent),
+      updatedAt: typeof raw.briefOrigin.updatedAt === 'string' && raw.briefOrigin.updatedAt.length <= 40 ? raw.briefOrigin.updatedAt : null } : null };
+}
+function usablePack(pack) {
+  if (pack?.error) throw new ToolError(`${pack.error} MinuteShelf uses none of this pack, so its terms, brief and sources are not offered.`);
+  return pack;
 }
 function upcomingMeetings(data) {
   const index = projects(data);
@@ -372,24 +495,35 @@ function propose(context, kind, clientRequestId, payload) {
       if (!existing) throw new ToolError(`The inbox already holds another proposal file named ${id}.json that MinuteShelf cannot read, so nothing was queued. Use a new client_request_id.`);
     }
   }
-  const running = appRunning(data);
-  return { proposalId: id, status: existing ? existing.status : 'pending', ...(existing ? { repeated: true } : {}),
-    ...(kind === 'upcoming-meeting' ? { upcomingId: upcomingIdFor(id) } : {}), appRunning: running,
-    message: `${existing ? 'This proposal was already queued' : 'Queued for MinuteShelf'}. The app validates and applies it when it is running`
-      + `${running ? ' (it is running now, so within a few seconds)' : ' (it is not running now; it will when the operator opens it)'}. Call get_proposal with ${id} to see whether it was applied or rejected, and why.`
+  const status = existing ? existing.status : 'pending', base = { proposalId: id, status, ...(existing ? { repeated: true } : {}),
+    ...(kind === 'upcoming-meeting' ? { upcomingId: upcomingIdFor(id) } : {}) };
+  // A retry of a processed proposal answers with its outcome, as get_proposal would, including when its meeting is off.
+  const off = existing && proposalOff(data, id, existing.proposal);
+  if (off) return off;
+  if (status !== 'pending') {
+    const { reasons, result } = outcome(existing.proposal.receipt);
+    return { ...base, reasons, result, message: status === 'applied'
+      ? `This proposal was already processed and applied${reasons.length ? `, with notes: ${reasons.join(' ')}` : '.'} Nothing new was queued.`
+      : `This proposal was already processed and rejected: ${reasons.join(' ') || 'no reason was recorded.'} Nothing new was queued. Fix the content and send it with a new client_request_id.` };
+  }
+  return { ...base, appRunning: appRunning(data), proposalsWait: recordingActive(data),
+    message: `${existing ? 'This proposal was already queued' : 'Queued for MinuteShelf'}. The app validates and applies it. ${whenApplied(data)} Call get_proposal with ${id} to see whether it was applied or rejected, and why.`
       + (kind === 'upcoming-meeting' ? ` Once applied, the upcoming meeting has the ID ${upcomingIdFor(id)}; propose_context can target it now.` : '') };
 }
+const outcome = receipt => ({ reasons: strings(object(receipt) ? receipt.reasons : [], 1000, 50),
+  result: { upcomingId: str(receipt?.result?.upcomingId, 40), meetingId: str(receipt?.result?.meetingId, 100) } });
 
 // ---------- Result shaping ----------
 
 function originSeconds(manifest) { return num(manifest.timeline?.originPTS?.seconds); }
 const atMs = (manifest, pts) => { const origin = originSeconds(manifest), seconds = num(pts?.seconds); return origin !== null && seconds !== null ? Math.round((seconds - origin) * 1000) : null; };
 
-// Seconds recorded per source. Audio counts the runs of samples the app lists per segment (audioSpans), so a gap inside
+// Seconds recorded per source, committed or recovered. Audio counts the runs of samples the app lists per segment (audioSpans), so a gap inside
 // a segment is not counted; a segment without them counts from its start to its end.
 function coverage(manifest) {
   const covered = {};
-  for (const segment of Array.isArray(manifest.segments) ? manifest.segments : []) {
+  // Recovered media is recorded media, as the app counts it.
+  for (const segment of [manifest.segments, manifest.recovered].flatMap(list => Array.isArray(list) ? list : [])) {
     const start = num(segment?.startPTS?.seconds), end = num(segment?.endPTS?.seconds);
     if (typeof segment?.kind !== 'string' || start === null || end === null || end < start) continue;
     const spans = segment.kind !== 'video' && Array.isArray(segment.audioSpans) && segment.audioSpans.every(span => Array.isArray(span) && num(span[0]) !== null && num(span[1]) !== null && span[1] >= span[0])
@@ -409,7 +543,7 @@ function summaryOf(meeting, data, warnings = null) {
   return { id: meeting.id, title: meeting.title, createdAt: meeting.createdAt, status: str(meeting.manifest.status, 50),
     durationSeconds: num(meeting.manifest.durationSeconds), project: meeting.project,
     hasTranscript: Boolean(transcript && attempt(() => { const stat = fs.lstatSync(transcript); return stat.isFile() && stat.size > 1; }, false)),
-    hasScreens: Boolean(run && attempt(() => screenEvents(data, meeting.id, run)?.length, false)), hasSummary: Boolean(run && data.exists(parts('summary.json'))),
+    hasScreens: Boolean(run && attempt(() => screenEvents(data, meeting.id, run)?.length, false)), hasSummary: Boolean(run && attempt(() => hasContent(summary(data, meeting.id, run)), false)),
     bookmarkCount: Array.isArray(meeting.manifest.bookmarks) ? meeting.manifest.bookmarks.length : 0, agentAccess: 'on' };
 }
 function warn(warnings, meetingId, error) {
@@ -445,6 +579,14 @@ function dataResult(value, sources) {
 const plainResult = value => ({ content: [{ type: 'text', text: JSON.stringify(value) }] });
 const offResult = id => plainResult({ meetingId: id, agentAccess: 'off', message: 'The operator switched off agent access for this meeting in MinuteShelf. Nothing else about it is available.' });
 // The meeting a context proposal is for: in a waiting proposal, its payload; in a receipt, its target or result.
+// A proposal for a meeting (in meetings/ or Recently Deleted) whose agent access is off: its status, outcome or reasons
+// could tell what the operator did with the meeting, so only this is said. get_proposal and a retried propose share it.
+// An upcoming meeting's proposals are not traced to the meeting recorded from it: that link would itself name the meeting.
+function proposalOff(data, proposalId, proposal) {
+  const meetingId = proposalMeeting(proposal);
+  return meetingOff(data, meetingId) ? { proposalId, kind: str(proposal.kind, 40), meetingId, agentAccess: 'off',
+    message: 'The operator switched off agent access for this meeting in MinuteShelf. Nothing else about it, or about this proposal, is available.' } : null;
+}
 const proposalMeeting = proposal => [proposal.payload?.target?.meetingId, proposal.target?.meetingId, proposal.receipt?.result?.meetingId].find(id => typeof id === 'string') || null;
 
 function decodeCursor(cursor) {
@@ -560,7 +702,9 @@ const TOOLS = [
     description: 'Whether MinuteShelf data is available to agents: app running, data folder, contract, meeting counts, how many meetings have a transcript, and which meetings have agent access off. Call this first.',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
     run(_, { data }) {
-      const state = contract(data), base = { server: { name: SERVER_NAME, version: VERSION }, dataDirectory: data.real || data.requested, appRunning: appRunning(data), contract: state };
+      const state = contract(data), active = state.ok && recordingActive(data);
+      const base = { server: { name: SERVER_NAME, version: VERSION }, dataDirectory: data.real || data.requested, appRunning: appRunning(data),
+        recording: { active, proposalsWait: active }, contract: state };
       if (!state.ok) return { isError: true, content: [{ type: 'text', text: `MinuteShelf data is not available to agents. ${state.error}` }, { type: 'text', text: JSON.stringify(base) }] };
       const { index, readable, off, unreadable } = catalog(data), warnings = [], summaries = readable.map(m => summaryOf(m, data, warnings));
       return plainResult({ ...base, projects: index.list.length, upcomingMeetings: upcomingMeetings(data).length,
@@ -619,7 +763,7 @@ const TOOLS = [
         analysis: run ? { runId: run.id, completedAt: run.completedAt, ...(run.status === 'ready' ? {} : { status: run.status, stoppedAt: run.stoppedAt,
           message: `This analysis stopped at its ${run.stoppedAt || 'next'} stage (${run.status}); its transcript is complete. There is no summary or screen description from it until it is retried in MinuteShelf.` }) } : { runId: null, message: 'This meeting has not been analysed. In MinuteShelf, open the meeting and choose Review & analyze.' },
         summary: trimmed ? { ...trimmed, ...(budget < 0 ? { truncated: true, hint: 'Use search with kinds ["summary"] for the remaining items.' } : {}) } : null,
-        ...(Object.keys(more).length ? { more: { ...more, hint: 'Call get_meeting again with part set to one of these names for the rest of it.' } } : {}) };
+        ...(Object.keys(more).length ? { more, moreHint: 'Each name in "more" is a part. Call get_meeting again with part set to that name for the rest of it.' } : {}) };
       return dataResult(value, [`meeting ${meeting.id}`, 'title, notes n000001, bookmarks, summary items with their cited evidence IDs, and the context pack']);
     } },
   { name: 'get_transcript', title: 'Get transcript lines',
@@ -670,7 +814,7 @@ const TOOLS = [
         try {
           if (kinds.has('notes')) add('notes', 'n000001', notes(data, meeting.id));
           if (meeting.run) {
-            if (kinds.has('transcript')) for (const line of transcriptLines(data, meeting.id, meeting.run)) add('transcript', line.id, line.text, { startMs: line.startMs, endMs: line.endMs, source: line.source,
+            if (kinds.has('transcript')) for (const line of transcriptLines(data, meeting.id, meeting.run)) add('transcript', line.id, line.text, { startMs: line.startMs, endMs: line.endMs, source: line.source, ...(line.glossaryApplied ? { glossaryApplied: true } : {}),
               ...(line.reviewRequired ? { reviewRequired: true, reviewReason: line.reviewReason } : {}) });
             if (kinds.has('screens')) for (const e of screenEvents(data, meeting.id, meeting.run) || []) add('screens', e.id, [e.title, e.contentType, ...e.visibleFacts].join('\n'), { startMs: e.startMs, endMs: e.endMs });
             if (kinds.has('summary')) { const s = summary(data, meeting.id, meeting.run); if (s) for (const group of SUMMARY_GROUPS) s[group].forEach((item, i) => add('summary', `summary.${group}[${i}]`, item.text, { evidenceRefs: item.evidence_refs })); }
@@ -733,8 +877,9 @@ const TOOLS = [
       }
       if (args.brief_markdown !== undefined && args.brief_markdown.normalize('NFC').trim().length > 60000) throw new ToolError('brief_markdown is longer than 60000 characters once normalized (NFC). Shorten it.');
       if (!args.glossary.length && !args.brief_markdown?.trim()) throw new ToolError('Give glossary terms, a brief_markdown, or both.');
-      if (meetingOff(context.data, args.meeting_id)) return plainResult({ meetingId: args.meeting_id, agentAccess: 'off',
-        message: 'The operator switched off agent access for this meeting in MinuteShelf. Nothing was queued, and nothing else about it is available.' });
+      if (meetingOff(context.data, args.meeting_id)) return { isError: true, content: [{ type: 'text', text: JSON.stringify({ meetingId: args.meeting_id, agentAccess: 'off', queued: false,
+        message: 'The operator switched off agent access for this meeting in MinuteShelf. Nothing was queued and no proposal ID was made, so there is nothing to check with get_proposal, and nothing else about the meeting is available. '
+          + 'Do not retry: tell the operator, who can switch agent access on for this meeting in MinuteShelf if it should be prepared.' }) }] };
       return plainResult(propose(context, 'context', args.client_request_id, {
         target: args.meeting_id !== undefined ? { meetingId: args.meeting_id } : { upcomingId: args.upcoming_id },
         glossary: args.glossary.map(e => ({ term: e.term.trim(), aliases: (e.aliases || []).map(a => a.trim()), kind: e.kind ?? 'term', weight: e.weight ?? 3 })),
@@ -748,13 +893,11 @@ const TOOLS = [
     run(args, { data }) {
       const state = proposalState(data, args.proposal_id);
       if (!state) throw new ToolError(`No proposal has the ID ${args.proposal_id}. Receipts are kept for 30 days, at most the newest 2000.`);
-      const { proposal, status } = state, receipt = proposal.receipt || {}, meetingId = proposalMeeting(proposal);
-      // Its outcome or reasons could tell what the operator did with the meeting.
-      if (meetingOff(data, meetingId)) return plainResult({ proposalId: args.proposal_id, kind: str(proposal.kind, 40), meetingId, agentAccess: 'off',
-        message: 'The operator switched off agent access for this meeting in MinuteShelf. Nothing else about it, or about this proposal, is available.' });
+      const { proposal, status } = state, receipt = proposal.receipt || {};
+      const off = proposalOff(data, args.proposal_id, proposal); if (off) return plainResult(off);
       return plainResult({ proposalId: args.proposal_id, kind: str(proposal.kind, 40), status, createdAt: str(proposal.createdAt, 40),
-        ...(status === 'pending' ? { appRunning: appRunning(data), message: 'MinuteShelf has not processed this proposal yet. It does when the app is running.' }
-          : { reasons: strings(receipt.reasons, 1000, 50), result: { upcomingId: str(receipt.result?.upcomingId, 40), meetingId: str(receipt.result?.meetingId, 100) }, processedAt: str(receipt.processedAt, 40) }) });
+        ...(status === 'pending' ? { appRunning: appRunning(data), proposalsWait: recordingActive(data), message: `MinuteShelf has not processed this proposal yet. ${whenApplied(data)}` }
+          : { ...outcome(receipt), processedAt: str(receipt.processedAt, 40) }) });
     } }
 ];
 const TOOL_BY_NAME = new Map(TOOLS.map(tool => [tool.name, tool]));
@@ -937,4 +1080,4 @@ if (require.main === module) {
   // Let pending stdout writes drain; nothing else keeps the process alive.
   serve(options).on('end', () => { process.exitCode = 0; });
 }
-module.exports = { TOOLS, LIMITS, handle, serve, parseArguments, createContext };
+module.exports = { TOOLS, LIMITS, handle, serve, parseArguments, createContext, checkPack };

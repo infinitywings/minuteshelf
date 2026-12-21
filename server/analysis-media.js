@@ -58,13 +58,15 @@ function environment(runtimeRoot, offline = true) {
     HF_HOME: path.join(runtimeRoot, 'cache'), HF_HUB_DISABLE_TELEMETRY: '1', DO_NOT_TRACK: '1',
     ...(offline ? { HF_HUB_OFFLINE: '1', TRANSFORMERS_OFFLINE: '1' } : {}), PYTHONUNBUFFERED: '1', PYTHONNOUSERSITE: '1' };
 }
+// Audio is cut into pieces of at most this long for transcription; a break in the audio starts a new piece.
+const CHUNK_SECONDS = 30;
 async function prepareMedia({ meetingRoot, runDirectory, plan, signal, binary = path.join(__dirname, '..', '.build', 'analysis-media'), documents = [], bookmarks = [], frameBudget = 60 }) {
   const root = fs.realpathSync(meetingRoot), output = directory(runDirectory);
   if (!output.startsWith(root + '/outputs/') && !output.startsWith(root + '/derived/')) throw error('Analysis output must stay inside its meeting folder.');
   for (const part of [...(plan?.audio || []), ...(plan?.video || [])]) inside(root, part.path);
   for (const doc of documents) inside(root, doc);
   if (!fs.existsSync(binary)) throw error('The offline media preparation helper is missing. Reinstall the app.');
-  const request = { meetingRoot: root, outputRoot: output, mediaPlan: plan, documents, bookmarks, frameBudget, chunkSeconds: 30, sampleSeconds: 5 };
+  const request = { meetingRoot: root, outputRoot: output, mediaPlan: plan, documents, bookmarks, frameBudget, chunkSeconds: CHUNK_SECONDS, sampleSeconds: 5 };
   const requestFile = path.join(output, 'media-request.json'); atomicWrite(requestFile, JSON.stringify(request));
   await run(binary, ['--plan', requestFile], { signal, cwd: output, env: environment(output) });
   const result = readJSON(path.join(output, 'prepared-media.json'));
@@ -151,4 +153,4 @@ async function transcribeLocal({ config, audio, runDirectory, signal, dataDirect
   if (!result || !Array.isArray(result.segments)) throw error('Local STT returned no readable transcript.');
   return result;
 }
-module.exports = { prepareMedia, extractDocuments, transcribeLocal, setupLocalASR, localASRStatus, runtimeStatus: localASRStatus, inside, MODEL_SPECS, RUNTIME_REVISION };
+module.exports = { CHUNK_SECONDS, prepareMedia, extractDocuments, transcribeLocal, setupLocalASR, localASRStatus, runtimeStatus: localASRStatus, inside, MODEL_SPECS, RUNTIME_REVISION };
