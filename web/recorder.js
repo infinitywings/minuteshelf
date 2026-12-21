@@ -2,6 +2,9 @@
 const $ = id => document.getElementById(id);
 const stateNames = { starting:'Starting', recording:'Recording', paused:'Paused', finalizing:'Saving', recorded:'Saved', partial:'Partially saved · Gaps detected', failed:'Recording failed', unavailable:'Archive unavailable' };
 const stateName = status => stateNames[status] || 'Status unavailable';
+// Recovered media is saved media: a recording that saved nothing until
+// Recover is partially saved, not failed.
+const meetingStatus = m => m.status === 'failed' && m.recovered?.length ? 'partial' : m.status;
 let current = null, selected = null, previewID = null, connected = false, notesDirty = false;
 let captureSources = { windows:[], displays:[] }, sourceListRevision = 0, previewRequestRevision = 0, sourcesLoaded = false;
 let localProjects = [], meetingCatalog = [], deletedMeetings = [], lastProjectId = null, projectViewId = null, view = 'home', firstRefresh = true;
@@ -51,7 +54,7 @@ function desktopSnapshot() {
     version:1, nativeShell, view, connected, busy:pendingDesktopCommands > 0 || pendingRecordingCommands > 0 || meetingLoading || !!closeTask,
     selectedMeetingId:selected, selectedProjectId:view === 'project' ? projectViewId : view === 'meeting' ? current?.projectId || null : null,
     projects:localProjects.map(p => ({ id:p.id, name:p.name })),
-    meetings:meetingCatalog.map(m => ({ id:m.id, title:m.title, createdAt:m.createdAt, status:m.status,
+    meetings:meetingCatalog.map(m => ({ id:m.id, title:m.title, createdAt:m.createdAt, status:meetingStatus(m),
       projectId:m.projectId || null, notesPreview:m.notesPreview || '', durationSeconds:m.durationSeconds || 0, mutationBlocked:!!m.mutationBlocked })),
     deletedMeetings:deletedMeetings.map(m => ({ id:m.id, title:m.title })),
     activeRecording:active ? { id:active.id, title:active.title || 'Active recording', status:active.status,
@@ -576,7 +579,7 @@ async function refresh() {
     for (const m of meetings) {
       const button = document.createElement('button'); button.dataset.focusKey = m.id;
       const title = document.createElement('strong'); title.textContent = m.title;
-      const info = document.createElement('small'); info.textContent = `${new Date(m.createdAt).toLocaleDateString('en-US')} · ${stateName(m.status)}`;
+      const info = document.createElement('small'); info.textContent = `${new Date(m.createdAt).toLocaleDateString('en-US')} · ${stateName(meetingStatus(m))}`;
       button.append(title, info); button.onclick = run(() => openMeeting(m.id)); root.append(button);
     }
   }, 'all-meetings');
@@ -635,7 +638,7 @@ function renderLibrary() {
       const copy = document.createElement('div'); copy.className = 'library-copy';
       const title = document.createElement('strong'); title.textContent = m.title;
       const info = document.createElement('small'), project = localProjects.find(p => p.id === m.projectId);
-      info.textContent = `${new Date(m.createdAt).toLocaleDateString('en-US')} · ${seconds(m.durationSeconds)}${project ? ` · ${project.name}` : ''} · ${stateName(m.status)}`;
+      info.textContent = `${new Date(m.createdAt).toLocaleDateString('en-US')} · ${seconds(m.durationSeconds)}${project ? ` · ${project.name}` : ''} · ${stateName(meetingStatus(m))}`;
       const note = document.createElement('p'); note.textContent = m.archiveError?.message || m.notesPreview || 'Open this meeting to add notes or organize materials';
       const arrow = document.createElement('span'); arrow.className = 'library-arrow'; arrow.textContent = '↗'; arrow.setAttribute('aria-hidden','true');
       copy.append(title, info, note); button.append(glyph, copy, arrow); button.onclick = run(() => openMeeting(m.id)); root.append(button);
@@ -931,7 +934,7 @@ function renderRecordingCommand() {
   const m = current?.manifest; if (!m) return;
   const pending = recordingCommandInFlight?.id === m.id ? recordingCommandInFlight.action : null;
   for (const id of ['stop', 'pause', 'mic-toggle']) $(id).disabled = !!pending;
-  $('state').textContent = pending === 'stop' && ['recording','paused'].includes(m.status) ? 'Stop requested…' : stateName(m.status);
+  $('state').textContent = pending === 'stop' && ['recording','paused'].includes(m.status) ? 'Stop requested…' : stateName(meetingStatus(m));
 }
 function hasMeetingAudio() { return clipIndex().hasAudio; }
 function resetMeetingAudio() {
@@ -1590,7 +1593,7 @@ function renderProjectTimeline(data) {
     for (const m of [...data.meetings].reverse()) {
       const row = document.createElement('article'); row.className = 'project-meeting';
       const button = document.createElement('button'); button.dataset.focusKey = m.id; button.textContent = m.title; button.onclick = run(() => openMeeting(m.id));
-      const info = document.createElement('p'); info.className = 'hint'; info.textContent = `${new Date(m.createdAt).toLocaleString('en-US')} · ${stateName(m.status)} · ${seconds(m.durationSeconds)}`;
+      const info = document.createElement('p'); info.className = 'hint'; info.textContent = `${new Date(m.createdAt).toLocaleString('en-US')} · ${stateName(meetingStatus(m))} · ${seconds(m.durationSeconds)}`;
       const notes = document.createElement('div'); notes.className = 'history-note'; notes.textContent = m.notes || 'No saved notes';
       row.append(button, info, notes); root.append(row);
     }

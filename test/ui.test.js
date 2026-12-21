@@ -2555,6 +2555,27 @@ test('a recording that ended without Stop shows why on its page until dismissed'
   ui.load(value); assert.equal(ui.get('ended-notice').hidden, true, 'dismissed stays dismissed');
 });
 
+// The testers killed the recorder: the service marks the capture ended by the
+// recorder. Recovery empties interruptedTail; recovered media is saved media.
+test('a recorder that crashed says so, and a recovered meeting is not shown as failed', () => {
+  const ui = harness(undefined, { native:true }), value = meeting('K');
+  value.manifest.status = 'failed';
+  value.manifest.capture = { state:'recording', endedBy:'recorder', endDetail:'The recorder ended without saving its final status.' };
+  value.manifest.interruptedTail = ['microphone-000001.partial.wav', 'system-000001.partial.wav', 'video-000001.partial.mp4'];
+  ui.load(value);
+  assert.equal(ui.get('ended-notice').hidden, false);
+  assert.equal(ui.get('ended-text').textContent, 'This recording stopped without you stopping it. The recorder ended without saving its final status. Unfinished media was kept: use Recover unfinished media.');
+  assert.equal(ui.get('recover').hidden, false);
+  assert.equal(ui.get('state').textContent, 'Recording failed', 'nothing was saved yet');
+  value.manifest.interruptedTail = [];
+  value.manifest.recovered = [{ kind:'system', file:'system-000001-recovered.wav', recovered:true, startPTS:{ seconds:0 }, endPTS:{ seconds:3 } }];
+  ui.run('meetingCatalog = [fixture.manifest]; renderMeeting(fixture, false)');
+  assert.equal(ui.get('recover').hidden, true);
+  assert.equal(ui.get('state').textContent, 'Partially saved · Gaps detected');
+  assert.equal(ui.window.MeetingArchiveDesktop.snapshot().meetings[0].status, 'partial', 'the native list shows the same');
+  assert.equal(ui.get('ended-text').textContent, 'This recording stopped without you stopping it. The recorder ended without saving its final status. What was recorded until then is saved.');
+});
+
 test('a prepared context that failed to attach is shown on the meeting page until dismissed', () => {
   const ui = harness(), value = meeting('A');
   value.upcomingAttachment = { upcomingId:'u-1', attached:false, error:'The context pack is damaged.', at:'2026-12-16T12:00:00Z' };
