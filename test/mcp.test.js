@@ -970,3 +970,26 @@ test('end to end: an agent prepares a meeting through MCP, the app applies it, a
   assert.deepEqual(fs.readdirSync(path.join(root, 'agent-inbox', 'pending')), []);
   assert.equal(server.stderr(), '');
 });
+
+test('deleting a meeting with agent access off changes nothing an agent sees about it', async t => {
+  const context = fixture(t), server = start(t, context.link), inbox = path.join(context.root, 'agent-inbox');
+  await server.request('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'claude-code', version: '2.1.296' } });
+  const { proposalId } = require('../server/agent-inbox'), earlier = proposalId('claude-code', 'earlier');
+  write(path.join(inbox, 'done', `${earlier}.json`), { schemaVersion: 1, id: earlier, kind: 'context', clientRequestId: 'earlier', agent: { name: 'claude-code', version: '1' },
+    createdAt: '2026-12-01T00:00:00.000Z', target: { meetingId: ID.hidden }, payloadDigest: '0'.repeat(64), receipt: { status: 'applied', reasons: [], processedAt: '2026-12-01T00:00:01.000Z', result: { meetingId: ID.hidden } } });
+  const answers = async () => {
+    const status = data(await server.call('status', {}));
+    return [status.meetings,
+      ...await Promise.all([['get_meeting', { meeting_id: ID.hidden }], ['get_meeting', { meeting_id: ID.hidden, part: 'notes' }], ['get_transcript', { meeting_id: ID.hidden }],
+        ['get_screens', { meeting_id: ID.hidden }], ['list_meetings', {}], ['search', { query: 'HIDDEN', meeting_ids: [ID.hidden, ID.planning] }],
+        ['propose_context', contextArgs({ meeting_id: ID.hidden, client_request_id: 'after' })], ['get_proposal', { proposal_id: earlier }]]
+        .map(async ([name, args]) => { const result = await server.call(name, args); return [name, result.isError, text(result)]; }))];
+  };
+  const before = await answers();
+  fs.mkdirSync(path.join(context.root, 'trash'), { recursive: true });
+  fs.renameSync(path.join(context.root, 'meetings', ID.hidden), path.join(context.root, 'trash', ID.hidden));
+  write(path.join(context.root, 'trash', `${ID.hidden}.json`), { schemaVersion: 1, id: ID.hidden, title: 'HIDDEN-TITLE board', deletedAt: '2026-12-02T00:00:00.000Z' });
+  const after = await answers();
+  assert.deepEqual(after, before);
+  assert.doesNotMatch(JSON.stringify(after), /HIDDEN-|Recently Deleted|No readable/);
+});

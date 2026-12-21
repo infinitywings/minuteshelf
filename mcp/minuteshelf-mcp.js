@@ -289,12 +289,18 @@ function catalog(data, ids = null) {
     try { meeting = loadMeeting(data, id, index); } catch (error) { if (!(error instanceof ToolError)) console.error(`minuteshelf-mcp: ${id}: ${error.message}`); }
     if (meeting) readable.push(meeting); else unreadable.push(id);
   }
+  // A switched-off meeting in Recently Deleted stays listed as off, as it was before it was deleted.
+  const present = new Set(meetingIds(data));
+  for (const entry of data.entries(['trash'])) {
+    const id = entry.name;
+    if (entry.isDirectory() && MEETING_ID.test(id) && !present.has(id) && (!ids || ids.has(id)) && accessOff(data, id, 'trash')) off.push(id);
+  }
   readable.sort((a, b) => b.createdAt.localeCompare(a.createdAt) || a.id.localeCompare(b.id));
   return { index, readable, off: off.sort(), unreadable: unreadable.sort() };
 }
 
 function requireMeeting(data, id) {
-  if (accessOff(data, id)) return { off: true };
+  if (meetingOff(data, id)) return { off: true };
   const meeting = meetingIds(data).includes(id) ? loadMeeting(data, id, projects(data)) : null;
   if (!meeting) throw new ToolError(`No readable MinuteShelf meeting has the ID ${id}. Use list_meetings or search to find meeting IDs.`);
   return { meeting };
