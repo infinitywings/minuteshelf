@@ -271,18 +271,39 @@ const audioStateText = { waiting:'waiting for audio', restarting:'reconnecting',
 // stateSeconds, and one without either keeps the earlier rule, where only
 // waiting is not one.
 const staleMedia = capture => Number(capture?.mediaQueueAgeSeconds) >= 5;
-function audioSourceFault(state) {
-  if (!['waiting','stalled','restarting','unavailable'].includes(state?.state)) return '';
-  const trouble = Number.isFinite(state.troubleSeconds) ? state.troubleSeconds : state.stateSeconds;
+const troubleStates = ['waiting','stalled','restarting','unavailable'];
+// A recorder from before troubleSeconds, still running during an update,
+// reports only stateSeconds, which restarts at each change between trouble
+// states. For it the page adds up, per recording and source, the time of the
+// trouble states it saw, in recorder clock order; delivering audio or the
+// source turned off ends the run, a pause holds it.
+const troubleRuns = new Map();
+function troubleSeconds(manifest, source) {
+  const capture = manifest.capture, state = capture?.audioSources?.[source];
+  if (Number.isFinite(state?.troubleSeconds)) return state.troubleSeconds;
+  const key = `${manifest.id}/${source}`, run = troubleRuns.get(key), clock = capture?.clockPTS?.seconds;
+  if (run && clock < run.clock) return state?.stateSeconds;
+  if (!troubleStates.includes(state?.state) || !Number.isFinite(state.stateSeconds)) {
+    if (state?.state !== 'paused') troubleRuns.delete(key);
+    return state?.stateSeconds;
+  }
+  const earlier = !run ? 0 : run.state === state.state && state.stateSeconds >= run.stateSeconds ? run.earlier : run.earlier + run.stateSeconds;
+  troubleRuns.set(key, { state:state.state, stateSeconds:state.stateSeconds, earlier, clock });
+  return earlier + state.stateSeconds;
+}
+function audioSourceFault(manifest, source) {
+  const state = manifest.capture?.audioSources?.[source], trouble = troubleSeconds(manifest, source);
+  if (!troubleStates.includes(state?.state)) return '';
   if (Number.isFinite(trouble) ? trouble < 10 : state.state === 'waiting') return '';
   if (state.state === 'stalled') return `no audio for ${Math.floor(state.lastWriteAgeSeconds)} s`;
   if (state.state === 'waiting') return `no audio for ${Math.floor(trouble)} s`;
   return audioStateText[state.state];
 }
-function audioMeterText(capture, source, label, enabled) {
+function audioMeterText(manifest, source, label, enabled) {
+  const capture = manifest.capture;
   if (!enabled) return `${label} Off`;
   if (staleMedia(capture)) return `${label} not confirmed`;
-  const state = capture?.audioSources?.[source], fault = audioSourceFault(state);
+  const state = capture?.audioSources?.[source], fault = audioSourceFault(manifest, source);
   if (fault) return `${label} ${fault}`;
   if (state?.state === 'stalled') return `${label} no audio for ${Math.floor(state.lastWriteAgeSeconds)} s`;
   if (state && state.state !== 'live') return `${label} ${audioStateText[state.state] || state.state}`;
@@ -302,7 +323,7 @@ function recordingHealthWarning(manifest) {
   const audio = [['Microphone', 'microphone', manifest.selection?.microphone && capture.micEnabled], ['System audio', 'system', manifest.selection?.systemAudio]].filter(([, , enabled]) => enabled);
   if (capture.videoAvailable === false) issues.push('Picture missing');
   for (const [label, source] of audio) {
-    const fault = audioSourceFault(capture.audioSources?.[source]);
+    const fault = audioSourceFault(manifest, source);
     if (fault) issues.push(`${label}: ${fault}`);
   }
   if (capture.videoAvailable === false && !audio.length) issues.push('No audio source is recording');
@@ -860,8 +881,8 @@ function renderMeeting(value, initial) {
   $('bookmark').disabled = $('bookmark-text').disabled = !active;
   $('clock').textContent = `Duration ${seconds(m.durationSeconds)}`;
   $('size').textContent = `${(m.bytes / 1e9).toFixed(3)} GB${m.durationSeconds > 60 ? ` · ${(m.bytes / 1e9 * 3600 / m.durationSeconds).toFixed(2)} GB/hour` : ''}`;
-  $('level-mic').textContent = active ? audioMeterText(m.capture, 'microphone', 'Microphone', m.capture?.micEnabled) : '';
-  $('level-system').textContent = active ? audioMeterText(m.capture, 'system', 'System audio', m.selection.systemAudio) : '';
+  $('level-mic').textContent = active ? audioMeterText(m, 'microphone', 'Microphone', m.capture?.micEnabled) : '';
+  $('level-system').textContent = active ? audioMeterText(m, 'system', 'System audio', m.selection.systemAudio) : '';
   const last = m.capture?.lastWrittenPTS?.video?.seconds;
   const elapsed = m.capture?.clockPTS?.seconds - last;
   $('write-health').textContent = active && staleMedia(m.capture) ? `No update from the recorder for ${Math.floor(m.capture.mediaQueueAgeSeconds)} s`

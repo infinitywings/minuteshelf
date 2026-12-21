@@ -1749,6 +1749,31 @@ test('a source in trouble for 10 s across state changes stays a failure', () => 
   assert.equal(warn({ system:{ state:'unavailable', stateSeconds:30, troubleSeconds:0 } }), '', 'troubleSeconds decides when the recorder reports it');
 });
 
+// Fable S3-6: a recorder from before troubleSeconds, still running during an
+// update, reports only stateSeconds, which restarts at each change. The page
+// carries the earlier trouble states' time for that recording.
+test('without troubleSeconds, the page keeps a source in trouble a failure across state changes', () => {
+  const ui = harness(), value = liveMeeting(); ui.run('desktopStatus={active:[]};');
+  const poll = (system, clock) => {
+    value.manifest.capture = { ...value.manifest.capture, clockPTS:{ seconds:clock }, audioSources:{ microphone:{ state:'live' }, system } };
+    ui.run('desktopStatus.active=[fixture.manifest]; renderMeeting(fixture, false)');
+    return { line:ui.get('capture-warning').hidden ? '' : ui.get('capture-warning').textContent, snapshot:ui.window.MeetingArchiveDesktop.snapshot().activeRecording.warning };
+  };
+  ui.load(value);
+  assert.deepEqual(poll({ state:'restarting', stateSeconds:119 }, 1119), { line:'System audio: reconnecting', snapshot:'System audio: reconnecting' });
+  for (const [stateSeconds, clock] of [[0, 1120], [3, 1123], [9, 1129]])
+    assert.deepEqual(poll({ state:'unavailable', stateSeconds }, clock), { line:'System audio: unavailable', snapshot:'System audio: unavailable' }, `unavailable for ${stateSeconds} s after reconnecting`);
+  assert.equal(poll({ state:'live' }, 1130).snapshot, '');
+  assert.equal(poll({ state:'unavailable', stateSeconds:8 }, 1138).snapshot, '', 'live audio ends the run');
+  assert.equal(poll({ state:'unavailable', stateSeconds:2 }, 1132).snapshot, '', 'an older status neither ends nor extends the run');
+  assert.equal(poll({ state:'unavailable', stateSeconds:9 }, 1139).snapshot, '');
+  assert.equal(poll({ state:'waiting', stateSeconds:6 }, 1145).snapshot, 'System audio: no audio for 15 s', 'unavailable 9 s, then waiting 6 s');
+  assert.equal(poll({ state:'restarting', stateSeconds:1 }, 1146).snapshot, 'System audio: reconnecting');
+  const other = liveMeeting(); other.manifest.id = 'other';
+  other.manifest.capture.audioSources.system = { state:'unavailable', stateSeconds:3 };
+  assert.equal(recordingHealthOf(other).warning, '', 'another recording starts its own count');
+});
+
 test('time paused by the operator or with the microphone turned off is not missing coverage', () => {
   const pts = seconds => ({ seconds:100 + seconds });
   const paused = harness();
