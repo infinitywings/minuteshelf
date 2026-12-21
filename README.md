@@ -153,6 +153,8 @@ Each meeting's **Files** tab has a switch, **Claude Code and Codex can read this
 
 **Glossary and brief.** A pack lands on the meeting's **Files** tab under **Meeting context**, or, for a meeting not yet recorded, under **Prepared meeting** in the New meeting form, where you attach it when you start recording. You can also type terms there yourself, one per line. The Neural Engine transcriber receives the terms only, never the brief, and uses them on English speech only; the MLX transcriber and a speech-to-text API do not use them. Terms are applied when the meeting is analysed: after changing them, run **Review & analyze** again. How much the glossary improves accuracy is still being measured.
 
+**What a glossary can get wrong.** A term can replace a word or a name that sounds like it. In a test recording with the term SINDy in the glossary, the spoken name Cindy was written as SINDy. Leave out terms that sound like ordinary words or like names that will also be spoken. In the analysis, transcript lines decoded with the glossary carry a **Glossary** mark: check names and terms in them against the audio.
+
 The agents can add a prepared meeting and a context pack, and MinuteShelf checks each one before applying it. They cannot change recordings or save a summary, notes or to-dos back to MinuteShelf. Content from meetings is treated as data, and the skills tell the agent never to send, invite, post or edit anything elsewhere because of it unless you ask in the chat. See [setup steps](docs/INSTALL.md#use-with-claude-code-and-codex).
 
 ## Your archive, on disk

@@ -130,6 +130,14 @@ test('the skills can be followed literally without a failed call', () => {
   assert.match(prep, /number of terms you proposed/, 'the receipt does not count the terms');
 });
 
+test('the docs say what a glossary can get wrong', () => {
+  for (const file of ['../docs/INSTALL.md', '../README.md']) {
+    const paragraph = fs.readFileSync(path.join(import.meta.dirname, file), 'utf8').split('\n').find(line => line.startsWith('**What a glossary can get wrong.**'));
+    assert.ok(paragraph, `${file} has a paragraph on what a glossary can get wrong`);
+    assert.match(paragraph, /Cindy/); assert.match(paragraph, /\*\*Glossary\*\*/);
+  }
+});
+
 // A skill that names a tool or argument the server does not have makes the
 // agent's call fail. Every name a skill writes in code style must be a tool,
 // an argument at any depth or one of its allowed values, and every example

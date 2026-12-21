@@ -90,6 +90,8 @@ The server reads the app's default data folder. To read another folder, add `--e
 
 **Edit the glossary.** A meeting's **Files** tab shows its context under **Meeting context**: who prepared the brief and who last edited the glossary, the brief, the sources and the glossary. Type one term per line, spelled as it should appear in the transcript; add `| 1` to `| 5` to set its importance (5 highest). **Save context** changes the glossary only and keeps the brief. If an agent changed the context after you opened it, MinuteShelf shows what changed and asks before replacing it. **Delete meeting context…** deletes the pack.
 
+**What a glossary can get wrong.** A term can replace a word or a name that sounds like it. In a test recording with the term SINDy in the glossary, the spoken name Cindy was written as SINDy. Leave out terms that sound like ordinary words or like names that will also be spoken. In the analysis, transcript lines decoded with the glossary carry a **Glossary** mark: check names and terms in them against the audio.
+
 **Limits of this version.**
 
 - The agents can add a prepared meeting and a meeting's context pack, nothing else. They cannot save summaries, notes, to-dos or speaker names back to MinuteShelf, and a context pack for a meeting whose access is off is rejected.
