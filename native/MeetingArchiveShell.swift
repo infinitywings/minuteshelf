@@ -857,7 +857,7 @@ private final class ArchiveProjectDisclosure: NSButton { var projectId = "" }
     }
     private func statusLabel(_ status: String) -> String {
         ["starting": "Preparing", "recording": "Recording", "paused": "Paused", "finalizing": "Saving",
-         "recorded": "Saved", "partial": "Partially saved · Gaps detected", "failed": "Recording failed", "unavailable": "Unavailable"][status] ?? status.capitalized
+         "recorded": "Saved", "partial": "Partially saved · Gaps detected", "failed": "Recording failed", "needs-recovery": "Needs recovery", "unavailable": "Unavailable"][status] ?? status.capitalized
     }
     func numberOfRows(in tableView: NSTableView) -> Int { tableView === sidebar ? rows.count : visibleMeetings.count }
     func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
