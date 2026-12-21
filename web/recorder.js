@@ -1328,13 +1328,13 @@ function renderExports(jobs) {
   const latest = userJobs[0];
   const labels = { queued:latest?.pid ? 'Starting export' : 'Waiting for another job to finish', processing:'Exporting', ready:'Saved', failed:'Export failed', interrupted:'Export interrupted. Try again.', cancelled:'Export cancelled' };
   $('export-state').textContent = recordingInProgress() && !userJobs.some(e => ['processing','queued'].includes(e.status)) ? 'Export is available after the active recording is saved.'
-    : latest ? `${labels[latest.status] || latest.status}${latest.status === 'processing' ? ` · ${Math.round((latest.progress || 0) * 100)}%` : ''}${latest.error ? ` · ${latest.error}` : ''}` : 'No export yet';
+    : latest ? `${labels[latest.status] || latest.status}${latest.status === 'processing' ? ` · ${Math.round((latest.progress || 0) * 100)}%` : ''}${latest.error ? ` · ${latest.error}` : ''}${latest.outOfDate ? ' · Out of date: media was recovered after this export. Export again to include it.' : ''}` : 'No export yet';
   const running = userJobs.find(job => ['queued','processing'].includes(job.status));
   $('export-cancel').hidden = !running; $('export-cancel').dataset.job = running?.id || '';
-  const exportedFiles = jobs.flatMap(job => (job.files || []).filter(item => artifactState?.entries.some(e => e.path === item.path)).map(item => [item.path, job.createdAt]));
+  const exportedFiles = jobs.flatMap(job => (job.files || []).filter(item => artifactState?.entries.some(e => e.path === item.path)).map(item => [item.path, job.createdAt, !!job.outOfDate]));
   updateList('export-files', [selected, exportedFiles], root => {
     root.replaceChildren();
-    for (const [file, createdAt] of exportedFiles) root.append(artifactLink(selected, file, `${file.endsWith('.mp4') ? 'Picture and combined audio (MP4)' : 'Combined audio (M4A)'} · ${new Date(createdAt).toLocaleTimeString('en-US')}`));
+    for (const [file, createdAt, outOfDate] of exportedFiles) root.append(artifactLink(selected, file, `${file.endsWith('.mp4') ? 'Picture and combined audio (MP4)' : 'Combined audio (M4A)'} · ${new Date(createdAt).toLocaleTimeString('en-US')}${outOfDate ? ' · out of date' : ''}`));
   }, 'export-media');
 
 }
@@ -1727,8 +1727,10 @@ $('bookmark').onclick = run(async () => {
   await refresh();
 });
 const recoverMedia = body => run(async () => {
-  const result = await post(`/api/meetings/${selected}/recover`, body), failed = result.filter(r => r.status === 'unrecoverable').length;
+  const id = selected, result = await post(`/api/meetings/${id}/recover`, body), failed = result.filter(r => r.status === 'unrecoverable').length;
   showMessage(`Recovered ${countLabel(result.filter(r => r.status === 'recovered').length, 'unfinished segment')}${failed ? `; ${failed} could not be recovered` : ''}. The original files are kept.`, 'info'); await refresh();
+  // Exports made before this Recover are now out of date.
+  if (selected === id && artifactState) await loadArtifacts(id);
 });
 $('recover').onclick = recoverMedia({});
 $('retry-recovery').onclick = recoverMedia({ retryUnrecoverable:true });

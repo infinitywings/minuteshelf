@@ -84,17 +84,18 @@ function workerLive(state) {
   const command = spawnSync('/bin/ps', ['-p', String(state.pid), '-o', 'comm='], { encoding: 'utf8' }).stdout?.trim() || '';
   return /(?:^|\/)archive-export$/.test(command);
 }
-function playbackRevision(archives, manifest) {
+// What a prepared file was made from: the timeline media of these kinds (their files, places and bytes), the meeting's
+// length and origin. Playback preparation is reused, and an export is current, only while it is unchanged.
+function mediaRevision(archives, manifest, kinds = ['video', 'system', 'microphone']) {
   const root = archives.dir(manifest.id);
-  const audio = timelineMedia(manifest).filter(s => ['system', 'microphone'].includes(s.kind));
-  const files = audio.map(s => {
+  const signature = file => { const stat = fs.statSync(file); return [stat.size, stat.mtimeMs]; };
+  const files = timelineMedia(manifest).filter(s => kinds.includes(s.kind)).map(s => {
     const media = relativeFile(root, `${s.recovered ? 'derived/recovery' : 'raw'}/${s.file}`);
-    const index = relativeFile(root, `raw/${s.index}`);
-    const signature = file => { const stat = fs.statSync(file); return [stat.size, stat.mtimeMs]; };
-    return [s.kind, s.file, s.startPTS, s.endPTS, s.frames, s.sampleRate, signature(media), signature(index)];
+    return [s.kind, s.file, s.startPTS, s.endPTS, s.frames, s.sampleRate, signature(media), ...(s.kind === 'video' ? [] : [signature(relativeFile(root, `raw/${s.index}`))])];
   }).sort((a, b) => a[1].localeCompare(b[1]));
   return crypto.createHash('sha256').update(JSON.stringify({ version: 1, duration: manifest.durationSeconds, origin: manifest.timeline?.originPTS, files })).digest('hex');
 }
+const playbackRevision = (archives, manifest) => mediaRevision(archives, manifest, ['system', 'microphone']);
 class MediaExports {
   constructor(archives, artifacts, { binary = path.join(__dirname, '..', '.build', 'archive-export'), spawnWorker = spawn,
     stallMs = STALL_MS, killGraceMs = KILL_GRACE_MS } = {}) {
@@ -104,9 +105,15 @@ class MediaExports {
     // every other. Later requests wait here, in order, instead of failing.
     this.waiting = []; this.running = null; this.retryTimer = null;
   }
+  // An export made before the meeting's media changed (a later Recover) is marked outOfDate, as an old playback
+  // preparation is no longer offered. Exports from before exports recorded their media are not judged.
   jobs(id) {
     this.archives.manifest(id);
-    return this.jobStates(id);
+    const jobs = this.jobStates(id);
+    if (!jobs.some(job => job.mediaRevision)) return jobs;
+    let current = null;
+    try { current = mediaRevision(this.archives, this.archives.refresh(id)); } catch { /* Media unreadable now: not judged. */ }
+    return jobs.map(job => current && job.mediaRevision && job.purpose !== 'playback' && job.mediaRevision !== current ? { ...job, outOfDate: true } : job);
   }
   jobStates(id) {
     // Worker lifecycle is independent of the meeting manifest. A damaged old
@@ -183,7 +190,7 @@ class MediaExports {
     atomicWrite(path.join(directory, 'export-plan.json'), JSON.stringify(plan, null, 2));
     const stateFile = path.join(directory, 'export-status.json'), createdAt = new Date().toISOString();
     const state = { id: jobId, meetingId: id, createdAt, status: 'queued', progress: 0, files: [],
-      ...(options.purpose === 'playback' ? { purpose: 'playback', inputRevision: options.inputRevision } : {}) };
+      ...(options.purpose === 'playback' ? { purpose: 'playback', inputRevision: options.inputRevision } : { mediaRevision: mediaRevision(this.archives, this.archives.refresh(id)) }) };
     atomicWrite(stateFile, JSON.stringify(state, null, 2));
     this.waiting.push({ meetingId: id, jobId });
     this.pump();

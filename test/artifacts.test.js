@@ -51,6 +51,17 @@ test('playback prepares one audio-only cache from every source and reuses a comp
   fs.appendFileSync(path.join(f.archives.raw(f.m.id),'system-000001.pts.jsonl'),'\n');
   assert.equal(f.exports.playback(f.m.id).status,'missing','Changed source index invalidates the old mix');
 });
+test('an export made before a later Recover added media is marked out of date', t=>{
+  const f=playbackFixture(t);
+  const job=f.exports.start(f.m.id,{}), dir=path.join(f.archives.dir(f.m.id),'exports',job.id);
+  const state=JSON.parse(fs.readFileSync(path.join(dir,'export-status.json')));state.status='ready';fs.writeFileSync(path.join(dir,'export-status.json'),JSON.stringify(state));
+  assert.equal(f.exports.jobs(f.m.id)[0].outOfDate,undefined,'current while the media is unchanged');
+  // Recover added picture the export did not include.
+  fs.mkdirSync(path.join(f.archives.dir(f.m.id),'derived','recovery'),{recursive:true});
+  fs.writeFileSync(path.join(f.archives.dir(f.m.id),'derived','recovery','video-000001-recovered.mp4'),'recovered picture');
+  f.m.recovered=[{kind:'video',file:'video-000001-recovered.mp4',recovered:true,status:'recovered',startPTS:{seconds:0},endPTS:{seconds:10}}];
+  assert.equal(f.exports.jobs(f.m.id)[0].outOfDate,true);
+});
 test('playback never adopts an arbitrary export and never renders during active recording',t=>{
   const f=playbackFixture(t),id=crypto.randomUUID(),dir=path.join(f.archives.dir(f.m.id),'exports',id);fs.mkdirSync(dir,{recursive:true});
   fs.writeFileSync(path.join(dir,'recording.m4a'),'single-source legacy export');

@@ -1048,6 +1048,14 @@ function savedMeeting({ duration = 4546, video = [[0, 267]], microphone = [[0, 4
   return value;
 }
 
+test('an export made before media was recovered says it is out of date', () => {
+  const ui = harness(); ui.load(meeting('saved'));
+  const job = { id:'job-1', status:'ready', createdAt:'2026-10-04T12:00:00Z', outOfDate:true, files:[{ path:'exports/job-1/recording.mp4' }] };
+  ui.run(`artifactState = { entries:[{ path:'exports/job-1/recording.mp4' }], exports:[] }; renderExports(${JSON.stringify([job])})`);
+  assert.equal(ui.get('export-state').textContent, 'Saved · Out of date: media was recovered after this export. Export again to include it.');
+  assert.match(ui.get('export-files').textContent, /Picture and combined audio \(MP4\) · .* · out of date/);
+});
+
 test('a saved meeting summarizes picture and audio coverage and names low coverage instead of a generic banner', () => {
   const ui = harness(); ui.load(savedMeeting({ video:[[0, 200], [150, 267]] }));
   assert.equal(ui.get('coverage').hidden, false);
