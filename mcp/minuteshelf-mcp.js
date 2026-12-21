@@ -417,7 +417,9 @@ function propose(context, kind, clientRequestId, payload) {
   }
   const status = existing ? existing.status : 'pending', base = { proposalId: id, status, ...(existing ? { repeated: true } : {}),
     ...(kind === 'upcoming-meeting' ? { upcomingId: upcomingIdFor(id) } : {}) };
-  // A retry of a processed proposal answers with its outcome, as get_proposal would.
+  // A retry of a processed proposal answers with its outcome, as get_proposal would, including when its meeting is off.
+  const off = existing && proposalOff(data, id, existing.proposal);
+  if (off) return off;
   if (status !== 'pending') {
     const { reasons, result } = outcome(existing.proposal.receipt);
     return { ...base, reasons, result, message: status === 'applied'
@@ -496,6 +498,14 @@ function dataResult(value, sources) {
 const plainResult = value => ({ content: [{ type: 'text', text: JSON.stringify(value) }] });
 const offResult = id => plainResult({ meetingId: id, agentAccess: 'off', message: 'The operator switched off agent access for this meeting in MinuteShelf. Nothing else about it is available.' });
 // The meeting a context proposal is for: in a waiting proposal, its payload; in a receipt, its target or result.
+// A proposal for a meeting (in meetings/ or Recently Deleted) whose agent access is off: its status, outcome or reasons
+// could tell what the operator did with the meeting, so only this is said. get_proposal and a retried propose share it.
+// An upcoming meeting's proposals are not traced to the meeting recorded from it: that link would itself name the meeting.
+function proposalOff(data, proposalId, proposal) {
+  const meetingId = proposalMeeting(proposal);
+  return meetingOff(data, meetingId) ? { proposalId, kind: str(proposal.kind, 40), meetingId, agentAccess: 'off',
+    message: 'The operator switched off agent access for this meeting in MinuteShelf. Nothing else about it, or about this proposal, is available.' } : null;
+}
 const proposalMeeting = proposal => [proposal.payload?.target?.meetingId, proposal.target?.meetingId, proposal.receipt?.result?.meetingId].find(id => typeof id === 'string') || null;
 
 function decodeCursor(cursor) {
@@ -801,10 +811,8 @@ const TOOLS = [
     run(args, { data }) {
       const state = proposalState(data, args.proposal_id);
       if (!state) throw new ToolError(`No proposal has the ID ${args.proposal_id}. Receipts are kept for 30 days, at most the newest 2000.`);
-      const { proposal, status } = state, receipt = proposal.receipt || {}, meetingId = proposalMeeting(proposal);
-      // Its outcome or reasons could tell what the operator did with the meeting.
-      if (meetingOff(data, meetingId)) return plainResult({ proposalId: args.proposal_id, kind: str(proposal.kind, 40), meetingId, agentAccess: 'off',
-        message: 'The operator switched off agent access for this meeting in MinuteShelf. Nothing else about it, or about this proposal, is available.' });
+      const { proposal, status } = state, receipt = proposal.receipt || {};
+      const off = proposalOff(data, args.proposal_id, proposal); if (off) return plainResult(off);
       return plainResult({ proposalId: args.proposal_id, kind: str(proposal.kind, 40), status, createdAt: str(proposal.createdAt, 40),
         ...(status === 'pending' ? { appRunning: appRunning(data), proposalsWait: recordingActive(data), message: `MinuteShelf has not processed this proposal yet. ${whenApplied(data)}` }
           : { ...outcome(receipt), processedAt: str(receipt.processedAt, 40) }) });

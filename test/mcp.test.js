@@ -1042,3 +1042,23 @@ test('retrying a rejected proposal says it was rejected and why', async t => {
   assert.doesNotMatch(again.message, /already queued|validates and applies/);
   assert.deepEqual(pendingFiles(context.root), [], 'nothing is queued again');
 });
+
+test('retrying a processed proposal for a meeting whose agent access is now off answers as get_proposal does', async t => {
+  const context = fixture(t), server = start(t, context.link), inbox = path.join(context.root, 'agent-inbox');
+  await server.request('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'claude-code', version: '2.1.296' } });
+  const first = data(await server.call('propose_context', contextArgs()));
+  const pendingFile = path.join(inbox, 'pending', `${first.proposalId}.json`), { payload, ...envelope } = JSON.parse(fs.readFileSync(pendingFile, 'utf8'));
+  write(path.join(inbox, 'done', `${first.proposalId}.json`), { ...envelope, target: payload.target, payloadDigest: crypto.createHash('sha256').update(JSON.stringify(payload)).digest('hex'),
+    receipt: { status: 'rejected', reasons: ['HIDDEN-REASON'], processedAt: '2026-12-01T00:00:01.000Z', result: { meetingId: ID.planning } } });
+  fs.rmSync(pendingFile);
+  write(path.join(context.root, 'meetings', ID.planning, 'agent-access.json'), { schemaVersion: 1, read: false });
+  const viaProposal = data(await server.call('get_proposal', { proposal_id: first.proposalId }));
+  assert.equal(viaProposal.agentAccess, 'off');
+  for (const where of ['meetings', 'trash']) {
+    if (where === 'trash') { fs.mkdirSync(path.join(context.root, 'trash'), { recursive: true }); fs.renameSync(path.join(context.root, 'meetings', ID.planning), path.join(context.root, 'trash', ID.planning)); }
+    const retry = await server.call('propose_context', contextArgs());
+    assert.equal(data(retry).agentAccess, 'off', where);
+    assert.doesNotMatch(text(retry), /HIDDEN|rejected|reasons|"status"/, where);
+    assert.deepEqual(data(await server.call('get_proposal', { proposal_id: first.proposalId })), viaProposal, where);
+  }
+});
