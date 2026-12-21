@@ -174,13 +174,16 @@ class SessionManager {
     }
     return this.store.refresh(id); // honest finalizing state, never AI work
   }
-  async recover(id) {
+  // Cumulative: recovered media is only ever added. A tail that failed moves to manifest.unrecoverable and is tried
+  // again only with retryUnrecoverable. Returns this attempt's results. Originals are never changed.
+  async recover(id, { retryUnrecoverable = false } = {}) {
     const manifest = this.store.refresh(id);
     if (isLive(this.store.status(id))) throw new Error('Stop recording before recovering media.');
     const directory = path.join(this.store.dir(id), 'derived', 'recovery');
     fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
     const results = [];
-    for (const file of manifest.interruptedTail) {
+    const retry = retryUnrecoverable === true ? (manifest.unrecoverable || []).map(u => u.file) : [];
+    for (const file of [...manifest.interruptedTail, ...retry]) {
       const source = path.join(this.store.raw(id), file);
       const base = file.replace('.partial', '').replace(/\.(wav|mp4)$/, '');
       const meta = readJSON(path.join(this.store.raw(id), base + '.json'), {});
@@ -203,8 +206,13 @@ class SessionManager {
         }
       } catch (error) { results.push({ file, status: 'unrecoverable', error: error.message }); }
     }
-    manifest.recovered = results.filter(r => r.recovered);
-    manifest.recoveryResults = results; this.store.save(manifest);
+    // Merge into the manifest as it is now, so a concurrent Recover's results are kept too.
+    const current = this.store.manifest(id), kept = current.recovered || [], tried = new Set(results.map(r => r.file));
+    current.recovered = [...kept, ...results.filter(r => r.recovered && !kept.some(k => k.file === r.file))];
+    const recovered = new Set(current.recovered.map(r => r.file.replace('-recovered', '.partial')));
+    current.unrecoverable = [...(current.unrecoverable || []).filter(u => !tried.has(u.file)),
+      ...results.filter(r => !r.recovered).map(r => ({ file: r.file, reason: r.error }))].filter(u => !recovered.has(u.file));
+    current.recoveryResults = results; this.store.save(current);
     return results;
   }
 }

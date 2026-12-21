@@ -300,6 +300,60 @@ test('after a successful Recover the recovered files leave interruptedTail and t
   assert.equal(after.capture.state,'partial');
   assert.equal(after.capture.endedBy,'recorder');
 });
+// The killed recorder also left an unfinished MP4. The recorder binary does not exist, so inspecting it fails.
+function mixedTails(t) {
+  const fx=killedRecorder(t), raw=fx.store.raw(fx.manifest.id);
+  fs.writeFileSync(path.join(raw,'video-000001.partial.mp4'),'unreadable');
+  atomicWrite(path.join(raw,'video-000001.json'),JSON.stringify({kind:'video',file:'video-000001.mp4',status:'recording',startPTS:{seconds:100}}));
+  return { ...fx, sessions:new SessionManager(fx.store,defaults,'/does/not/exist') };
+}
+test('Recover is cumulative: repeating it keeps what was recovered and does not retry a failed tail unless asked', async t => {
+  const {store,manifest:m,sessions}=mixedTails(t), raw=store.raw(m.id);
+  store.refresh(m.id);
+  assert.deepEqual((await sessions.recover(m.id)).map(r=>[r.file,r.status]),[['microphone-000001-recovered.wav','recovered'],['video-000001.partial.mp4','unrecoverable']]);
+  for (const attempt of ['second','third']) {
+    await sessions.recover(m.id);
+    const after=store.refresh(m.id);
+    assert.deepEqual(after.recovered.map(r=>r.file),['microphone-000001-recovered.wav'],`${attempt} Recover keeps the recovered microphone`);
+    assert.deepEqual(after.unrecoverable.map(u=>u.file),['video-000001.partial.mp4'],`${attempt} Recover leaves the failed video listed once`);
+    assert.deepEqual(after.interruptedTail,[],'nothing is left to recover without asking again');
+    assert.equal(after.status,'partial');
+    assert.equal(after.capture.state,'partial','the capture shows the meeting status, not needs-recovery');
+  }
+  assert.match(store.refresh(m.id).unrecoverable[0].reason,/native helper/);
+  assert.ok(fs.existsSync(path.join(raw,'video-000001.partial.mp4'))&&fs.existsSync(path.join(raw,'microphone-000001.partial.wav')),'originals are kept');
+});
+test('Recover retries an unrecoverable tail only when asked, and moves it to recovered when it succeeds', async t => {
+  const {store,manifest:m,sessions}=mixedTails(t);
+  store.refresh(m.id); await sessions.recover(m.id);
+  let inspected=0; sessions.native=async args=>{ inspected++; assert.equal(args[0],'inspect'); return {playable:true,durationSeconds:4}; };
+  assert.deepEqual(await sessions.recover(m.id),[],'a plain Recover does not touch the failed tail');
+  assert.equal(inspected,0);
+  assert.deepEqual((await sessions.recover(m.id,{retryUnrecoverable:true})).map(r=>[r.file,r.status]),[['video-000001-recovered.mp4','recovered']]);
+  const after=store.refresh(m.id);
+  assert.deepEqual(after.recovered.map(r=>r.file).sort(),['microphone-000001-recovered.wav','video-000001-recovered.mp4']);
+  assert.deepEqual(after.unrecoverable,[]);
+  assert.deepEqual(after.interruptedTail,[]);
+});
+test('a second Recover after every tail was recovered changes nothing', async t => {
+  const {store,manifest:m}=killedRecorder(t), sessions=new SessionManager(store,defaults,'/does/not/exist');
+  store.refresh(m.id); await sessions.recover(m.id);
+  const first=store.refresh(m.id);
+  assert.deepEqual(await sessions.recover(m.id),[]);
+  const second=store.refresh(m.id);
+  assert.deepEqual(second.recovered,first.recovered);
+  assert.equal(second.status,'partial','not back to failed');
+  assert.deepEqual(second.interruptedTail,[]);
+});
+test('the recover route passes retryUnrecoverable', async t => {
+  const {root,store,manifest:m}=killedRecorder(t), seen=[];
+  const sessions={recover:async(id,options)=>{ seen.push([id,options]); return []; }};
+  const runtime=createRecorderServer({dataDir:root,config:defaults,store,sessions,token:'token'});
+  await new Promise(resolve=>runtime.server.listen(0,'127.0.0.1',resolve)); t.after(()=>new Promise(resolve=>runtime.server.close(resolve)));
+  const response=await request(runtime.server.address().port,`/api/meetings/${m.id}/recover`,{method:'POST',headers:{Authorization:'Bearer token'},body:{retryUnrecoverable:true}});
+  assert.equal(response.status,200,response.body.toString());
+  assert.deepEqual(seen,[[m.id,{retryUnrecoverable:true}]]);
+});
 test('a recorder that exits during startup fails the start at once with what it said, and frees the start lock', async t => {
   const {root,store,manifest:old}=fixture(t); old.status='failed'; store.save(old);
   for (const [script,expected] of [
