@@ -485,3 +485,34 @@ test('the meeting timeline merges overlapping spans of one source before they co
   assert.equal(after.durationSeconds, 3);
   assert.deepEqual(after.recordedSpans, { system: [[0, 3]] }, 'three seconds, not four');
 });
+test('an unfinished file that holds no media is not a tail: Recover is not offered and it is never listed as unrecoverable', async t => {
+  const { store, manifest: m, sessions } = crashedTwoSources(t), raw = store.raw(m.id);
+  fs.writeFileSync(path.join(raw, 'system-000002.partial.wav'), wavBytes(0)); // A header and no samples.
+  fs.writeFileSync(path.join(raw, 'video-000002.partial.mp4'), ''); // No bytes.
+  // A header and no fragments: the boxes a writer puts first.
+  const box = (type, payload = Buffer.alloc(0)) => { const head = Buffer.alloc(8); head.writeUInt32BE(8 + payload.length); head.write(type, 4); return Buffer.concat([head, payload]); };
+  fs.writeFileSync(path.join(raw, 'video-000003.partial.mp4'), Buffer.concat([box('ftyp', Buffer.from('isom0000')), box('moov', Buffer.alloc(32))]));
+  const before = store.refresh(m.id);
+  assert.deepEqual(before.interruptedTail, ['microphone-000001.partial.wav', 'system-000001.partial.wav']);
+  await sessions.recover(m.id);
+  await sessions.recover(m.id, { retryUnrecoverable: true });
+  const after = store.refresh(m.id);
+  assert.deepEqual(after.unrecoverable, [], 'no retry is offered for a file with nothing in it');
+  assert.equal(after.status, 'partial');
+  // An earlier version listed them: they are no longer shown.
+  const saved = store.manifest(m.id); saved.unrecoverable = [{ file: 'system-000002.partial.wav', reason: 'No complete audio samples to recover' }]; store.save(saved);
+  assert.deepEqual(store.refresh(m.id).unrecoverable, []);
+});
+test('an unfinished file that cannot be recovered says why in a plain sentence', async t => {
+  const { store, manifest: m, sessions } = crashedTwoSources(t), raw = store.raw(m.id);
+  fs.writeFileSync(path.join(raw, 'microphone-000001.partial.wav'), Buffer.from('this is not a WAV recording at all, only some bytes'));
+  fs.writeFileSync(path.join(raw, 'video-000001.partial.mp4'), 'unreadable media bytes');
+  atomicWrite(path.join(raw, 'video-000001.json'), JSON.stringify({ kind: 'video', file: 'video-000001.mp4', status: 'recording', startPTS: { seconds: 100 } }));
+  sessions.binary = process.execPath; // Present: the helper runs and says something only a developer reads.
+  sessions.native = async () => { throw new Error('Cannot Open'); };
+  store.refresh(m.id);
+  const reasons = Object.fromEntries((await sessions.recover(m.id)).filter(r => r.status === 'unrecoverable').map(r => [r.file, r.error]));
+  assert.equal(reasons['microphone-000001.partial.wav'], 'The file is not a WAV recording that MinuteShelf can read.');
+  assert.equal(reasons['video-000001.partial.mp4'], 'MinuteShelf could not read any picture from this unfinished video file.');
+  assert.deepEqual(store.refresh(m.id).unrecoverable.map(u => u.reason), Object.values(reasons));
+});

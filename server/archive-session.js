@@ -209,8 +209,11 @@ class SessionManager {
           results.push({ ...meta, ...recovered, file: outputName, recovered: true, status: 'recovered',
             index, endPTS: last && meta.sampleRate ? { seconds: last.pts.seconds + last.frames / meta.sampleRate } : null });
         } else {
-          const check = await this.native(['inspect', '--file', source]);
-          if (!check.playable || !check.durationSeconds) throw new Error('The unfinished MP4 contains no playable fragments. The original is preserved for recovery.');
+          // What the helper says about an unreadable file ("Cannot Open") is for developers, not the operator.
+          const unreadable = 'MinuteShelf could not read any picture from this unfinished video file.';
+          let check;
+          try { check = await this.native(['inspect', '--file', source]); } catch (error) { if (!fs.existsSync(this.binary)) throw error; throw new Error(unreadable); }
+          if (!check.playable || !check.durationSeconds) throw new Error(unreadable);
           fs.copyFileSync(source, output);
           results.push({ ...meta, file: outputName, kind: 'video', bytes: fs.statSync(output).size,
             recovered: true, status: 'recovered', endPTS: { seconds: meta.startPTS.seconds + check.durationSeconds } });

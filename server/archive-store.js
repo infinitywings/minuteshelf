@@ -155,9 +155,12 @@ class ArchiveStore {
     if (Array.isArray(manifest.recovered)) manifest.recovered = manifest.recovered.map(r => ({ ...r, ...this.recordedSpans(r, raw, stats, cached, sidecars) }));
     manifest.timeline = effectiveTimeline(manifest.timeline, manifest.segments, events);
     // A tail that Recover turned into a derived copy, or tried and could not recover, is no longer waiting for Recover.
+    // An unfinished file with nothing in it is neither: an earlier version listed such files as unrecoverable.
+    const empty = f => /\.partial\.(mp4|wav)$/.test(f) && stats.get(f)?.isFile() && !holdsMedia(path.join(raw, f), stats.get(f).size);
+    if (Array.isArray(manifest.unrecoverable)) manifest.unrecoverable = manifest.unrecoverable.filter(item => !empty(item?.file));
     const recovered = new Set((Array.isArray(manifest.recovered) ? manifest.recovered : []).map(item => item?.file).filter(Boolean));
     const unrecoverable = new Set((Array.isArray(manifest.unrecoverable) ? manifest.unrecoverable : []).map(item => item?.file).filter(Boolean));
-    manifest.interruptedTail = live ? [] : files.filter(f => /\.partial\.(mp4|wav)$/.test(f) && !recovered.has(f.replace('.partial', '-recovered')) && !unrecoverable.has(f));
+    manifest.interruptedTail = live ? [] : files.filter(f => /\.partial\.(mp4|wav)$/.test(f) && !recovered.has(f.replace('.partial', '-recovered')) && !unrecoverable.has(f) && !empty(f));
     manifest.gaps = events.filter(e => ['gap', 'gap-end', 'error', 'warning', 'pause', 'resume', 'mic'].includes(e.event)
       || (e.event === 'frame-state' && !e.usable));
     manifest.bookmarks = events.filter(e => e.event === 'bookmark');
@@ -242,24 +245,50 @@ class ArchiveStore {
   }
 }
 
-// Restore an interrupted WAV into a DERIVED copy. Original bytes are retained.
-// AVAudioFile may write RIFF/WAVE with JUNK/fmt chunks before data.
-function recoverWav(input, output) {
-  const bytes = fs.readFileSync(input);
-  if (bytes.length < 44 || bytes.toString('ascii', 0, 4) !== 'RIFF' || bytes.toString('ascii', 8, 12) !== 'WAVE') throw new Error('Unsupported WAV container');
-  let offset = 12, blockAlign = 0, dataOffset = 0, dataSizeOffset = 0;
+// Where a WAV's samples start and how many bytes one frame takes, from its first bytes. AVAudioFile may write RIFF/WAVE
+// with JUNK/fmt chunks before data. Errors are sentences for the operator: they are shown as the reason a tail failed.
+function wavLayout(bytes) {
+  if (bytes.length < 12 || bytes.toString('ascii', 0, 4) !== 'RIFF' || bytes.toString('ascii', 8, 12) !== 'WAVE') throw new Error('The file is not a WAV recording that MinuteShelf can read.');
+  let offset = 12, blockAlign = 0;
   while (offset + 8 <= bytes.length) {
     const kind = bytes.toString('ascii', offset, offset + 4), size = bytes.readUInt32LE(offset + 4);
     if (kind === 'fmt ' && size >= 16 && offset + 8 + size <= bytes.length) blockAlign = bytes.readUInt16LE(offset + 20);
-    if (kind === 'data') { dataOffset = offset + 8; dataSizeOffset = offset + 4; break; }
+    if (kind === 'data' && blockAlign) return { blockAlign, dataOffset: offset + 8, dataSizeOffset: offset + 4 };
     offset += 8 + size + (size % 2);
   }
-  if (!blockAlign || !dataOffset) throw new Error('WAV format/data chunk missing');
+  throw new Error('The file has no audio format or no audio data, so there is nothing to recover from it.');
+}
+// Whether an unfinished file holds any media. A recorder killed as it opened a segment leaves no bytes, or a header
+// with no samples or fragments: there is nothing to recover, so it is not a tail. A file that cannot be read here is
+// left to Recover, which says why it fails.
+function holdsMedia(file, size) {
+  if (!size) return false;
+  const descriptor = fs.openSync(file, 'r');
+  try {
+    const read = (position, length) => { const buffer = Buffer.alloc(length); return buffer.subarray(0, fs.readSync(descriptor, buffer, 0, length, position)); };
+    if (file.endsWith('.wav')) {
+      try { const layout = wavLayout(read(0, Math.min(size, 65536))); return size - layout.dataOffset >= layout.blockAlign; } catch { return true; }
+    }
+    // An MP4 holds media once a box of samples (mdat) has bytes in it.
+    if (size < 8) return true;
+    for (let offset = 0; offset + 8 <= size;) {
+      const head = read(offset, 16), declared = head.readUInt32BE(0), type = head.toString('latin1', 4, 8);
+      const header = declared === 1 ? 16 : 8, length = declared === 0 ? size - offset : declared === 1 ? Number(head.readBigUInt64BE(8)) : declared;
+      if ((offset === 0 && type !== 'ftyp') || !/^[\x20-\x7e]{4}$/.test(type) || length < header) return true;
+      if (type === 'mdat') return Math.min(size, offset + length) > offset + header;
+      offset += length;
+    }
+    return false;
+  } finally { fs.closeSync(descriptor); }
+}
+// Restore an interrupted WAV into a DERIVED copy. Original bytes are retained.
+function recoverWav(input, output) {
+  const bytes = fs.readFileSync(input), { blockAlign, dataOffset, dataSizeOffset } = wavLayout(bytes);
   const completeBytes = Math.floor((bytes.length - dataOffset) / blockAlign) * blockAlign;
-  if (!completeBytes) throw new Error('No complete audio samples to recover');
+  if (!completeBytes) throw new Error('The file holds no complete audio samples.');
   const result = Buffer.from(bytes.subarray(0, dataOffset + completeBytes));
   result.writeUInt32LE(result.length - 8, 4); result.writeUInt32LE(completeBytes, dataSizeOffset);
   atomicWrite(output, result);
   return { frames: completeBytes / blockAlign, truncatedBytes: bytes.length - result.length, bytes: result.length };
 }
-module.exports = { audioSpans, indexRecords, JITTER_SECONDS, ArchiveStore, atomicWrite, readJSON, jsonLines, isLive, recoverWav };
+module.exports = { audioSpans, indexRecords, holdsMedia, JITTER_SECONDS, ArchiveStore, atomicWrite, readJSON, jsonLines, isLive, recoverWav };
