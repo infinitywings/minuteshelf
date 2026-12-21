@@ -151,7 +151,7 @@ try {
 
     // The audio stream cannot be restored: video continues, and status stops
     // claiming that audio is live.
-    const lost = await fixture('audio-stream-lost', 11);
+    const lost = await fixture('audio-stream-lost', 15);
     assert.deepEqual(lost.errors, []);
     assert.equal(lost.exitCode, 0);
     assert.equal(lost.final.state, 'recorded');
@@ -170,6 +170,26 @@ try {
       }
       assert.equal(last.audioSources[source].state, 'unavailable', `${source}: reported unavailable after bounded restarts`);
       assert(last.audioSources[source].lastWriteAgeSeconds > 5, `${source}: the age of the last written buffer keeps growing`);
+      // troubleSeconds counts the whole loss: restarting then unavailable is
+      // one loss, so it never restarts at a state change and keeps pace with
+      // the age of the last written buffer.
+      const recording = lost.statuses.filter(status => status.state === 'recording' && status.audioSources?.[source]);
+      assert(recording.every(status => Number.isFinite(status.audioSources[source].troubleSeconds)), `${source}: every status reports troubleSeconds`);
+      assert(recording.filter(status => status.audioSources[source].state === 'live').every(status => status.audioSources[source].troubleSeconds === 0),
+        `${source}: a live source has no trouble`);
+      const trouble = recording.filter(status => status.audioSources[source].state !== 'live' && status.audioSources[source].lastWriteAgeSeconds !== undefined);
+      for (let i = 1; i < trouble.length; i++) {
+        const [a, b] = [trouble[i - 1].audioSources[source], trouble[i].audioSources[source]];
+        assert(b.troubleSeconds >= a.troubleSeconds, `${source}: troubleSeconds does not restart at ${a.state} -> ${b.state} (${a.troubleSeconds} -> ${b.troubleSeconds})`);
+      }
+      for (const status of trouble) {
+        const { troubleSeconds, lastWriteAgeSeconds } = status.audioSources[source];
+        assert(troubleSeconds <= lastWriteAgeSeconds + 0.5 && troubleSeconds >= lastWriteAgeSeconds - 1.6,
+          `${source}: troubleSeconds ${troubleSeconds} follows the last write age ${lastWriteAgeSeconds}`);
+      }
+      const due = trouble.find(status => status.audioSources[source].lastWriteAgeSeconds >= 11.7);
+      assert(due, `${source}: the loss lasted long enough to be announced`);
+      assert(due.audioSources[source].troubleSeconds >= 10, `${source}: the 10 s rule is met on time (${due.audioSources[source].troubleSeconds})`);
     }
     report.checks.audioLivenessIsReported = { passed: true,
       restartAttempts: lost.events.filter(event => event.event === 'stream-restart' && event.source === 'audio').length };
@@ -220,6 +240,10 @@ try {
     assert(mic > beforePause.audioSources.microphone.stateSeconds + 4, `the count continues after Resume (${mic})`);
     assert(mic >= 9 && mic < last.wall - 2, `paused time is excluded from stateSeconds (${mic} s waiting at ${last.wall} s)`);
     assert(last.audioSources.system.stateSeconds < last.wall - 2, 'system audio reports its live time without the pause');
+    // One continuous waiting spell: trouble is the same span, also without the pause.
+    assert(Math.abs(last.audioSources.microphone.troubleSeconds - mic) < 0.01, `troubleSeconds excludes the pause (${last.audioSources.microphone.troubleSeconds})`);
+    assert(paused.every(status => status.audioSources.microphone.troubleSeconds === 0),
+      'a paused source is not in trouble');
     report.checks.waitingStateSeconds = { passed: true, microphoneStateSeconds: mic, wallSeconds: last.wall };
   }
   if (!only || only === 'ending') {

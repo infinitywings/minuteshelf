@@ -65,7 +65,7 @@ protocol RecordingNotifier: AnyObject {
     // threshold means the source is recording nothing.
     static let audioTrouble: Set<String> = ["stalled", "restarting", "unavailable", "waiting"]
     private static let sourceNames = ["microphone": "Microphone", "system": "System audio"]
-    private struct Watch { var reported = false; var lastLossNotice: Date?; var troubleSince: Date? }
+    private struct Watch { var reported = false; var lastLossNotice: Date? }
     private let notifier: RecordingNotifier
     // Recording ID, then "picture", "microphone" or "system".
     private var watches: [String: [String: Watch]] = [:]
@@ -99,11 +99,7 @@ protocol RecordingNotifier: AnyObject {
             var parts = watches[id] ?? [:]
             defer { watches[id] = parts }
             if ["recording", "paused"].contains(recording["status"] as? String) { ongoing.insert(id) }
-            // Time spent paused or preparing is not time without sound.
-            guard recording["status"] as? String == "recording" else {
-                for key in parts.keys { parts[key]?.troubleSince = nil }
-                continue
-            }
+            guard recording["status"] as? String == "recording" else { continue }
             let capture = recording["capture"] as? [String: Any] ?? [:]
             let title = recording["title"] as? String ?? "Meeting"
             // The heartbeat runs apart from the media queue. When that queue
@@ -118,10 +114,7 @@ protocol RecordingNotifier: AnyObject {
                 notifier.post(identifier: "unconfirmed-" + id, title: "Recording confirmed again",
                     body: "MinuteShelf's recorder is reporting on “\(title)” again.")
             }
-            guard snapshotAge < Self.staleSnapshot else {
-                for key in parts.keys where key != "recorder" { parts[key]?.troubleSince = nil }
-                continue
-            }
+            guard snapshotAge < Self.staleSnapshot else { continue }
             let missing = (capture["pictureMissingSeconds"] as? NSNumber)?.doubleValue
             let entries = (capture["audioSources"] as? [String: Any] ?? [:]).compactMapValues { $0 as? [String: Any] }
             let sources = entries.compactMapValues { $0["state"] as? String }
@@ -138,13 +131,15 @@ protocol RecordingNotifier: AnyObject {
                 guard let name = Self.sourceNames[source] else { continue }
                 let identifier = (source == "system" ? "system-audio-" : "microphone-") + id
                 var watch = parts[source] ?? Watch()
-                watch.troubleSince = Self.audioTrouble.contains(state) ? (watch.troubleSince ?? now) : nil
                 // Turning the microphone off is the user's choice, not a return.
                 if state == "off" { watch.reported = false }
-                // The recorder's stateSeconds covers time before this app saw the
-                // state; the local start covers a change between trouble states.
-                let recorded = Self.audioTrouble.contains(state) ? (entries[source]?["stateSeconds"] as? NSNumber)?.doubleValue ?? 0 : 0
-                let lost = max(recorded, watch.troubleSince.map { now.timeIntervalSince($0) } ?? 0) >= Self.lossThreshold
+                // One rule everywhere: the recorder's count of recording time the
+                // source has been continuously not delivering. stateSeconds only
+                // for a recorder that does not report it.
+                let entry = entries[source] ?? [:]
+                let trouble = Self.audioTrouble.contains(state)
+                    ? ((entry["troubleSeconds"] ?? entry["stateSeconds"]) as? NSNumber)?.doubleValue ?? 0 : 0
+                let lost = trouble >= Self.lossThreshold
                 update(&watch, lost: lost, returned: state == "live", now: now) {
                     notifier.post(identifier: identifier, title: "\(name) is not being recorded",
                         body: "MinuteShelf is not receiving \(name.lowercased()) sound for “\(title)”. " + others(than: source))
