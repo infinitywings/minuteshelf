@@ -193,7 +193,9 @@
   }
   function renderReview(preview, retryRunId, pasted) {
     const uploads = preview.uploads.length ? preview.uploads.map(upload => uploadText(upload, preview)).join('\n\n') : 'All selected analysis providers run locally. No meeting content will be sent to a cloud model.';
-    $('analysis-review-details').textContent = `${uploads}\n\nDuration: ${seconds(preview.durationSeconds)}\nAudio: ${preview.audioSources.map(source => nameOf('audioSource', source)).join(', ') || 'None'}\nSelected images: at most ${preview.maxSelectedImages}\nMeeting brief and documents: ${preview.includeContext ? 'included' : 'excluded'}\n\n${pasted ? `Pasted transcript: ${pasted.count}\n` : ''}${preview.limitations.join('\n')}`;
+    // A context pack the app cannot read is named here, with what that means for this run.
+    const pack = preview.contextPack?.error ? `Meeting context cannot be used: ${preview.contextPack.error}${preview.contextPack.effect ? ` ${preview.contextPack.effect}` : ''}\n\n` : '';
+    $('analysis-review-details').textContent = `${pack}${uploads}\n\nDuration: ${seconds(preview.durationSeconds)}\nAudio: ${preview.audioSources.map(source => nameOf('audioSource', source)).join(', ') || 'None'}\nSelected images: at most ${preview.maxSelectedImages}\nMeeting brief and documents: ${preview.includeContext ? 'included' : 'excluded'}\n\n${pasted ? `Pasted transcript: ${pasted.count}\n` : ''}${preview.limitations.join('\n')}`;
     $('analysis-review-confirm').disabled = false; $('analysis-review-cancel').disabled = false;
     $('analysis-review-confirm').textContent = retryRunId ? 'Retry analysis' : 'Start analysis';
     $('analysis-review-confirm').onclick = guarded(confirmAnalysis);

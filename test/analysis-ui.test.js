@@ -374,3 +374,12 @@ test('evidence rows and unknown values are labelled in words', async () => {
   assert.match(ui.get('analysis-models').textContent, /^Speech: Unknown provider/);
   assert.match(ui.get('analysis-result-label').textContent, /Status unavailable/);
 });
+
+test('the review names a context pack that cannot be used and what that means', async () => {
+  const ui = harness(({ method, url }) => method === 'POST' && url.endsWith('/analysis-preview')
+    ? { uploads: [], durationSeconds: 60, audioSources: ['microphone'], maxSelectedImages: 0, includeContext: true, limitations: [], settingsRevision: 'r', reviewRevision: 'r',
+        contextPack: { error: 'glossary[1].term repeats an earlier term.', effect: 'MinuteShelf uses none of the pack.' } }
+    : state());
+  await ui.open('A'); await ui.get('analysis-start').click(); await tick();
+  assert.match(ui.get('analysis-review-details').textContent, /^Meeting context cannot be used: glossary\[1\]\.term repeats an earlier term\. MinuteShelf uses none of the pack\./);
+});
