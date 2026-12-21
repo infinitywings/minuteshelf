@@ -516,3 +516,15 @@ test('an unfinished file that cannot be recovered says why in a plain sentence',
   assert.equal(reasons['video-000001.partial.mp4'], 'MinuteShelf could not read any picture from this unfinished video file.');
   assert.deepEqual(store.refresh(m.id).unrecoverable.map(u => u.reason), Object.values(reasons));
 });
+test('a recorder that saved "needs-recovery" itself shows the meeting status once nothing is left to recover', async t => {
+  // The recorder's watchdog stopped it: it wrote its own final status and a stopped event that asks for recovery.
+  const { store, manifest: m, sessions } = crashedTwoSources(t), raw = store.raw(m.id);
+  atomicWrite(path.join(raw, 'capture-status.json'), JSON.stringify({ ...store.status(m.id), state: 'needs-recovery', detail: 'The media queue stopped.' }));
+  fs.writeFileSync(path.join(raw, 'capture_events.jsonl'), JSON.stringify({ event: 'stopped', clean: false, needsRecovery: true, endPTS: { seconds: 102 } }) + '\n');
+  assert.equal(store.refresh(m.id).capture.state, 'needs-recovery');
+  await sessions.recover(m.id);
+  const after = store.refresh(m.id);
+  assert.deepEqual(after.interruptedTail, []);
+  assert.equal(after.capture.state, after.status, 'not needs-recovery: the native list and menu stop asking for it');
+  assert.equal(after.capture.detail, 'The media queue stopped.', 'what the recorder said is kept');
+});

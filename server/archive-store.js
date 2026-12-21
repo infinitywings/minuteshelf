@@ -172,9 +172,11 @@ class ArchiveStore {
       if (!manifest.gaps.some(g => g.reason === 'native-interrupted')) manifest.gaps.push({ event: 'gap', reason: 'native-interrupted', detail: 'Recording was interrupted. Uncommitted media may need recovery; the end of the gap is unknown.' });
     }
     // A recorder that is gone left its last running status: say how it ended, as its final status would have.
+    // "needs-recovery", from a recorder or from here, lasts while unfinished media waits for Recover; then the capture
+    // shows the meeting's status, as the page, the native list and agents do.
     manifest.capture = !live && ['recording', 'paused', 'finalizing'].includes(status?.state)
       ? { ...status, state: manifest.interruptedTail.length ? 'needs-recovery' : manifest.status, endedBy: status.endedBy || 'recorder', endDetail: status.endDetail || RECORDER_GONE }
-      : status;
+      : !live && status?.state === 'needs-recovery' && !manifest.interruptedTail.length ? { ...status, state: manifest.status } : status;
     manifest.durationSeconds = meetingDuration(manifest, stopped?.endPTS?.seconds ?? status?.clockPTS?.seconds);
     manifest.recordedSpans = recordedSpans(manifest);
     manifest.bytes = [...stats.values()].reduce((n, stat) => n + (stat.isFile() ? stat.size : 0), 0);
