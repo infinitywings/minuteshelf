@@ -154,6 +154,27 @@ import Foundation
         try check(hush.allSatisfy { $0.speechStartMs == $0.startMs && $0.speechEndMs == $0.endMs }, "a window without audible sound keeps its bounds")
     }
 
+    /// The helper's transcript line: speech times, and `glossaryApplied` only when a kept glossary decode wrote the text.
+    static func transcriptLines() throws {
+        let window = SpeechWindow(chunkIndex: 0, startFrame: 0, endChunkIndex: 0, endFrame: 16000, startMs: 1000, endMs: 2000,
+                                  speechStartMs: 1200.0004, speechEndMs: 1800, tokenLimit: 24, samples: [])
+        func line(_ outcome: SpeechGlossaryOutcome?, review: String? = nil) -> [String: Any] {
+            speechLine(index: 7, source: "system", window: window, text: "SINDy fits the model.", language: "English", model: "m", revision: nil,
+                       audioPath: "audio/system-000000.wav", glossary: outcome, reviewReason: review)
+        }
+        let kept = line(.kept)
+        try check(kept["glossaryApplied"] as? Bool == true, "a line from a kept glossary decode is marked glossaryApplied")
+        for outcome in [nil, SpeechGlossaryOutcome.rejected, .failed] {
+            try check(line(outcome)["glossaryApplied"] == nil, "a line from the plain decode (\(outcome?.rawValue ?? "no glossary")) is not marked")
+        }
+        try check(kept["id"] as? String == "asr_000007" && kept["source"] as? String == "system" && kept["text"] as? String == "SINDy fits the model."
+                  && kept["startMs"] as? Double == 1200 && kept["endMs"] as? Double == 1800 && kept["timing"] as? String == "pause-window"
+                  && kept["audioPath"] as? String == "audio/system-000000.wav" && kept["speaker"] is NSNull && kept["modelRevision"] is NSNull,
+                  "a line carries its id, source, text, speech times and audio")
+        try check(kept["reviewRequired"] == nil && line(nil, review: "Check it.")["reviewReason"] as? String == "Check it."
+                  && line(nil, review: "Check it.")["reviewRequired"] as? Bool == true, "a review reason marks the line")
+    }
+
     /// A decode that produces `tokens` then ends, as the engine's does: it fails at token index `failAt`, and stops at `limit`.
     struct Scripted: SpeechDecoding {
         let tokens: [Int]; var limit = 100; var failAt: Int? = nil; var error: Error = SpeechFailure("synthetic Core ML failure")
@@ -276,6 +297,7 @@ import Foundation
 
         try crossChunkWindows()
         try speechTimes()
+        try transcriptLines()
 
         // WAVE reading.
         func wave(rate: Int, channels: Int, samples: [Int16], extra: Bool) -> Data {

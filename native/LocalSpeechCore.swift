@@ -385,6 +385,22 @@ struct SpeechWindowPlanner {
     }
 }
 
+/// Milliseconds rounded to a microsecond, as the helper writes them.
+func round3(_ value: Double) -> Double { (value * 1000).rounded() / 1000 }
+
+/// One transcript line of the helper's output for a decoded window with text. `glossaryApplied` marks text written by
+/// a kept glossary decode; a window whose glossary decode was rejected or failed uses the plain decode and is not marked.
+func speechLine(index: Int, source: String, window: SpeechWindow, text: String, language: String?, model: String, revision: String?,
+                audioPath: String, glossary: SpeechGlossaryOutcome?, reviewReason: String?) -> [String: Any] {
+    var line: [String: Any] = ["id": String(format: "asr_%06d", index), "source": source,
+                               "startMs": round3(window.speechStartMs), "endMs": round3(window.speechEndMs),
+                               "text": text, "language": language ?? NSNull(), "model": model, "modelRevision": revision ?? NSNull(),
+                               "speaker": NSNull(), "timing": "pause-window", "audioPath": audioPath]
+    if glossary == .kept { line["glossaryApplied"] = true }
+    if let reviewReason { line["reviewRequired"] = true; line["reviewReason"] = reviewReason }
+    return line
+}
+
 /// Review reason for a decoded window, or nil when its text can be used as is.
 func speechReviewReason(hitTokenLimit: Bool, headerCorrected: Bool, language: String?, text: String) -> String? {
     if hitTokenLimit { return "Recognition reached its length limit; the text may be truncated or repeated. Check the original audio." }
