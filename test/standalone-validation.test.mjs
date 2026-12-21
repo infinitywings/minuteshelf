@@ -109,6 +109,27 @@ test('the skills warn that the glossary can rewrite a word or name that sounds l
   for (const name of ['meeting-recall', 'meeting-summary']) assert.match(skill(name), /"glossaryApplied"/, `${name} names the mark on lines decoded with the glossary`);
 });
 
+// The testers followed the skills literally: part "hint" and a search with
+// no query failed, an access-off proposal had no ID for get_proposal, a
+// proposal made while recording waited, and a retried rejected proposal
+// read as queued.
+test('the skills can be followed literally without a failed call', () => {
+  const skill = name => fs.readFileSync(path.join(integrations, 'claude-code/plugins/minuteshelf/skills', name, 'SKILL.md'), 'utf8');
+  for (const name of ['meeting-prep', 'meeting-recall', 'meeting-summary']) {
+    const calls = [...skill(name).matchAll(/`search` with ([^.;:]*)/g)].map(match => match[1]);
+    for (const call of calls) assert.match(call, /`query`/, `${name}: every search call names query: \`search\` with ${call}`);
+  }
+  for (const name of ['meeting-recall', 'meeting-summary']) {
+    assert.match(skill(name), /`part` set to each part name listed under "more"/, `${name} uses only the part names under "more"`);
+    assert.doesNotMatch(skill(name), /hint/i);
+  }
+  const prep = skill('meeting-prep');
+  assert.match(prep, /error[^\n]*"agentAccess": "off"[^\n]*no proposal ID/, 'an access-off proposal has its own branch before get_proposal');
+  assert.match(prep, /"recording"[^\n]*"proposalsWait": true[^\n]*until the recording is saved/);
+  assert.match(prep, /"repeated"[^\n]*earlier proposal/);
+  assert.match(prep, /number of terms you proposed/, 'the receipt does not count the terms');
+});
+
 // A skill that names a tool or argument the server does not have makes the
 // agent's call fail. Every name a skill writes in code style must be a tool,
 // an argument at any depth or one of its allowed values, and every example

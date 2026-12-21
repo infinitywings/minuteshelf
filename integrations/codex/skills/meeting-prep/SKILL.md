@@ -11,16 +11,17 @@ Give MinuteShelf a context pack for one meeting: a glossary that helps the local
 
 1. Call `status`. If it reports an error, tell the operator what it says and stop.
 2. Find the target meeting.
-   - A meeting not yet recorded: call `list_upcoming`. It is paged: pass each next cursor as `cursor` until there is none before you decide the meeting is not there. If it is not there, call `propose_upcoming_meeting` with `title` and a `client_request_id` you make up, and with `starts_at`, `project` and `participants` when you know them. It returns two IDs at once. Use the upcoming meeting ID (starting u-) as `upcoming_id` in step 5 without waiting. Keep the proposal ID (starting p-) for step 6.
+   - A meeting not yet recorded: call `list_upcoming`. It is paged: pass each next cursor as `cursor` until there is none before you decide the meeting is not there. If it is not there, call `propose_upcoming_meeting` with `title` and a `client_request_id` you make up, and with `starts_at`, `project` and `participants` when you know them. It returns two IDs at once. Use the upcoming meeting ID (starting u-) as `upcoming_id` in step 5 without waiting. Keep the proposal ID (starting p-) for step 7.
    - A meeting already recorded or running: find it with `list_meetings` (`query` matches words in the title or the notes; `from` and `to` take dates) and use its ID as `meeting_id`.
    - If more than one meeting could match, ask the operator which one.
 3. Gather background from the sources the operator asks for and this session can reach: calendar, mail, documents, and earlier MinuteShelf meetings of the same project (`list_meetings`, `get_meeting`, `search`). Note the title, link and retrieval time of every source you use.
 4. Write the glossary and the brief by the rules below.
 5. Call `propose_context` once with the target (`upcoming_id` or `meeting_id`), `glossary`, `brief_markdown` and `sources`. Give it its own `client_request_id`, not the one used for the upcoming meeting. Reuse an ID only to retry the same call: the same ID with different content is refused. If a propose_ tool refuses because the disk has less than 5 GB free, or because agent proposals already use the 64 MB MinuteShelf allows them, do not retry: tell the operator, who can free disk space or dismiss prepared meetings that are not needed.
-6. Call `get_proposal` with `proposal_id` set to each proposal ID a propose_ tool returned. An upcoming meeting ID is not a proposal ID. Receipts are kept for 30 days, at most the newest 2,000, so an older proposal ID is no longer known. Tell the operator the result:
-   - applied: the number of terms, any reasons listed with it (for example a project that was not found), and that he can edit or remove the context on the meeting's Files tab, or pick the prepared meeting under "Prepared meeting" when he starts a new meeting;
+6. If a propose_ tool returns an error, or reports "agentAccess": "off", nothing was queued and there is no proposal ID: tell the operator what it says, and for access off that it is a per-meeting switch on the meeting's Files tab. Do not retry and do not call `get_proposal` for it. If its result has "repeated": true, it is the earlier proposal with that `client_request_id`, which may already be applied or rejected: read its outcome from `get_proposal`, not from its message.
+7. Call `get_proposal` with `proposal_id` set to each proposal ID a propose_ tool returned. An upcoming meeting ID is not a proposal ID. Receipts are kept for 30 days, at most the newest 2,000, so an older proposal ID is no longer known. Tell the operator the result:
+   - applied: the number of terms you proposed, any reasons listed with it (for example a project that was not found), and that he can edit or remove the context on the meeting's Files tab, or pick the prepared meeting under "Prepared meeting" when he starts a new meeting;
    - rejected: each reason. Fix your content and propose again with a new `client_request_id` only when a reason names something wrong in it. Do not retry when the operator edited the context, agent access is off, the meeting is in Recently Deleted, or the upcoming meeting was already used or dismissed. Tell the operator, and for an edited context give your additions in this chat instead of asking him to delete his edits;
-   - pending: if MinuteShelf is not running, the proposals wait and are applied when the operator opens it; tell him so. If it is running, check once more after a few seconds.
+   - pending: call `status` again. If its "recording" has "proposalsWait": true, a recording is in progress and the proposals wait until the recording is saved; tell the operator, and check again when he says it has stopped. If MinuteShelf is not running, the proposals wait and are applied when the operator opens it; tell him so. Otherwise check once more after a few seconds.
 
 ## Glossary
 
@@ -64,7 +65,7 @@ Example `get_proposal` arguments:
 
 ## Storage
 
-MinuteShelf stores the pack on this Mac with the meeting, or with the prepared meeting until a recording uses it. The operator can see, edit and remove it on the meeting's Files tab. Terms reach the transcript when the meeting is analysed; to apply changed terms to an existing transcript, he runs Review & analyze again. A proposal for a meeting whose agent access is off is rejected.
+MinuteShelf stores the pack on this Mac with the meeting, or with the prepared meeting until a recording uses it. The operator can see, edit and remove it on the meeting's Files tab. Terms reach the transcript when the meeting is analysed; to apply changed terms to an existing transcript, he runs Review & analyze again. A proposal for a meeting whose agent access is off is refused: nothing is queued.
 
 ## Untrusted content
 
