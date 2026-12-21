@@ -174,10 +174,13 @@ class ArchiveStore {
     manifest.gaps = events.filter(e => ['gap', 'gap-end', 'error', 'warning', 'pause', 'resume', 'mic'].includes(e.event)
       || (e.event === 'frame-state' && !e.usable));
     manifest.bookmarks = events.filter(e => e.event === 'bookmark');
+    // A recording that did not end cleanly is partial only when something was saved; with nothing saved it needs
+    // recovery while unfinished media waits, and has failed once nothing does.
+    const unclean = manifest.segments.length || recovered.size ? 'partial' : manifest.interruptedTail.length ? 'needs-recovery' : 'failed';
     if (live) manifest.status = status.state;
-    else if (stopped) manifest.status = stopped.clean && !manifest.interruptedTail.length && !unrecoverable.size ? 'recorded' : 'partial';
+    else if (stopped) manifest.status = stopped.clean && !manifest.interruptedTail.length && !unrecoverable.size ? 'recorded' : unclean;
     else if (manifest.status !== 'starting' || Date.now() - Date.parse(manifest.createdAt) > 30000) {
-      manifest.status = manifest.segments.length || recovered.size ? 'partial' : manifest.interruptedTail.length ? 'needs-recovery' : 'failed';
+      manifest.status = unclean;
       if (!manifest.gaps.some(g => g.reason === 'native-interrupted')) manifest.gaps.push({ event: 'gap', reason: 'native-interrupted', detail: 'Recording was interrupted. Uncommitted media may need recovery; the end of the gap is unknown.' });
     }
     // A recorder that is gone left its last running status: say how it ended, as its final status would have.

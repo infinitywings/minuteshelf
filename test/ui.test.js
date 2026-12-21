@@ -98,6 +98,11 @@ function harness(handler = () => { throw new Error('Unexpected request'); }, { n
     for (const id of ['video','video-next']) { const video = get(id); if (!video.paused && !video.seeking && video.readyState >= 3) { const step = ms / 1000 * (video.playbackRate || 1); if (video.advanceTime) video.advanceTime(step); else video.currentTime += step; } } }, dispatch(name, event) { for (const handler of listeners.get(name) || []) handler(event); }, load(value) { context.fixture = value; run('selected = fixture.manifest.id; renderMeeting(fixture, true); setMeetingLoading(false);'); } };
 }
 const tick = () => new Promise(resolve => setImmediate(resolve));
+// A saved meeting with a picture on its timeline: something to play and export.
+function withPicture(value) {
+  value.manifest.segments = [{ kind:'video', file:'video-000001.mp4', startPTS:{ seconds:0 }, endPTS:{ seconds:value.manifest.durationSeconds } }];
+  return value;
+}
 
 test('playback has one combined audio element and no segment or source controls', () => {
   const html = fs.readFileSync(path.join(__dirname,'../web/recorder.html'),'utf8');
@@ -450,7 +455,7 @@ test('bookmark and segment polling retain focus and use stable controls when fil
 
 test('export progress does not recreate links and removed exports return focus to export control', () => {
   const ui = harness(), job = { id:'export1', status:'ready', createdAt:'2026-10-04T12:00:00Z', files:[{ path:'exports/meeting.mp4' }] };
-  ui.load(meeting('A')); ui.run("artifactState={entries:[{path:'exports/meeting.mp4'}],exports:[]};");
+  ui.load(withPicture(meeting('A'))); ui.run("artifactState={entries:[{path:'exports/meeting.mp4'}],exports:[]};");
   ui.run(`renderExports(${JSON.stringify([job])});`);
   const link = ui.get('export-files').children[0]; link.focus();
   ui.run(`renderExports(${JSON.stringify([job, { id:'export2', status:'processing', progress:0.5 }])});`);
@@ -1446,7 +1451,7 @@ test('rejected session audio play pauses with an actionable error and clears onl
 test('a stale rejected audio play cannot pause or show an error in a newer meeting', async () => {
   const pending = deferred(), ui = harness(() => fullSessionAudio); sessionPlaybackMeeting(ui, { videoRanges:[] });
   ui.get('meeting-audio').play = () => pending.promise; const starting = ui.get('play-session').click(); await tick();
-  const newer = meeting('newer'); newer.manifest.durationSeconds = 30; ui.load(newer); await ui.get('play-session').click();
+  const newer = meeting('newer'); newer.manifest.durationSeconds = 30; ui.load(withPicture(newer)); await ui.get('play-session').click();
   pending.reject(new Error('Old blocked audio')); await starting; await tick();
   assert.equal(ui.run('rawPlaying'), true); assert.equal(ui.get('message').textContent.includes('Old blocked audio'), false);
 });
@@ -2049,12 +2054,12 @@ test('web text uses the shared names for audio, picture, the microphone control 
   assert.equal(ui.get('mic-toggle').getAttribute('aria-label'), null, 'the visible title is the accessible name');
   value.manifest.capture.micEnabled = false; ui.load(value);
   assert.equal(ui.get('mic-toggle').textContent, 'Record Microphone');
-  ui.load(meeting('saved')); ui.run(`artifactState = { entries:[], exports:[] }; renderExports([])`);
+  ui.load(withPicture(meeting('saved'))); ui.run(`artifactState = { entries:[], exports:[] }; renderExports([])`);
   assert.equal(ui.get('export-state').textContent, 'No export yet');
 });
 
 test('Playback never describes a combined audio track for a meeting without audio', () => {
-  const silent = harness(); silent.load(meeting('silent'));
+  const silent = harness(); silent.load(withPicture(meeting('silent')));
   assert.equal(silent.get('playback-state').textContent, 'No audio was recorded for this meeting.');
   assert.equal(silent.get('playback-audio-note').hidden, true);
   const audible = harness(); sessionPlaybackMeeting(audible);
@@ -2576,7 +2581,7 @@ test('glossary lines follow the server rules: weight 3 without a number, one ter
 // A recording the operator did not stop says why on its meeting page until
 // dismissed, and low storage during a recording is in its health line.
 test('a recording that ended without Stop shows why on its page until dismissed', () => {
-  const ui = harness(), value = meeting('A');
+  const ui = harness(), value = withPicture(meeting('A'));
   value.manifest.capture = { endedBy:'recorder', endDetail:'Less than 100 MB free; recording stopped to finalize existing media' };
   ui.load(value);
   assert.equal(ui.get('ended-notice').hidden, false);
@@ -2609,8 +2614,9 @@ test('a recorder that crashed says so, and a recovered meeting is not shown as f
   assert.match(ui.get('library-list').textContent, /Needs recovery/);
   assert.doesNotMatch(ui.get('library-list').textContent, /Recording failed/);
   assert.equal(ui.window.MeetingArchiveDesktop.snapshot().meetings[0].status, 'needs-recovery', 'the native list shows the same');
-  value.manifest.interruptedTail = []; value.manifest.status = 'partial';
-  value.manifest.recovered = [{ kind:'system', file:'system-000001-recovered.wav', recovered:true, startPTS:{ seconds:0 }, endPTS:{ seconds:3 } }];
+  // Each read returns a new manifest, as the service does.
+  value.manifest = { ...value.manifest, interruptedTail:[], status:'partial',
+    recovered:[{ kind:'system', file:'system-000001-recovered.wav', recovered:true, startPTS:{ seconds:0 }, endPTS:{ seconds:3 } }] };
   ui.run('meetingCatalog = [fixture.manifest]; renderMeeting(fixture, false)');
   assert.equal(ui.get('recover').hidden, true);
   assert.equal(ui.get('state').textContent, 'Partially saved · Gaps detected');
@@ -2618,6 +2624,36 @@ test('a recorder that crashed says so, and a recovered meeting is not shown as f
   assert.equal(ui.get('ended-text').textContent, 'This recording stopped without you stopping it. The recorder ended without saving its final status. What was recorded until then is saved.');
 });
 
+// A meeting whose recorder ended before anything usable was saved has a length (the recorder's last report) but no
+// media: it offers neither Play nor Export, and says plainly that nothing playable was saved.
+test('a meeting with no playable media offers neither Play nor Export and says nothing playable was saved', async () => {
+  const ui = harness(undefined, { playback:() => { throw new Error('No playback request for a meeting without media'); } }), value = meeting('E');
+  value.manifest.status = 'failed'; value.manifest.durationSeconds = 8;
+  value.manifest.capture = { state:'failed', endedBy:'recorder', endDetail:'The recorder ended without saving its final status.' };
+  value.manifest.unrecoverable = [{ file:'microphone-000001.partial.wav', reason:'The file is not a WAV recording that MinuteShelf can read.' }];
+  ui.load(value);
+  await ui.run("openMeeting('E')").catch(() => {}); await tick();
+  assert.equal(ui.run('canPlayMeeting()'), false);
+  assert.equal(ui.get('play-session').disabled, true, 'Play does not run a clock through nothing');
+  assert.equal(ui.get('playback-state').textContent, 'Nothing playable was saved for this meeting.');
+  assert.doesNotMatch(ui.get('playback-state').textContent, /audio/i, 'not "video-only" or "No audio" without a picture');
+  ui.run('artifactState = { entries:[], exports:[] }; renderExports([])');
+  assert.equal(ui.get('export-media').disabled, true, 'nothing to export');
+  assert.match(ui.get('export-state').textContent, /Nothing playable was saved/);
+  assert.equal(ui.get('ended-text').textContent, 'This recording stopped without you stopping it. The recorder ended without saving its final status. Some unfinished media could not be recovered; the original unfinished files are kept in the meeting folder. Nothing playable was saved.');
+  value.manifest.unrecoverable = []; ui.load(value);
+  assert.doesNotMatch(ui.get('ended-text').textContent, /What was recorded until then is saved/);
+  assert.match(ui.get('ended-text').textContent, /Nothing playable was saved\.$/);
+  // A Recover that saves a picture: the next read of the meeting offers Play at once, without reopening it.
+  ui.run(`fixture = { ...fixture, manifest:{ ...fixture.manifest, status:'partial', recovered:[{ kind:'video', file:'video-000001-recovered.mp4', recovered:true, startPTS:{ seconds:0 }, endPTS:{ seconds:8 } }] } }; renderMeeting(fixture, false)`);
+  assert.equal(ui.get('playback-state').textContent, 'No audio was recorded for this meeting.');
+  assert.equal(ui.get('play-session').disabled, false);
+  ui.run('artifactState = { entries:[], exports:[] }; renderExports([])'); assert.equal(ui.get('export-media').disabled, false);
+  // One that saves audio: Playback no longer says nothing was saved.
+  ui.load(value);
+  ui.run(`fixture = { ...fixture, manifest:{ ...fixture.manifest, status:'partial', recovered:[{ kind:'system', file:'system-000001-recovered.wav', recovered:true, startPTS:{ seconds:0 }, endPTS:{ seconds:8 } }] } }; renderMeeting(fixture, false)`);
+  assert.doesNotMatch(ui.get('playback-state').textContent, /Nothing playable/);
+});
 // The testers' crash left two WAVs that recovered and an MP4 that did not.
 // The service moves a tail that failed to manifest.unrecoverable; Recover is
 // for what is still unfinished, and only an explicit Try again retries the rest.

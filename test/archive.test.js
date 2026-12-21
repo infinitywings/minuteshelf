@@ -638,6 +638,20 @@ test('a recovered file that would make the recording longer than 24 hours is unr
   assert.equal(after.durationSeconds, 4);
   assert.deepEqual(plan.audio.map(a => a.source).sort(), ['microphone', 'system']);
 });
+test('a Stop that saved nothing with unfinished media waiting needs recovery, and one that recovered nothing is not partially saved', async t => {
+  const { store, manifest: m, sessions } = crashedTwoSources(t), raw = store.raw(m.id);
+  // The recorder's watchdog ended the recording: a stopped event that is not clean, and no segment saved.
+  atomicWrite(path.join(raw, 'capture-status.json'), JSON.stringify({ ...store.status(m.id), state: 'needs-recovery' }));
+  fs.writeFileSync(path.join(raw, 'capture_events.jsonl'), JSON.stringify({ event: 'stopped', clean: false, endPTS: { seconds: 102 } }) + '\n');
+  assert.equal(store.refresh(m.id).status, 'needs-recovery', 'as a killed recorder\'s meeting is');
+  for (const kind of ['microphone', 'system']) fs.writeFileSync(path.join(raw, `${kind}-000001.partial.wav`), Buffer.from('not a WAV recording, only some bytes'));
+  await sessions.recover(m.id);
+  const after = store.refresh(m.id);
+  assert.deepEqual(after.recovered, []);
+  assert.equal(after.status, 'failed', 'nothing was saved: not "Partially saved"');
+  const { MediaExports } = require('../server/media-export');
+  assert.deepEqual(new MediaExports(store, {}).playback(m.id), { status: 'no-media' }, 'not "video-only" without a picture');
+});
 test('a recorder that saved "needs-recovery" itself shows the meeting status once nothing is left to recover', async t => {
   // The recorder's watchdog stopped it: it wrote its own final status and a stopped event that asks for recovery.
   const { store, manifest: m, sessions } = crashedTwoSources(t), raw = store.raw(m.id);

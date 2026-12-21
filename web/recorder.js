@@ -703,12 +703,12 @@ function origin() { return current?.manifest.timeline?.originPTS?.seconds || 0; 
 // manifest the server returns, not on every tick.
 const clipIndexes = new WeakMap();
 function clipIndex(manifest = current?.manifest) {
-  if (!manifest) return { video:[], hasAudio:false };
+  if (!manifest) return { video:[], hasAudio:false, hasMedia:false };
   let index = clipIndexes.get(manifest);
   if (!index) {
     const clips = [...(manifest.segments || []), ...(manifest.recovered || [])];
     index = { video:clips.filter(s => s.kind === 'video').sort((a,b) => a.startPTS.seconds - b.startPTS.seconds),
-      hasAudio:clips.some(c => ['system','microphone'].includes(c.kind)) };
+      hasAudio:clips.some(c => ['system','microphone'].includes(c.kind)), hasMedia:clips.some(c => ['video','system','microphone'].includes(c.kind)) };
     clipIndexes.set(manifest, index);
   }
   return index;
@@ -720,7 +720,7 @@ function sessionDuration() { return Math.max(0, Number(current?.manifest.duratio
 // failed or cancelled; audio joins only once its prepared file is ready.
 function canPlayMeeting() {
   const state = meetingPlayback?.status;
-  return sessionDuration() > 0 && (['ready','video-only'].includes(state) || (!!state && state !== 'recording' && videoClips().length > 0));
+  return sessionDuration() > 0 && hasPlayableMedia() && (['ready','video-only'].includes(state) || (!!state && state !== 'recording' && videoClips().length > 0));
 }
 function meetingAudioActive() { return hasMeetingAudio() && meetingPlayback?.status === 'ready'; }
 function sessionPosition() {
@@ -903,10 +903,12 @@ function renderMeeting(value, initial) {
     root.replaceChildren();
     for (const [index, b] of (m.bookmarks || []).entries()) { const button = document.createElement('button'); button.className = 'bookmark'; button.dataset.focusKey = b.id || `${b.pts.seconds}/${index}`; button.textContent = `${seconds(b.pts.seconds - origin())}  ${b.text || 'Bookmark'}`; button.onclick = run(() => { selectMeetingTab('playback'); return seek(b.pts.seconds - origin(), false); }); root.append(button); }
   }, 'bookmark-text');
-  const clips = videoClips(); $('video-empty').hidden = clips.length > 0;
+  const clips = videoClips(); $('video-empty').hidden = clips.length > 0 || !hasPlayableMedia();
   renderSessionPosition(playbackGroup === 'raw' ? sessionPosition() : Number($('timeline').value));
   if (playbackGroup === 'raw') updateSessionVideo();
-  if (initial) { meetingPlayback = hasMeetingAudio() ? null : {status:'video-only'}; renderPlaybackState(); }
+  // A Recover can add the first picture or audio (new audio also resets the playback state): a state that needed no
+  // preparation, or none yet, is judged again.
+  if (initial || !meetingPlayback || ['no-media','video-only'].includes(meetingPlayback.status)) { meetingPlayback = withoutPreparation(); renderPlaybackState(); }
   if (meetingTab === 'playback' && !meetingPlayback) void ensureMeetingPlayback(true).catch(e => showMessage(e.message));
 }
 // Notices a meeting page keeps until the operator dismisses them, as the
@@ -932,8 +934,10 @@ function renderEndedNotice(m) {
   if (!by || by === 'operator' || ['starting','recording','paused','finalizing'].includes(m.status)) return showEndedNotice(m.id, '');
   const detail = String(m.capture.endDetail || '').trim();
   const reason = detail ? (/[.!?]$/.test(detail) ? detail : `${detail}.`) : by === 'signal' ? 'macOS asked the recorder to quit.' : 'The recorder ended without saving its final status.';
+  const saved = hasPlayableMedia(m) ? '' : ' Nothing playable was saved.';
   showEndedNotice(m.id, `This recording stopped without you stopping it. ${reason} ${m.interruptedTail?.length ? 'Unfinished media was kept: use Recover unfinished media.'
-    : m.unrecoverable?.length ? 'Some unfinished media could not be recovered; the original unfinished files are kept in the meeting folder.' : 'What was recorded until then is saved.'}`);
+    : m.unrecoverable?.length ? `Some unfinished media could not be recovered; the original unfinished files are kept in the meeting folder.${saved}`
+    : saved ? saved.trim() : 'What was recorded until then is saved.'}`);
 }
 // A prepared meeting whose context could not be attached when the recording
 // started, or that could not be marked as recorded afterwards.
@@ -953,6 +957,10 @@ function renderRecordingCommand() {
   $('state').textContent = pending === 'stop' && ['recording','paused'].includes(m.status) ? 'Stop requested…' : stateName(m.status);
 }
 function hasMeetingAudio() { return clipIndex().hasAudio; }
+// Picture or audio on the meeting timeline. A meeting without either has a length but nothing to play or export.
+function hasPlayableMedia(manifest) { return clipIndex(manifest).hasMedia; }
+// The playback state of a meeting with no audio to prepare, else null.
+function withoutPreparation() { return !hasPlayableMedia() ? {status:'no-media'} : hasMeetingAudio() ? null : {status:'video-only'}; }
 function resetMeetingAudio() {
   const audio = $('meeting-audio'); audio.pause();
   audioReady?.reject(new Error('Playback selection changed.'));
@@ -971,13 +979,14 @@ function renderPlaybackState() {
     preparing:'Preparing combined audio…',
     ready:'Combined audio is ready.',
     'video-only':'No audio was recorded for this meeting.',
+    'no-media':'Nothing playable was saved for this meeting.',
     missing:'Prepare this meeting for continuous playback.',
     failed:'Playback preparation failed.',
     interrupted:'Playback preparation was interrupted.',
     cancelled:'Playback preparation was cancelled.',
     blocked:'Playback preparation is waiting.'
   };
-  const pictureOnly = !['ready','video-only','recording'].includes(state) && canPlayMeeting() ? ' You can play the picture without audio meanwhile.' : '';
+  const pictureOnly = !['ready','video-only','no-media','recording'].includes(state) && canPlayMeeting() ? ' You can play the picture without audio meanwhile.' : '';
   const waiting = state === 'preparing' && meetingPlayback.queued;
   $('playback-state').textContent = (waiting ? 'Waiting for another export or playback preparation to finish.' : labels[state] || 'Preparing playback…')
     + (state === 'preparing' && !waiting ? ` ${Math.round((meetingPlayback.progress || 0) * 100)}%` : '')
@@ -1029,7 +1038,7 @@ async function ensureMeetingPlayback(create = false) {
   if (['starting','recording','paused','finalizing'].includes(current.manifest.status)) {
     applyPlaybackState({status:'recording'}); return meetingPlayback;
   }
-  if (!hasMeetingAudio()) { applyPlaybackState({status:'video-only'}); return meetingPlayback; }
+  if (withoutPreparation()) { applyPlaybackState(withoutPreparation()); return meetingPlayback; }
   if (playbackRequest) return playbackRequest;
   if (meetingPlayback?.status === 'ready' && audioReady?.loaded) return meetingPlayback;
   const id = selected, revision = meetingLoadRevision;
@@ -1318,7 +1327,7 @@ async function loadArtifacts(id = selected, revision = meetingLoadRevision) {
 // The server refuses an export while any recording is in progress.
 const liveStates = ['starting','recording','paused','finalizing'];
 function recordingInProgress() { return !!desktopStatus?.active?.some(m => liveStates.includes(m.status)) || liveStates.includes(current?.manifest.status); }
-function exportBlocked() { return !artifactState || recordingInProgress(); }
+function exportBlocked() { return !artifactState || recordingInProgress() || !hasPlayableMedia(); }
 function renderExports(jobs) {
   // Playback preparation is not an export; it waits in the same queue.
   const userJobs = jobs.filter(job => job.purpose !== 'playback');
@@ -1328,6 +1337,7 @@ function renderExports(jobs) {
   const latest = userJobs[0];
   const labels = { queued:latest?.pid ? 'Starting export' : 'Waiting for another job to finish', processing:'Exporting', ready:'Saved', failed:'Export failed', interrupted:'Export interrupted. Try again.', cancelled:'Export cancelled' };
   $('export-state').textContent = recordingInProgress() && !userJobs.some(e => ['processing','queued'].includes(e.status)) ? 'Export is available after the active recording is saved.'
+    : !hasPlayableMedia() && !latest ? 'Nothing playable was saved, so there is nothing to export.'
     : latest ? `${labels[latest.status] || latest.status}${latest.status === 'processing' ? ` · ${Math.round((latest.progress || 0) * 100)}%` : ''}${latest.error ? ` · ${latest.error}` : ''}${latest.outOfDate ? ' · Out of date: media was recovered after this export. Export again to include it.' : ''}` : 'No export yet';
   const running = userJobs.find(job => ['queued','processing'].includes(job.status));
   $('export-cancel').hidden = !running; $('export-cancel').dataset.job = running?.id || '';

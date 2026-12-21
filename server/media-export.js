@@ -225,7 +225,9 @@ class MediaExports {
   playback(id, { create = false, retry = false } = {}) {
     const manifest = this.archives.refresh(id);
     if (['starting', 'recording', 'paused', 'finalizing'].includes(manifest.status) || isLive(this.archives.status(id))) return { status: 'recording' };
-    if (!timelineMedia(manifest).some(s => ['system', 'microphone'].includes(s.kind))) return { status: 'video-only' };
+    const media = timelineMedia(manifest);
+    if (!media.length) return { status: 'no-media' };
+    if (!media.some(s => ['system', 'microphone'].includes(s.kind))) return { status: 'video-only' };
     const revision = playbackRevision(this.archives, manifest);
     const job = this.jobStates(id).find(j => j.purpose === 'playback' && j.inputRevision === revision);
     const audio = job?.files?.find(f => f.path === `exports/${job.id}/recording.m4a`);

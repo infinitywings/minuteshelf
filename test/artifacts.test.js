@@ -68,7 +68,8 @@ test('playback never adopts an arbitrary export and never renders during active 
   fs.writeFileSync(path.join(dir,'export-status.json'),JSON.stringify({id,createdAt:new Date().toISOString(),status:'ready',files:[{path:`exports/${id}/recording.m4a`}]}));
   assert.equal(f.exports.playback(f.m.id).status,'missing');
   f.m.status='recording';assert.deepEqual(f.exports.playback(f.m.id,{create:true}),{status:'recording'});
-  f.m.status='recorded';f.m.segments=[];assert.deepEqual(f.exports.playback(f.m.id),{status:'video-only'});
+  f.m.status='recorded';f.m.segments=[];assert.deepEqual(f.exports.playback(f.m.id),{status:'no-media'},'nothing on the timeline is not "video-only"');
+  f.m.segments=[{kind:'video',file:'video-000001.mp4',startPTS:{seconds:0},endPTS:{seconds:1}}];assert.deepEqual(f.exports.playback(f.m.id),{status:'video-only'});
 });
 test('meeting folder copies context documents with hashes; duplicate filenames do not overwrite', async t => {
   const { archives, projects, artifacts, m } = fixture(t), p = projects.create({ name: '合成项目' }); projects.assign(m.id, p.id);

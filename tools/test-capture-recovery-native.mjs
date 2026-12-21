@@ -364,13 +364,14 @@ try {
       const stopped = events.findLast(event => event.event === 'stopped');
       assert(stopped?.clean === false && stopped.needsRecovery === true, `${how}: the event log is flushed with a stop record`);
       assert(fs.readdirSync(raw).some(name => /^video-\d{6}\.partial\.mp4$/.test(name)), `${how}: the open segment stays as a .partial file`);
-      // The existing server recovery path takes over: not live, partial, with an interrupted tail.
+      // The existing server recovery path takes over: not live, with an interrupted tail; partial when a segment was saved
+      // before the queue blocked, else needs-recovery, as a killed recorder's meeting is.
       const store = new ArchiveStore(path.join(data, `store-${how}`)), id = `hang-${how}`;
       fs.mkdirSync(store.dir(id));
       fs.cpSync(raw, store.raw(id), { recursive: true });
       store.save({ id, title: 'hang', status: 'finalizing', createdAt: new Date().toISOString(), segments: [], gaps: [], interruptedTail: [] });
       const manifest = store.refresh(id);
-      assert.equal(manifest.status, 'partial', `${how}: the server no longer reports finalizing`);
+      assert.equal(manifest.status, manifest.segments.length ? 'partial' : 'needs-recovery', `${how}: the server no longer reports finalizing`);
       assert(manifest.interruptedTail.some(name => name.endsWith('.partial.mp4')), `${how}: the .partial files are offered for recovery`);
       assert.deepEqual(store.active(), [], `${how}: the recorder is not treated as active`);
       report.checks[`stopWatchdog_${how}`] = { passed: true, stopSeconds, interruptedTail: manifest.interruptedTail };
