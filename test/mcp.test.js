@@ -1112,6 +1112,18 @@ test('get_meeting counts recovered media, a summary only with content, and keeps
   assert.equal(data(await server.call('list_meetings', {})).meetings.find(m => m.id === ID.standup).hasSummary, false);
 });
 
+test('get_meeting coverage is the meeting timeline the app computed, with overlapping spans counted once', async t => {
+  const context = fixture(t), server = start(t, context.link), standup = path.join(context.root, 'meetings', ID.standup);
+  // Two system segments that overlap by one second: three seconds of system audio in a three-second meeting.
+  const segments = [{ kind: 'system', startPTS: { seconds: 100 }, endPTS: { seconds: 102 }, audioSpans: [[100, 102]] },
+    { kind: 'system', startPTS: { seconds: 101 }, endPTS: { seconds: 103 }, audioSpans: [[101, 103]] }];
+  write(path.join(standup, 'manifest.json'), manifest(ID.standup, 'Standup', '2026-11-02T12:00:00.000Z', { durationSeconds: 3, segments,
+    recordedSpans: { system: [[0, 3]], video: [[0, 2.5]] } }));
+  assert.deepEqual(data(await server.call('get_meeting', { meeting_id: ID.standup })).coverageSeconds, { system: 3, picture: 2.5 }, 'as the app computed it');
+  write(path.join(standup, 'manifest.json'), manifest(ID.standup, 'Standup', '2026-11-02T12:00:00.000Z', { durationSeconds: 3, segments }));
+  assert.deepEqual(data(await server.call('get_meeting', { meeting_id: ID.standup })).coverageSeconds, { system: 3 }, 'a manifest the app has not refreshed yet merges the same way');
+});
+
 test('"more" holds only part names; transcript lines from a glossary decode say so in get_transcript and search', async t => {
   const context = fixture(t), server = start(t, context.link), planning = path.join(context.root, 'meetings', ID.planning);
   write(path.join(planning, 'user_notes.md'), 'n'.repeat(9000));

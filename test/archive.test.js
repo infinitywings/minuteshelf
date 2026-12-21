@@ -282,7 +282,7 @@ function killedRecorder(t) {
 test('a recorder gone without a final status is marked as ended by the recorder, and its stale state is corrected', t => {
   const {store,manifest:m}=killedRecorder(t);
   const result=store.refresh(m.id);
-  assert.equal(result.status,'failed');
+  assert.equal(result.status,'needs-recovery','nothing is saved yet, but the unfinished media can be recovered');
   assert.equal(result.capture.endedBy,'recorder');
   assert.equal(result.capture.endDetail,'The recorder ended without saving its final status.');
   assert.equal(result.capture.state,'needs-recovery','the stale "recording" state is not shown as current');
@@ -459,4 +459,29 @@ test('after Recover the meeting lasts until the last recovered sample, and playb
   const plan = require('../server/media-export').exportPlan(store, m.id);
   assert.equal(plan.durationSeconds, after.durationSeconds, 'export and playback preparation make audio of the meeting length the page checks');
   assert.equal(store.manifest(m.id).durationSeconds, 3, 'saved for agents');
+});
+test('Recover saves the refreshed meeting, so agents reading the manifest see its new status and length at once', async t => {
+  const { store, manifest: m, sessions } = crashedTwoSources(t, { seconds: 4, clock: 102 });
+  store.refresh(m.id);
+  assert.equal(store.manifest(m.id).status, 'needs-recovery', 'a meeting with only unfinished media needs recovery, as the app lists it');
+  await sessions.recover(m.id);
+  const disk = store.manifest(m.id); // No refresh: what the MCP server reads.
+  assert.equal(disk.status, 'partial');
+  assert.equal(disk.durationSeconds, 4);
+  assert.deepEqual(disk.interruptedTail, []);
+  assert.deepEqual(disk.recordedSpans, { microphone: [[0, 4]], system: [[0, 4]] });
+});
+test('the meeting timeline merges overlapping spans of one source before they count as recorded time', t => {
+  const { store, manifest: m } = fixture(t), raw = store.raw(m.id);
+  atomicWrite(path.join(raw, 'timeline.json'), JSON.stringify({ originPTS: { seconds: 100 } }));
+  for (const [n, start] of [[1, 100], [2, 101]]) {
+    atomicWrite(path.join(raw, `system-00000${n}.json`), JSON.stringify({ kind: 'system', file: `system-00000${n}.wav`, index: `system-00000${n}.pts.jsonl`, status: 'complete',
+      startPTS: { seconds: start }, endPTS: { seconds: start + 2 }, sampleRate: 100, frames: 200 }));
+    fs.writeFileSync(path.join(raw, `system-00000${n}.wav`), 'audio');
+    fs.writeFileSync(path.join(raw, `system-00000${n}.pts.jsonl`), JSON.stringify({ frameOffset: 0, frames: 200, pts: { seconds: start } }) + '\n');
+  }
+  fs.writeFileSync(path.join(raw, 'capture_events.jsonl'), JSON.stringify({ event: 'stopped', clean: true, endPTS: { seconds: 103 } }) + '\n');
+  const after = store.refresh(m.id);
+  assert.equal(after.durationSeconds, 3);
+  assert.deepEqual(after.recordedSpans, { system: [[0, 3]] }, 'three seconds, not four');
 });

@@ -1042,6 +1042,8 @@ function savedMeeting({ duration = 4546, video = [[0, 267]], microphone = [[0, 4
   value.manifest.selection = { window:{ app:'zoom.us', title:'Zoom Meeting' }, microphone:true, systemAudio:true };
   const span = kind => ([start, end], index) => ({ kind, file:`${kind}-${index}`, startPTS:{ seconds:100 + start }, endPTS:{ seconds:100 + end } });
   value.manifest.segments = [...video.map(span('video')), ...microphone.map(span('microphone')), ...system.map(span('system'))];
+  // The service's meeting timeline for these segments (server/archive-timeline.js).
+  value.manifest.recordedSpans = { video, microphone, system };
   value.manifest.gaps = gaps;
   return value;
 }
@@ -1069,10 +1071,10 @@ test('audio coverage below 95% is named; brief gaps under one second do not rais
   assert.match(longer.get('capture-warning').textContent, /Recording gaps detected/);
 });
 
-test('audio coverage counts the recorded sample spans of a segment, not its first and last time', () => {
+test('audio coverage counts the spans of the meeting timeline, not the first and last time of a segment', () => {
   const ui = harness(), value = savedMeeting({ duration:600, video:[[0, 600]], microphone:[[0, 600]], system:[[0, 600]] });
-  // The microphone segment lost 60 s inside it; the system segment has no spans and counts as before.
-  value.manifest.segments.find(s => s.kind === 'microphone').audioSpans = [[100, 300], [360, 700]];
+  // The microphone segment lost 60 s inside it.
+  value.manifest.recordedSpans.microphone = [[0, 200], [260, 600]];
   ui.load(value);
   assert.equal(ui.get('coverage').textContent, 'Picture 10:00 of 10:00 · Microphone 9:00 · System audio 10:00');
   assert.match(ui.get('capture-warning').textContent, /Microphone was recorded for 9:00 of 10:00 \(90%\)/);
@@ -2585,7 +2587,7 @@ test('a recording that ended without Stop shows why on its page until dismissed'
 // recorder. Recovery empties interruptedTail; recovered media is saved media.
 test('a recorder that crashed says so, and a recovered meeting is not shown as failed', () => {
   const ui = harness(undefined, { native:true }), value = meeting('K');
-  value.manifest.status = 'failed';
+  value.manifest.status = 'needs-recovery'; // As the service computes it.
   value.manifest.capture = { state:'recording', endedBy:'recorder', endDetail:'The recorder ended without saving its final status.' };
   value.manifest.interruptedTail = ['microphone-000001.partial.wav', 'system-000001.partial.wav', 'video-000001.partial.mp4'];
   ui.load(value);
@@ -2599,7 +2601,7 @@ test('a recorder that crashed says so, and a recovered meeting is not shown as f
   assert.match(ui.get('library-list').textContent, /Needs recovery/);
   assert.doesNotMatch(ui.get('library-list').textContent, /Recording failed/);
   assert.equal(ui.window.MeetingArchiveDesktop.snapshot().meetings[0].status, 'needs-recovery', 'the native list shows the same');
-  value.manifest.interruptedTail = [];
+  value.manifest.interruptedTail = []; value.manifest.status = 'partial';
   value.manifest.recovered = [{ kind:'system', file:'system-000001-recovered.wav', recovered:true, startPTS:{ seconds:0 }, endPTS:{ seconds:3 } }];
   ui.run('meetingCatalog = [fixture.manifest]; renderMeeting(fixture, false)');
   assert.equal(ui.get('recover').hidden, true);

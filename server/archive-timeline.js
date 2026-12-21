@@ -40,4 +40,25 @@ function meetingDuration(manifest, recorderEnd) {
   const ends = [recorderEnd, ...timelineMedia(manifest).map(mediaEnd)].filter(Number.isFinite);
   return ends.length ? Math.max(0, ...ends.map(end => end - origin)) : 0;
 }
-module.exports = { effectiveTimeline, timelineMedia, meetingDuration };
+// What each source recorded, in meeting seconds from the origin: its runs of samples (audio) or segments (picture),
+// overlaps merged, within the meeting. Coverage on the page and for agents is the length of these spans.
+function recordedSpans(manifest) {
+  const origin = manifest.timeline?.originPTS?.seconds, duration = manifest.durationSeconds, round = seconds => Math.round(seconds * 1e6) / 1e6;
+  if (!Number.isFinite(origin) || !(duration > 0)) return {};
+  const byKind = {};
+  for (const segment of timelineMedia(manifest)) {
+    const start = segment.startPTS?.seconds, end = segment.endPTS?.seconds;
+    if (!['video', 'microphone', 'system'].includes(segment.kind) || !Number.isFinite(start) || !Number.isFinite(end)) continue;
+    const spans = segment.kind !== 'video' && segment.audioSpans?.length ? segment.audioSpans : [[start, end]];
+    (byKind[segment.kind] ||= []).push(...spans.map(([a, b]) => [Math.max(0, a - origin), Math.min(duration, b - origin)]).filter(([a, b]) => b > a));
+  }
+  return Object.fromEntries(Object.entries(byKind).map(([kind, spans]) => {
+    const merged = [];
+    for (const [start, end] of spans.sort((a, b) => a[0] - b[0])) {
+      const last = merged.at(-1);
+      if (last && start <= last[1]) last[1] = Math.max(last[1], end); else merged.push([start, end]);
+    }
+    return [kind, merged.map(span => span.map(round))];
+  }).filter(([, spans]) => spans.length));
+}
+module.exports = { effectiveTimeline, timelineMedia, meetingDuration, recordedSpans };

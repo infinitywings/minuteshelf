@@ -224,6 +224,9 @@ class SessionManager {
     current.unrecoverable = [...(current.unrecoverable || []).filter(u => !tried.has(u.file)),
       ...results.filter(r => !r.recovered).map(r => ({ file: r.file, reason: r.error }))].filter(u => !recovered.has(u.file));
     current.recoveryResults = results; this.store.save(current);
+    // The status, length and coverage derived from the recovered media are saved now, not when the app next reads it:
+    // agents read the saved manifest.
+    this.store.refresh(id);
     return results;
   }
 }

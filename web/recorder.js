@@ -2,10 +2,6 @@
 const $ = id => document.getElementById(id);
 const stateNames = { starting:'Starting', recording:'Recording', paused:'Paused', finalizing:'Saving', recorded:'Saved', partial:'Partially saved · Gaps detected', 'needs-recovery':'Needs recovery', failed:'Recording failed', unavailable:'Archive unavailable' };
 const stateName = status => stateNames[status] || 'Status unavailable';
-// Recovered media is saved media: a recording that saved nothing until
-// Recover is partially saved, not failed. One that saved nothing yet but
-// left unfinished media needs recovery.
-const meetingStatus = m => m.status !== 'failed' ? m.status : m.recovered?.length ? 'partial' : m.interruptedTail?.length ? 'needs-recovery' : 'failed';
 let current = null, selected = null, previewID = null, connected = false, notesDirty = false;
 let captureSources = { windows:[], displays:[] }, sourceListRevision = 0, previewRequestRevision = 0, sourcesLoaded = false;
 let localProjects = [], meetingCatalog = [], deletedMeetings = [], lastProjectId = null, projectViewId = null, view = 'home', firstRefresh = true;
@@ -55,7 +51,7 @@ function desktopSnapshot() {
     version:1, nativeShell, view, connected, busy:pendingDesktopCommands > 0 || pendingRecordingCommands > 0 || meetingLoading || !!closeTask,
     selectedMeetingId:selected, selectedProjectId:view === 'project' ? projectViewId : view === 'meeting' ? current?.projectId || null : null,
     projects:localProjects.map(p => ({ id:p.id, name:p.name })),
-    meetings:meetingCatalog.map(m => ({ id:m.id, title:m.title, createdAt:m.createdAt, status:meetingStatus(m),
+    meetings:meetingCatalog.map(m => ({ id:m.id, title:m.title, createdAt:m.createdAt, status:m.status,
       projectId:m.projectId || null, notesPreview:m.notesPreview || '', durationSeconds:m.durationSeconds || 0, mutationBlocked:!!m.mutationBlocked })),
     deletedMeetings:deletedMeetings.map(m => ({ id:m.id, title:m.title })),
     activeRecording:active ? { id:active.id, title:active.title || 'Active recording', status:active.status,
@@ -596,12 +592,12 @@ async function refresh() {
   $('storage').textContent = `${(status.freeBytes / 1e9).toFixed(1)} GB free`;
   $('storage').title = status.archivePath; archiveRoot = status.archivePath; $('settings-archive-path').textContent = archiveRoot;
   if (!status.nativeBuilt) showMessage(nativeShell ? 'A required recording component is missing. Reinstall MinuteShelf.' : 'The recorder helper is not built. Run npm run build:native in the project folder.');
-  updateList('meetings', meetings.map(m => [m.id, m.title, m.createdAt, meetingStatus(m)]), root => {
+  updateList('meetings', meetings.map(m => [m.id, m.title, m.createdAt, m.status]), root => {
     root.replaceChildren();
     for (const m of meetings) {
       const button = document.createElement('button'); button.dataset.focusKey = m.id;
       const title = document.createElement('strong'); title.textContent = m.title;
-      const info = document.createElement('small'); info.textContent = `${new Date(m.createdAt).toLocaleDateString('en-US')} · ${stateName(meetingStatus(m))}`;
+      const info = document.createElement('small'); info.textContent = `${new Date(m.createdAt).toLocaleDateString('en-US')} · ${stateName(m.status)}`;
       button.append(title, info); button.onclick = run(() => openMeeting(m.id)); root.append(button);
     }
   }, 'all-meetings');
@@ -623,7 +619,7 @@ function announceEndedRecordings(active, meetings) {
   const ids = new Set(active.map(m => m.id));
   for (const id of activeRecordingIds || []) {
     const ended = !ids.has(id) && meetings.find(m => m.id === id);
-    if (ended && ['partial','failed'].includes(ended.status)) showMessage(`“${ended.title}” ended with unfinished or missing media. Open it to see what was saved${ended.interruptedTail?.length ? ' and recover unfinished media' : ''}.`, 'recording');
+    if (ended && ['partial','needs-recovery','failed'].includes(ended.status)) showMessage(`“${ended.title}” ended with unfinished or missing media. Open it to see what was saved${ended.interruptedTail?.length ? ' and recover unfinished media' : ''}.`, 'recording');
   }
   activeRecordingIds = ids;
 }
@@ -652,7 +648,7 @@ function renderLibrary() {
   const matches = meetingCatalog.filter(m => `${m.title}\n${m.notesPreview || ''}`.toLocaleLowerCase().includes(query));
   $('library-count').textContent = query ? `${countLabel(matches.length, 'meeting')} found` : `${countLabel(meetingCatalog.length, 'meeting')} · Notes, recordings, and materials together`;
   $('library-empty').hidden = meetingCatalog.length > 0;
-  updateList('library-list', [query, meetingCatalog.length, matches.map(m => [m.id, m.title, m.createdAt, meetingStatus(m), m.durationSeconds, m.notesPreview, m.archiveError, localProjects.find(p => p.id === m.projectId)?.name])], root => {
+  updateList('library-list', [query, meetingCatalog.length, matches.map(m => [m.id, m.title, m.createdAt, m.status, m.durationSeconds, m.notesPreview, m.archiveError, localProjects.find(p => p.id === m.projectId)?.name])], root => {
     root.replaceChildren();
     for (const m of matches) {
       const button = document.createElement('button'); button.className = 'library-meeting'; button.dataset.focusKey = m.id;
@@ -660,7 +656,7 @@ function renderLibrary() {
       const copy = document.createElement('div'); copy.className = 'library-copy';
       const title = document.createElement('strong'); title.textContent = m.title;
       const info = document.createElement('small'), project = localProjects.find(p => p.id === m.projectId);
-      info.textContent = `${new Date(m.createdAt).toLocaleDateString('en-US')} · ${seconds(m.durationSeconds)}${project ? ` · ${project.name}` : ''} · ${stateName(meetingStatus(m))}`;
+      info.textContent = `${new Date(m.createdAt).toLocaleDateString('en-US')} · ${seconds(m.durationSeconds)}${project ? ` · ${project.name}` : ''} · ${stateName(m.status)}`;
       const note = document.createElement('p'); note.textContent = m.archiveError?.message || m.notesPreview || 'Open this meeting to add notes or organize materials';
       const arrow = document.createElement('span'); arrow.className = 'library-arrow'; arrow.textContent = '↗'; arrow.setAttribute('aria-hidden','true');
       copy.append(title, info, note); button.append(glyph, copy, arrow); button.onclick = run(() => openMeeting(m.id)); root.append(button);
@@ -812,24 +808,17 @@ function deliberateSpans(m, origin, duration) {
   if (micOffAt !== null) micOff.push([micOffAt, duration]);
   return { paused:mergeSpans(paused, duration), micOff:mergeSpans(micOff, duration) };
 }
-// An audio segment's audioSpans are the runs of samples it holds, in PTS
-// seconds: a gap inside one file is not coverage. Without them (pictures,
-// older manifests) a segment covers its first to its last time.
-function recordedSpans(s) {
-  const valid = Array.isArray(s.audioSpans) && s.audioSpans.length && s.audioSpans.every(span => Array.isArray(span) && Number.isFinite(span[0]) && Number.isFinite(span[1]) && span[1] >= span[0]);
-  return s.kind !== 'video' && valid ? s.audioSpans : [[s.startPTS.seconds, s.endPTS.seconds]];
-}
-// Seconds of the meeting covered by each recorded source's committed
-// segments, against the time that source was meant to record.
+// Seconds of the meeting each recorded source covers, against the time that
+// source was meant to record. What a source recorded is the meeting timeline
+// the service computes (manifest.recordedSpans, in meeting seconds, overlaps
+// merged): the same spans agents count.
 function sourceCoverage(m) {
-  const origin = m.timeline?.originPTS?.seconds, duration = m.durationSeconds;
-  if (!Number.isFinite(origin) || !(duration > 0)) return { sources:[], notes:[] };
-  const { paused, micOff } = deliberateSpans(m, origin, duration);
+  const duration = m.durationSeconds;
+  if (!Number.isFinite(m.timeline?.originPTS?.seconds) || !(duration > 0)) return { sources:[], notes:[] };
+  const { paused, micOff } = deliberateSpans(m, m.timeline.originPTS.seconds, duration);
   const coverage = kind => {
     const excluded = mergeSpans(kind === 'microphone' ? [...paused, ...micOff] : paused, duration);
-    const spans = mergeSpans([...(m.segments || []), ...(m.recovered || [])]
-      .filter(s => s.kind === kind && Number.isFinite(s.startPTS?.seconds) && Number.isFinite(s.endPTS?.seconds))
-      .flatMap(s => recordedSpans(s).map(([start, end]) => [start - origin, end - origin])), duration);
+    const spans = mergeSpans(m.recordedSpans?.[kind] || [], duration);
     return { seconds:spanLength(spans) - spanOverlap(spans, excluded), expected:duration - spanLength(excluded) };
   };
   const sources = [['Picture', 'video', true], ['Microphone', 'microphone', m.selection?.microphone], ['System audio', 'system', m.selection?.systemAudio]]
@@ -961,7 +950,7 @@ function renderRecordingCommand() {
   const m = current?.manifest; if (!m) return;
   const pending = recordingCommandInFlight?.id === m.id ? recordingCommandInFlight.action : null;
   for (const id of ['stop', 'pause', 'mic-toggle']) $(id).disabled = !!pending;
-  $('state').textContent = pending === 'stop' && ['recording','paused'].includes(m.status) ? 'Stop requested…' : stateName(meetingStatus(m));
+  $('state').textContent = pending === 'stop' && ['recording','paused'].includes(m.status) ? 'Stop requested…' : stateName(m.status);
 }
 function hasMeetingAudio() { return clipIndex().hasAudio; }
 function resetMeetingAudio() {
@@ -1614,13 +1603,13 @@ async function openProject(id = null) {
 function renderProjectTimeline(data) {
   $('project-stats').textContent = `${countLabel(data.meetings.length, 'meeting')} · ${seconds(data.durationSeconds)} total`;
   $('project-context-export').hidden = !projectViewId; $('project-context-export').href = `/api/projects/${projectViewId}/analysis-context`;
-  updateList('project-timeline', [projectViewId, data.meetings.map(m => [m.id, m.title, m.createdAt, meetingStatus(m), m.durationSeconds, m.notes])], root => {
+  updateList('project-timeline', [projectViewId, data.meetings.map(m => [m.id, m.title, m.createdAt, m.status, m.durationSeconds, m.notes])], root => {
     root.replaceChildren();
     if (!data.meetings.length) { root.textContent = 'Add meetings to this project to see their timeline here.'; return; }
     for (const m of [...data.meetings].reverse()) {
       const row = document.createElement('article'); row.className = 'project-meeting';
       const button = document.createElement('button'); button.dataset.focusKey = m.id; button.textContent = m.title; button.onclick = run(() => openMeeting(m.id));
-      const info = document.createElement('p'); info.className = 'hint'; info.textContent = `${new Date(m.createdAt).toLocaleString('en-US')} · ${stateName(meetingStatus(m))} · ${seconds(m.durationSeconds)}`;
+      const info = document.createElement('p'); info.className = 'hint'; info.textContent = `${new Date(m.createdAt).toLocaleString('en-US')} · ${stateName(m.status)} · ${seconds(m.durationSeconds)}`;
       const notes = document.createElement('div'); notes.className = 'history-note'; notes.textContent = m.notes || 'No saved notes';
       row.append(button, info, notes); root.append(row);
     }

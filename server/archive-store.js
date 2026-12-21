@@ -1,7 +1,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const { effectiveTimeline, meetingDuration } = require('./archive-timeline');
+const { effectiveTimeline, meetingDuration, recordedSpans } = require('./archive-timeline');
 
 function atomicWrite(file, content) {
   const temporary = `${file}.tmp-${crypto.randomUUID()}`;
@@ -165,7 +165,7 @@ class ArchiveStore {
     if (live) manifest.status = status.state;
     else if (stopped) manifest.status = stopped.clean && !manifest.interruptedTail.length && !unrecoverable.size ? 'recorded' : 'partial';
     else if (manifest.status !== 'starting' || Date.now() - Date.parse(manifest.createdAt) > 30000) {
-      manifest.status = manifest.segments.length || recovered.size ? 'partial' : 'failed';
+      manifest.status = manifest.segments.length || recovered.size ? 'partial' : manifest.interruptedTail.length ? 'needs-recovery' : 'failed';
       if (!manifest.gaps.some(g => g.reason === 'native-interrupted')) manifest.gaps.push({ event: 'gap', reason: 'native-interrupted', detail: 'Recording was interrupted. Uncommitted media may need recovery; the end of the gap is unknown.' });
     }
     // A recorder that is gone left its last running status: say how it ended, as its final status would have.
@@ -173,6 +173,7 @@ class ArchiveStore {
       ? { ...status, state: manifest.interruptedTail.length ? 'needs-recovery' : manifest.status, endedBy: status.endedBy || 'recorder', endDetail: status.endDetail || RECORDER_GONE }
       : status;
     manifest.durationSeconds = meetingDuration(manifest, stopped?.endPTS?.seconds ?? status?.clockPTS?.seconds);
+    manifest.recordedSpans = recordedSpans(manifest);
     manifest.bytes = [...stats.values()].reduce((n, stat) => n + (stat.isFile() ? stat.size : 0), 0);
     const json = JSON.stringify(manifest);
     if (json !== previous) this.save(manifest);

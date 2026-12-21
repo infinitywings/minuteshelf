@@ -526,21 +526,31 @@ const outcome = receipt => ({ reasons: strings(object(receipt) ? receipt.reasons
 function originSeconds(manifest) { return num(manifest.timeline?.originPTS?.seconds); }
 const atMs = (manifest, pts) => { const origin = originSeconds(manifest), seconds = num(pts?.seconds); return origin !== null && seconds !== null ? Math.round((seconds - origin) * 1000) : null; };
 
-// Seconds recorded per source, committed or recovered. Audio counts the runs of samples the app lists per segment (audioSpans), so a gap inside
-// a segment is not counted; a segment without them counts from its start to its end.
-// Each span is clipped to the meeting's timeline: recovered files can hold samples written after the recorder's last status.
+// Seconds recorded per source: the length of the spans the app's meeting timeline lists per source (manifest.recordedSpans,
+// server/archive-timeline.js), where recovered media counts as recorded and overlaps count once. A manifest the app has not
+// refreshed since it began listing them gets them the same way from its segments: audio by its runs of samples (audioSpans),
+// a segment without them from its start to its end, within the meeting, overlaps merged.
 function coverage(manifest) {
-  const covered = {}, origin = originSeconds(manifest), duration = num(manifest.durationSeconds);
+  const spans = object(manifest.recordedSpans) ? manifest.recordedSpans : segmentSpans(manifest);
+  const covered = Object.entries(spans).flatMap(([kind, list]) => Array.isArray(list) && ['video', 'microphone', 'system'].includes(kind)
+    ? [[kind, list.reduce((n, span) => n + (Array.isArray(span) && num(span[0]) !== null && num(span[1]) !== null ? Math.max(0, span[1] - span[0]) : 0), 0)]] : []);
+  return Object.fromEntries(covered.map(([kind, seconds]) => [kind === 'video' ? 'picture' : kind, Math.round(seconds * 10) / 10]));
+}
+function segmentSpans(manifest) {
+  const origin = originSeconds(manifest), duration = num(manifest.durationSeconds), byKind = {};
   const from = origin ?? -Infinity, to = origin !== null && duration > 0 ? origin + duration : Infinity;
-  // Recovered media is recorded media, as the app counts it.
   for (const segment of [manifest.segments, manifest.recovered].flatMap(list => Array.isArray(list) ? list : [])) {
     const start = num(segment?.startPTS?.seconds), end = num(segment?.endPTS?.seconds);
     if (typeof segment?.kind !== 'string' || start === null || end === null || end < start) continue;
     const spans = segment.kind !== 'video' && Array.isArray(segment.audioSpans) && segment.audioSpans.every(span => Array.isArray(span) && num(span[0]) !== null && num(span[1]) !== null && span[1] >= span[0])
       ? segment.audioSpans : [[start, end]];
-    covered[segment.kind] = (covered[segment.kind] || 0) + spans.reduce((n, [a, b]) => n + Math.max(0, Math.min(b, to) - Math.max(a, from)), 0);
+    (byKind[segment.kind] ||= []).push(...spans.map(([a, b]) => [Math.max(a, from), Math.min(b, to)]).filter(([a, b]) => b > a));
   }
-  return Object.fromEntries(Object.entries(covered).map(([kind, seconds]) => [kind === 'video' ? 'picture' : kind, Math.round(seconds * 10) / 10]));
+  return Object.fromEntries(Object.entries(byKind).map(([kind, list]) => [kind, list.sort((a, b) => a[0] - b[0]).reduce((merged, [a, b]) => {
+    const last = merged[merged.length - 1];
+    if (last && a <= last[1]) last[1] = Math.max(last[1], b); else merged.push([a, b]);
+    return merged;
+  }, [])]));
 }
 
 // Which evidence exists, from file presence where reading would be costly: a
