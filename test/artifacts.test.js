@@ -14,8 +14,11 @@ const { audioSpans, exportPlan, MediaExports, workerLive } = require('../server/
 const { SessionManager } = require('../server/archive-session');
 const { defaults } = require('../server/archive-config');
 const { createRecorderServer } = require('../server/index');
+// macOS can write a .DS_Store into a folder while it is being removed (seen with the temporary folder on an external
+// volume), which fails the removal with ENOTEMPTY. Node retries the removal on ENOTEMPTY.
+const removeTree = root => fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 function fixture(t) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'meeting-artifact-test-')); t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'meeting-artifact-test-')); t.after(() => removeTree(root));
   const archives = new ArchiveStore(root), projects = new ProjectStore(root, archives);
   const m = archives.create({ window: { id: 1, app: 'Synthetic', title: 'Synthetic' }, microphone: false, systemAudio: true }, defaults.recording, '资料归档验证');
   m.status = 'failed'; archives.save(m); const artifacts = new MeetingArtifacts(archives, projects);
@@ -378,7 +381,7 @@ test('a superseded playback cache is removed once a newer one is ready; user exp
 });
 // A plan built from synthetic sidecars only: the store's own inventory is not under test here.
 function planArchive(t, segments, durationSeconds) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'meeting-plan-test-')); t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'meeting-plan-test-')); t.after(() => removeTree(root));
   const raw = path.join(root, 'raw'); fs.mkdirSync(raw); fs.writeFileSync(path.join(raw, 'system-000001.wav'), 'synthetic-placeholder');
   for (const s of segments) fs.writeFileSync(path.join(raw, s.index), s.records.map(r => JSON.stringify(r)).join('\n') + '\n');
   const manifest = { id: 'plan', status: 'recorded', timeline: { originPTS: { seconds: 100 } }, durationSeconds, gaps: [], interruptedTail: [],
