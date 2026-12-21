@@ -747,7 +747,8 @@ const TOOLS = [
       const { meeting } = found, parts = meetingParts(data, meeting);
       if (args.part !== undefined) return meetingPart(meeting.id, args.part, parts[args.part](), args.cursor);
       if (args.cursor !== undefined) throw new ToolError('cursor continues a part: give part as well.');
-      const run = meeting.run, latest = run ? summary(data, meeting.id, run) : null, more = {};
+      // Warnings alone, as a run with the summary switched off writes, are not a summary (hasSummary says the same).
+      const run = meeting.run, written = run ? summary(data, meeting.id, run) : null, latest = hasContent(written) ? written : null, more = {};
       // Each part gets a share of one result; what does not fit is counted in "more".
       const list = (name, items, chars) => { const fitted = fitList(items, chars); if (fitted.items.length < fitted.total) more[name] = { shown: fitted.items.length, total: fitted.total }; return fitted.items; };
       const text = (name, value, chars) => { if (value.length > chars) more[name] = { shownCharacters: chars, totalCharacters: value.length }; return value.slice(0, chars); };

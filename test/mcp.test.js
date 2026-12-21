@@ -1082,6 +1082,7 @@ test('get_meeting counts recovered media, a summary only with content, and keeps
       { kind: 'system', file: 'system-000001-recovered.wav', recovered: true, status: 'recovered', startPTS: { seconds: 100 }, endPTS: { seconds: 106.1 }, audioSpans: [[100, 102], [103, 106.1]] }] }));
   assert.deepEqual(data(await server.call('get_meeting', { meeting_id: ID.standup })).coverageSeconds, { microphone: 6, system: 5 });
   assert.equal(meeting.hasSummary, false, 'warnings alone are not a summary');
+  assert.equal(meeting.summary, null, 'and no summary object is returned');
   assert.equal(meeting.hasTranscript, true);
   assert.deepEqual(meeting.gaps.map(g => [g.event, g.enabled]), [['mic', false], ['mic', true]]);
   assert.equal(data(await server.call('status', {})).meetings.withSummary, 1, 'only the planning summary has content');
