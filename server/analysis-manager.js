@@ -46,7 +46,8 @@ function importedLines(text) {
 }
 function transcriptSegments(value, durationMs) {
   const plain = text => importedLines(text).map(piece => ({ text: piece, startMs: 0, endMs: durationMs, timingAccuracy: 'whole-meeting-import' }));
-  const raw = typeof value === 'string' ? (() => { try { return JSON.parse(value); } catch { return plain(value); } })() : value;
+  // Text that is not a JSON object or array is plain text, also when it parses as JSON ("2026", "true").
+  const raw = typeof value === 'string' ? (() => { let parsed; try { parsed = JSON.parse(value); } catch { return plain(value); } return parsed && typeof parsed === 'object' ? parsed : plain(value); })() : value;
   const segments = Array.isArray(raw) ? raw : raw?.segments;
   if (!Array.isArray(segments) || !segments.length || segments.length > 20000) throw fail('Supply transcript text or a JSON array with text, startMs, and endMs.');
   const long = segments.findIndex(s => typeof s?.text === 'string' && s.text.length > MAX_LINE);
@@ -140,7 +141,7 @@ class AnalysisManager {
   // was shown: settingsRevision and reviewRevision carry the same value.
   preview(id, options = {}) {
     const settings = this.settings(), plan = this.dependencies.exportPlan(this.store, id), uploads = [];
-    const reviewed = this.reviewed(id, options);
+    const reviewed = this.reviewed(id, options), pack = this.pack(id);
     for (const [task, config] of Object.entries(settings.tasks)) {
       if (config.provider === 'disabled') continue;
       const kinds = task === 'transcription' ? ['audio'] : task === 'vision' ? ['images'] : ['transcriptsAndNotes'];
@@ -155,6 +156,7 @@ class AnalysisManager {
       limits: { transcriptCharacters: MAX_IMPORTED, segmentCharacters: MAX_LINE, requestBytes: MAX_START_BYTES },
       audioSources: plan.audioSources, maxSelectedImages: settings.tasks.vision.provider === 'disabled' ? 0 : 60,
       includeContext: options.includeContext !== false, transcriptImportRequired: settings.tasks.transcription.provider === 'imported-transcript',
+      ...(pack.error ? { contextPack: { error: pack.error, effect: 'MinuteShelf uses none of this context pack: the transcriber gets none of its glossary terms and the summary gets no brief. Fix or delete it under Meeting context on the Files tab.' } } : {}),
       limitations: ['Images are selected locally; sparse analysis can miss brief visual changes.', 'Audio sources are preserved, but automatic speaker diarization and real-name matching are not yet available.', 'Background context is separately cited and cannot replace missing recording evidence.'] };
   }
   // The meeting content a review covers, as start() will read it. A pasted
@@ -226,6 +228,8 @@ class AnalysisManager {
     if (typeof options.transcript === 'string' && options.transcript.length > MAX_IMPORTED) throw fail(`A pasted transcript can have at most 800,000 characters; this one has ${options.transcript.length.toLocaleString('en-US')}.`);
     const imported = settings.tasks.transcription.provider === 'imported-transcript' ? cleanText(options.transcript, MAX_IMPORTED) : null;
     if (settings.tasks.transcription.provider === 'imported-transcript' && !imported?.trim()) throw fail('Paste a transcript before starting analysis.');
+    // Refused now, not after the run is queued: the transcript stage reads it the same way.
+    if (imported) transcriptSegments(imported, plan.durationSeconds * 1000);
     const media = [...plan.audio, ...plan.video].map(s => { const stat = fs.statSync(relativeFile(this.store.dir(id), s.path)); return { path: s.path, bytes: stat.size, modifiedMs: stat.mtimeMs }; });
     // The context pack's glossary terms go to the Neural Engine transcriber only. Recorded here, they are part of the run's
     // fingerprint: editing the glossary makes a new analysis. Absent when empty, so runs without one keep their fingerprint.

@@ -340,3 +340,22 @@ test('a transcript line from a glossary decode keeps glossaryApplied into transc
   const lines = transcriptSegments([{ text: 'SINDy model', startMs: 0, endMs: 1000, source: 'system', glossaryApplied: true }, { text: 'plain', startMs: 1000, endMs: 2000, source: 'system', glossaryApplied: 'yes' }], 10000);
   assert.deepEqual(lines.map(line => line.glossaryApplied), [true, undefined]);
 });
+test('plain text that is also valid JSON is imported as text', () => {
+  for (const text of ['2026', 'true', '"x"', 'null']) assert.deepEqual(transcriptSegments(text, 10000).map(line => line.text), [text], text);
+});
+test('a structured transcript line over the limit is refused before a run is queued', t => {
+  const f = fixture(t), outputs = path.join(f.store.dir(f.meeting.id), 'outputs');
+  const long = JSON.stringify([{ source: 'system', startMs: 0, endMs: 1000, text: 'x'.repeat(16001) }]);
+  assert.throws(() => start(f, { transcript: long }), error => error.statusCode === 400 && /line 1 is longer than 16,000 characters/.test(error.message));
+  assert.deepEqual(fs.existsSync(outputs) ? fs.readdirSync(outputs) : [], [], 'no run was created');
+  assert.equal(f.manager.queue.length, 0);
+});
+test('the analysis preview names a damaged context pack and says none of it is used', t => {
+  const f = fixture(t), context = path.join(f.store.dir(f.meeting.id), 'context');
+  fs.mkdirSync(context, { recursive: true });
+  fs.writeFileSync(path.join(context, 'pack.json'), JSON.stringify({ schemaVersion: 1, glossary: [{ term: 'x'.repeat(49) }, { term: 'Valid' }], brief: 'Agenda', sources: [], origin: { by: 'agent', agent: 'codex' }, updatedAt: '2026-12-01T00:00:00.000Z' }));
+  const preview = f.manager.preview(f.meeting.id);
+  assert.match(preview.contextPack.error, /glossary\[0\]\.term is longer than 48 characters/);
+  assert.match(preview.contextPack.effect, /none of it/);
+  assert.equal(f.manager.preview(f.meeting.id, { includeContext: false }).contextPack.error !== undefined, true, 'the glossary is used even without background context');
+});

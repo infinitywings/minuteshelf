@@ -34,7 +34,10 @@ function exportPlan(archives, id, { audioSources = ['system', 'microphone'] } = 
     item.startSeconds = Math.max(0, item.startSeconds); end = Math.max(end, s.endPTS.seconds);
     if (s.kind === 'video') video.push(item);
     else {
-      const records = jsonLines(relativeFile(archives.dir(id), `raw/${s.index}`));
+      let index;
+      try { index = relativeFile(archives.dir(id), `raw/${s.index}`); }
+      catch (error) { if (error.statusCode === 404) throw fail(`Audio is missing its PTS index: ${s.file}. Without it the audio cannot be placed on the meeting timeline.`); throw error; }
+      const records = jsonLines(index);
       // Recovered WAVs may have an unfinished last original PTS entry.
       const complete = s.recovered ? records.filter(r => r.frameOffset + r.frames <= s.frames) : records;
       audio.push({ ...item, source: s.kind, sampleRate: s.sampleRate, spans: audioSpans(s, complete, origin) });

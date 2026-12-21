@@ -169,6 +169,9 @@ test('export plan preserves session duration, source options and PTS; rejects mi
   assert.equal(plan.audio[0].spans[0].startSeconds, 2); assert.deepEqual(plan.audioSources, ['system']);
   assert.equal(exportPlan(archives, m.id, { audioSources: [] }).audio.length, 0);
   fs.writeFileSync(path.join(raw, 'system-000001.pts.jsonl'), ''); assert.throws(() => exportPlan(archives, m.id), /PTS/);
+  // A missing index is named in plain words, never as a raw file-system error.
+  fs.rmSync(path.join(raw, 'system-000001.pts.jsonl'));
+  assert.throws(() => exportPlan(archives, m.id), error => error.statusCode === 400 && /missing its PTS index: system-000001\.wav/.test(error.message) && !/ENOENT|lstat|\//.test(error.message));
   atomicWrite(path.join(raw, 'capture-status.json'), JSON.stringify({ pid: process.pid, state: 'recording', updatedAt: new Date().toISOString() }));
   assert.throws(() => exportPlan(archives, m.id), /Stop/);
 });
