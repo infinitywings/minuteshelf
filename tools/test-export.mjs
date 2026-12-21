@@ -115,7 +115,12 @@ try {
   const gap = ((pause.pts.seconds + resume.pts.seconds) / 2) - plan.originPTS;
   const job = exports.start(m.id), completed = await wait(() => { const job = exports.jobs(m.id)[0]; return ['ready','failed','interrupted'].includes(job.status) && job; });
   assert.equal(completed.status, 'ready', completed.error);
-  const inspect = (file, times = [0.5, gap, manifest.durationSeconds - 0.5]) => JSON.parse(execFileSync(exportBinary, ['--inspect', file, '--sample-times', times.join(',')], { encoding: 'utf8' }));
+  // Sound is checked where the recorder delivered audio: under load its PTS index can start with a gap (seen from
+  // 0.067 to 0.733 s), which the export rightly keeps silent. The inspector reads 0.1 s around each time.
+  const runs = plan.audio.flatMap(part => part.spans.map(span => [span.startSeconds, span.startSeconds + span.frames / part.sampleRate])).sort((a, b) => a[0] - b[0]);
+  const sound = runs.find(([start, end]) => end - start >= 0.3 && end < gap - 0.2);
+  assert(sound, `No audio run before the pause: ${JSON.stringify(runs.slice(0, 5))}`);
+  const inspect = (file, times = [sound[0] + 0.15, gap, manifest.durationSeconds - 0.5]) => JSON.parse(execFileSync(exportBinary, ['--inspect', file, '--sample-times', times.join(',')], { encoding: 'utf8' }));
   const video = inspect(path.join(archives.dir(m.id), 'exports', job.id, 'meeting.mp4'));
   const audio = inspect(path.join(archives.dir(m.id), 'exports', job.id, 'recording.m4a'));
   assert.equal(video.videoTracks, 1); assert.equal(video.audioTracks, 1); assert.equal(audio.videoTracks, 0); assert.equal(audio.audioTracks, 1);
