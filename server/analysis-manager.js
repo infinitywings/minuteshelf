@@ -4,7 +4,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { atomicWrite, readJSON } = require('./archive-store');
 const { relativeFile } = require('./meeting-artifacts');
-const { exportPlan } = require('./media-export');
+const { exportPlan, audioRuns } = require('./media-export');
 const settingsAPI = require('./analysis-settings');
 const providerAPI = require('./analysis-providers');
 const mediaAPI = require('./analysis-media');
@@ -49,7 +49,9 @@ function transcriptSegments(value, durationMs) {
   // Text that is not a JSON object or array is plain text, also when it parses as JSON ("2026", "true").
   const raw = typeof value === 'string' ? (() => { let parsed; try { parsed = JSON.parse(value); } catch { return plain(value); } return parsed && typeof parsed === 'object' ? parsed : plain(value); })() : value;
   const segments = Array.isArray(raw) ? raw : raw?.segments;
-  if (!Array.isArray(segments) || !segments.length || segments.length > 20000) throw fail('Supply transcript text or a JSON array with text, startMs, and endMs.');
+  if (!Array.isArray(segments) || !segments.length) throw fail('Supply transcript text or a JSON array with text, startMs, and endMs.');
+  // An imported transcript only; a transcriber's output for a long meeting can have more lines.
+  if (typeof value === 'string' && segments.length > 20000) throw fail(`An imported transcript can have at most 20,000 lines; this one has ${segments.length.toLocaleString('en-US')}.`);
   const long = segments.findIndex(s => typeof s?.text === 'string' && s.text.length > MAX_LINE);
   if (long >= 0) throw fail(`Transcript line ${long + 1} is longer than 16,000 characters. Split it into shorter lines.`);
   // Meeting-time order before IDs are given: a transcriber may return its sources one after the other.
@@ -151,6 +153,11 @@ class AnalysisManager {
         inputs: this.uploadInputs(task, settings, plan, reviewed) });
     }
     if (Object.values(settings.tasks).every(c => c.provider === 'disabled')) throw fail('Enable at least one analysis provider in Settings → Analysis.');
+    if (settings.tasks.transcription.provider === 'local-qwen-ane') {
+      // The local transcriber (native/LocalSpeechCore.swift) takes at most 20,000 pieces of audio in one run.
+      const pieces = audioRuns(plan.audio).reduce((n, [start, end]) => n + Math.ceil(Math.round((end - start) * 16000) / (mediaAPI.CHUNK_SECONDS * 16000)), 0);
+      if (pieces > 20000) throw fail(`Local transcription would cut this recording's audio into ${pieces.toLocaleString('en-US')} pieces (up to ${mediaAPI.CHUNK_SECONDS} seconds each, and a new one at every break in the audio). The local transcriber takes at most 20,000 in one run. Import a transcript or use another speech provider for this recording.`);
+    }
     const revision = `${settingsAPI.revision(settings)}.${settingsAPI.revision({ uploads, reviewed })}`;
     return { settingsRevision: revision, reviewRevision: revision, uploads, durationSeconds: plan.durationSeconds,
       limits: { transcriptCharacters: MAX_IMPORTED, segmentCharacters: MAX_LINE, requestBytes: MAX_START_BYTES },

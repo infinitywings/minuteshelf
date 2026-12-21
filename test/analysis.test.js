@@ -359,3 +359,20 @@ test('the analysis preview names a damaged context pack and says none of it is u
   assert.match(preview.contextPack.effect, /none of it/);
   assert.equal(f.manager.preview(f.meeting.id, { includeContext: false }).contextPack.error !== undefined, true, 'the glossary is used even without background context');
 });
+test('local transcription that would need more than 20,000 audio pieces is refused at the preview, with the limit', t => {
+  // 20,001 one-second runs of system audio with a second of silence between them.
+  const spans = Array.from({ length: 20001 }, (_, i) => ({ startSeconds: 2 * i, frameOffset: i * 16000, frames: 16000 }));
+  const f = fixture(t, { exportPlan: () => ({ durationSeconds: 40002, audioSources: ['system'], audio: [{ path: 'raw/system-000001.wav', source: 'system', sampleRate: 16000, spans }], video: [] }) });
+  const settings = preferences(); settings.networkPolicy = 'local-only'; settings.tasks.summary = { ...disabled };
+  settings.tasks.transcription = { provider: 'local-qwen-ane', model: 'raymondchins/qwen3-asr-1.7b-coreml-ane', endpoint: '', authentication: 'none' }; f.setSettings(settings);
+  assert.throws(() => f.manager.preview(f.meeting.id), error => error.statusCode === 400 && /20,001 pieces/.test(error.message) && /at most 20,000/.test(error.message));
+  // The same audio in 30-second runs is far below the limit.
+  const fine = fixture(t, { exportPlan: () => ({ durationSeconds: 86400, audioSources: ['system'], audio: [{ path: 'raw/system-000001.wav', source: 'system', sampleRate: 16000, spans: [{ startSeconds: 0, frameOffset: 0, frames: 16000 * 86400 }] }], video: [] }) });
+  fine.setSettings(settings);
+  assert.doesNotThrow(() => fine.manager.preview(fine.meeting.id));
+});
+test('speech helper output is not capped at 20,000 lines; an imported transcript says its own limit', () => {
+  const lines = Array.from({ length: 20001 }, (_, i) => ({ text: `line ${i}`, startMs: i * 4000, endMs: i * 4000 + 3000, source: 'system' }));
+  assert.equal(transcriptSegments(lines, 20001 * 4000).length, 20001);
+  assert.throws(() => transcriptSegments(JSON.stringify(lines), 20001 * 4000), /at most 20,000 lines; this one has 20,001/);
+});
