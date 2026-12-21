@@ -47,8 +47,10 @@ function importedLines(text) {
 const IMPORT_TOLERANCE_MS = 250;
 function transcriptSegments(value, durationMs) {
   const plain = text => importedLines(text).map(piece => ({ text: piece, startMs: 0, endMs: durationMs, timingAccuracy: 'whole-meeting-import' }));
-  // Text that is not a JSON object or array is plain text, also when it parses as JSON ("2026", "true").
-  const raw = typeof value === 'string' ? (() => { let parsed; try { parsed = JSON.parse(value); } catch { return plain(value); } return parsed && typeof parsed === 'object' ? parsed : plain(value); })() : value;
+  // Pasted text is a structured transcript only when it is a JSON list of line objects, or an object with one under
+  // "segments". Anything else is plain text, also when it parses as JSON ("2026", "true", [1,2,3], {}).
+  const lineList = list => Array.isArray(list) && list.length > 0 && list.every(line => line && typeof line === 'object' && !Array.isArray(line));
+  const raw = typeof value === 'string' ? (() => { let parsed; try { parsed = JSON.parse(value); } catch { return plain(value); } return lineList(parsed) || lineList(parsed?.segments) ? parsed : plain(value); })() : value;
   const segments = Array.isArray(raw) ? raw : raw?.segments;
   if (!Array.isArray(segments) || !segments.length) throw fail('Supply transcript text or a JSON array with text, startMs, and endMs.');
   // An imported transcript only; a transcriber's output for a long meeting can have more lines.
