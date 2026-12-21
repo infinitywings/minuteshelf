@@ -57,10 +57,11 @@ function transcriptSegments(value, durationMs) {
   if (typeof value === 'string' && segments.length > 20000) throw fail(`An imported transcript can have at most 20,000 lines; this one has ${segments.length.toLocaleString('en-US')}.`);
   const long = segments.findIndex(s => typeof s?.text === 'string' && s.text.length > MAX_LINE);
   if (long >= 0) throw fail(`Transcript line ${long + 1} is longer than 16,000 characters. Split it into shorter lines.`);
-  // An imported line lies inside the recording: its start and its end, with a small tolerance for rounded times.
+  // An imported line lies inside the recording: it starts before the recording ends, and it ends within it, with a small
+  // tolerance for a rounded end time. A line that starts after the end is outside, however close.
   if (typeof value === 'string') {
-    const limit = durationMs + IMPORT_TOLERANCE_MS, outside = segments.findIndex(s => [s?.startMs, s?.endMs].map(Number).some(ms => ms > limit));
-    if (outside >= 0) throw fail(`Transcript line ${outside + 1} is outside the recording. Each line must start and end within the recording's ${(durationMs / 1000).toFixed(3)} seconds, with ${IMPORT_TOLERANCE_MS / 1000} seconds tolerance.`);
+    const outside = segments.findIndex(s => Number(s?.startMs) >= durationMs || Number(s?.endMs) > durationMs + IMPORT_TOLERANCE_MS);
+    if (outside >= 0) throw fail(`Transcript line ${outside + 1} is outside the recording. Each line must start before the recording's ${(durationMs / 1000).toFixed(3)} seconds end, and end within them, with ${IMPORT_TOLERANCE_MS / 1000} seconds tolerance for the end.`);
   }
   // Meeting-time order before IDs are given: a transcriber may return its sources one after the other.
   return segments.map(s => ({ s, startMs: Number(s.startMs), endMs: Number(s.endMs) })).sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs).map(({ s, startMs, endMs }, index) => {

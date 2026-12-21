@@ -407,13 +407,15 @@ test('local transcription that would need more than 20,000 audio pieces is refus
   fine.setSettings(settings);
   assert.doesNotThrow(() => fine.manager.preview(fine.meeting.id));
 });
-test('an imported line must start and end inside the recording, with the tolerance the error states', () => {
+test('an imported line must start before the recording ends and end inside it, with the tolerance the error states for the end', () => {
   const imported = lines => JSON.stringify(lines.map(([startMs, endMs]) => ({ text: 'late', startMs, endMs })));
   const outside = error => error.statusCode === 400 && /line 2/.test(error.message) && /0\.25 seconds/.test(error.message);
   assert.throws(() => transcriptSegments(imported([[0, 1000], [74500, 74999]]), 74000), outside, 'a line entirely after the end');
   assert.throws(() => transcriptSegments(imported([[0, 1000], [73000, 74251]]), 74000), outside, 'an end beyond the tolerance');
   assert.equal(transcriptSegments(imported([[0, 1000], [73000, 74250]]), 74000).length, 2, 'within the tolerance');
-  assert.equal(transcriptSegments(imported([[0, 1000], [74250, 74250]]), 74000).length, 2);
+  assert.throws(() => transcriptSegments(imported([[0, 1000], [74001, 74249]]), 74000), outside, 'a line that starts after the end, even within the tolerance');
+  assert.throws(() => transcriptSegments(imported([[0, 1000], [74000, 74000]]), 74000), outside, 'a line that starts at the end');
+  assert.equal(transcriptSegments(imported([[0, 1000], [73999, 74250]]), 74000).length, 2, 'a line that starts just before the end');
 });
 test('speech helper output is not capped at 20,000 lines; an imported transcript says its own limit', () => {
   const lines = Array.from({ length: 20001 }, (_, i) => ({ text: `line ${i}`, startMs: i * 4000, endMs: i * 4000 + 3000, source: 'system' }));
