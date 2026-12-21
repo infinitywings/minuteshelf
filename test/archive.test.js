@@ -445,3 +445,18 @@ test('a recovered WAV whose timing index covers none of it is unrecoverable with
   const plan = require('../server/media-export').exportPlan(store, m.id);
   assert.deepEqual(plan.audio.map(a => a.source), ['system']);
 });
+test('after Recover the meeting lasts until the last recovered sample, and playback, export and the page use that length', async t => {
+  // The recorder's last heartbeat said 2 s; the unfinished files hold 2.53 s of placed samples.
+  const { store, manifest: m, sessions } = crashedTwoSources(t, { seconds: 3, clock: 102, records: { microphone: 3, system: 3 } });
+  const raw = store.raw(m.id);
+  fs.writeFileSync(path.join(raw, 'system-000001.pts.jsonl'), [{ frameOffset: 0, frames: 100, pts: { seconds: 100 } }, { frameOffset: 100, frames: 100, pts: { seconds: 101 } },
+    { frameOffset: 200, frames: 53, pts: { seconds: 102 } }].map(r => JSON.stringify(r) + '\n').join(''));
+  store.refresh(m.id);
+  assert.equal(store.refresh(m.id).durationSeconds, 2, 'before Recover: the heartbeat');
+  await sessions.recover(m.id);
+  const after = store.refresh(m.id);
+  assert.equal(after.durationSeconds, 3, 'the microphone placed 3 s of samples');
+  const plan = require('../server/media-export').exportPlan(store, m.id);
+  assert.equal(plan.durationSeconds, after.durationSeconds, 'export and playback preparation make audio of the meeting length the page checks');
+  assert.equal(store.manifest(m.id).durationSeconds, 3, 'saved for agents');
+});

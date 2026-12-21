@@ -1,7 +1,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const { effectiveTimeline } = require('./archive-timeline');
+const { effectiveTimeline, meetingDuration } = require('./archive-timeline');
 
 function atomicWrite(file, content) {
   const temporary = `${file}.tmp-${crypto.randomUUID()}`;
@@ -172,9 +172,7 @@ class ArchiveStore {
     manifest.capture = !live && ['recording', 'paused', 'finalizing'].includes(status?.state)
       ? { ...status, state: manifest.interruptedTail.length ? 'needs-recovery' : manifest.status, endedBy: status.endedBy || 'recorder', endDetail: status.endDetail || RECORDER_GONE }
       : status;
-    const origin = manifest.timeline?.originPTS?.seconds;
-    const end = stopped?.endPTS?.seconds ?? status?.clockPTS?.seconds;
-    manifest.durationSeconds = Number.isFinite(origin) && Number.isFinite(end) ? Math.max(0, end - origin) : 0;
+    manifest.durationSeconds = meetingDuration(manifest, stopped?.endPTS?.seconds ?? status?.clockPTS?.seconds);
     manifest.bytes = [...stats.values()].reduce((n, stat) => n + (stat.isFile() ? stat.size : 0), 0);
     const json = JSON.stringify(manifest);
     if (json !== previous) this.save(manifest);

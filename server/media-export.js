@@ -4,6 +4,7 @@ const crypto = require('node:crypto');
 const { spawn, spawnSync } = require('node:child_process');
 const { atomicWrite, readJSON, indexRecords, isLive, audioSpans, JITTER_SECONDS } = require('./archive-store');
 const { relativeFile } = require('./meeting-artifacts');
+const { timelineMedia } = require('./archive-timeline');
 const fail = (message, statusCode = 400) => Object.assign(new Error(message), { statusCode });
 // The worker stops itself after 2 minutes without progress; this is the
 // server's backstop for a worker that cannot (a hung process, an old build).
@@ -23,30 +24,28 @@ function exportPlan(archives, id, { audioSources = ['system', 'microphone'] } = 
   if (!Array.isArray(audioSources) || audioSources.some(s => !['system', 'microphone'].includes(s))) throw fail('Invalid audio source.');
   const origin = manifest.timeline?.originPTS?.seconds;
   if (!Number.isFinite(origin)) throw fail('The recording has no unified timeline and cannot be merged safely.');
-  const segments = [...manifest.segments, ...(manifest.recovered || [])].filter(s => s.kind === 'video' || audioSources.includes(s.kind));
-  const video = [], audio = []; let end = origin;
+  const segments = timelineMedia(manifest).filter(s => s.kind === 'video' || audioSources.includes(s.kind));
+  const video = [], audio = [];
   for (const s of segments) {
     if (!Number.isFinite(s.startPTS?.seconds) || !Number.isFinite(s.endPTS?.seconds) || s.endPTS.seconds <= s.startPTS.seconds) throw fail('Invalid media time range.');
     const directory = s.recovered ? 'derived/recovery' : 'raw', relative = `${directory}/${s.file}`;
     relativeFile(archives.dir(id), relative);
     const item = { path: relative, startSeconds: s.startPTS.seconds - origin, durationSeconds: s.endPTS.seconds - s.startPTS.seconds };
     if (item.startSeconds < -JITTER_SECONDS) throw fail('Media PTS precedes the session origin.');
-    item.startSeconds = Math.max(0, item.startSeconds); end = Math.max(end, s.endPTS.seconds);
+    item.startSeconds = Math.max(0, item.startSeconds);
     if (s.kind === 'video') video.push(item);
     else {
       let index;
       try { index = relativeFile(archives.dir(id), `raw/${s.index}`); }
       catch (error) { if (error.statusCode === 404) throw fail(`Audio is missing its PTS index: ${s.file}. Without it the audio cannot be placed on the meeting timeline.`); throw error; }
-      const records = indexRecords(s, index);
-      // A recovered WAV that its index does not place is not on the timeline (Recover no longer keeps one).
-      if (s.recovered && !records.length) continue;
-      audio.push({ ...item, source: s.kind, sampleRate: s.sampleRate, spans: audioSpans(s, records, origin) });
+      audio.push({ ...item, source: s.kind, sampleRate: s.sampleRate, spans: audioSpans(s, indexRecords(s, index), origin) });
     }
   }
   if (!video.length && !audio.length) throw fail('No committed media is available to export.');
   video.sort((a, b) => a.startSeconds - b.startSeconds);
   const usedSources = [...new Set(audio.map(a => a.source))];
-  const durationSeconds = Math.max(end - origin, manifest.durationSeconds || 0);
+  // The meeting timeline's length (archive-timeline.js), which the page checks prepared audio against.
+  const durationSeconds = manifest.durationSeconds;
   if (!Number.isFinite(durationSeconds) || durationSeconds <= 0) throw fail('Unsupported meeting duration.');
   // The export and analysis helpers (native/ArchiveExport.swift, AnalysisMedia.swift, LocalSpeechCore.swift) take at most 24 hours.
   if (durationSeconds > MAX_DURATION_SECONDS) throw fail(`This recording is ${clock(durationSeconds)} long. Export and analysis handle at most 24 hours of one recording. The recorded files are kept unchanged.`);
@@ -87,7 +86,7 @@ function workerLive(state) {
 }
 function playbackRevision(archives, manifest) {
   const root = archives.dir(manifest.id);
-  const audio = [...manifest.segments, ...(manifest.recovered || [])].filter(s => ['system', 'microphone'].includes(s.kind));
+  const audio = timelineMedia(manifest).filter(s => ['system', 'microphone'].includes(s.kind));
   const files = audio.map(s => {
     const media = relativeFile(root, `${s.recovered ? 'derived/recovery' : 'raw'}/${s.file}`);
     const index = relativeFile(root, `raw/${s.index}`);
@@ -146,7 +145,7 @@ class MediaExports {
   playback(id, { create = false, retry = false } = {}) {
     const manifest = this.archives.refresh(id);
     if (['starting', 'recording', 'paused', 'finalizing'].includes(manifest.status) || isLive(this.archives.status(id))) return { status: 'recording' };
-    if (![...manifest.segments, ...(manifest.recovered || [])].some(s => ['system', 'microphone'].includes(s.kind))) return { status: 'video-only' };
+    if (!timelineMedia(manifest).some(s => ['system', 'microphone'].includes(s.kind))) return { status: 'video-only' };
     const revision = playbackRevision(this.archives, manifest);
     const job = this.jobStates(id).find(j => j.purpose === 'playback' && j.inputRevision === revision);
     const audio = job?.files?.find(f => f.path === `exports/${job.id}/recording.m4a`);

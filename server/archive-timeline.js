@@ -24,4 +24,20 @@ function effectiveTimeline(timeline, segments, events) {
       evidence: { eventFile: 'raw/capture_events.jsonl', timelineEventLine: offendingIndex + 1,
         stoppedFrameEventLine: offendingIndex + 2, earliestCommittedMediaPTS: earliest }, rawUnchanged: true } };
 }
-module.exports = { effectiveTimeline };
+// The meeting timeline, computed once when the manifest is refreshed: every consumer (page, playback, export, analysis,
+// agents) reads its length and media from here. The media on it: committed segments, recovered pictures, and recovered
+// audio its index places (audioSpans). The meeting lasts from the origin until the later of the recorder's last
+// known time and the end of that media, so recovered samples written after the last heartbeat are inside it.
+function timelineMedia(manifest) {
+  return [...(manifest.segments || []), ...(manifest.recovered || []).filter(r => r.kind === 'video' || r.audioSpans?.length)];
+}
+function mediaEnd(segment) {
+  return segment.audioSpans?.length ? Math.max(...segment.audioSpans.map(span => span[1])) : segment.endPTS?.seconds;
+}
+function meetingDuration(manifest, recorderEnd) {
+  const origin = manifest.timeline?.originPTS?.seconds;
+  if (!Number.isFinite(origin)) return 0;
+  const ends = [recorderEnd, ...timelineMedia(manifest).map(mediaEnd)].filter(Number.isFinite);
+  return ends.length ? Math.max(0, ...ends.map(end => end - origin)) : 0;
+}
+module.exports = { effectiveTimeline, timelineMedia, meetingDuration };
