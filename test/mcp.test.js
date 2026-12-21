@@ -240,9 +240,18 @@ test('status reports the app, the contract, counts, transcripts and access-off m
   assert.equal(status.appRunning, false);
   assert.deepEqual(status.meetings, { total: 8, readable: 3, withTranscript: 1, withScreens: 1, withSummary: 1, accessOff: ACCESS_OFF, unreadable: [ID.broken] });
   assert.equal(status.projects, 1);
-  write(path.join(context.root, 'server.lock'), { pid: process.pid, startedAt: new Date().toISOString() });
-  status = data(await server.call('status', {}));
-  assert.equal(status.appRunning, true);
+  // The lock as tools/desktop-server.js writes it: the owner is the pid whose start time matches. A stale lock whose
+  // pid now belongs to another process is not a running app. The service applies the same rule before it takes the lock.
+  const { lockDataDirectory } = require('../tools/desktop-server');
+  for (const [startedAt, running] of [[new Date(performance.timeOrigin).toISOString(), true], ['2001-01-01T00:00:00.000Z', false]]) {
+    write(path.join(context.root, 'server.lock'), { pid: process.pid, startedAt });
+    status = data(await server.call('status', {}));
+    assert.equal(status.appRunning, running, startedAt);
+    const other = fs.mkdtempSync(path.join(context.base, 'lock-')); write(path.join(other, 'server.lock'), { pid: process.pid, startedAt });
+    let taken = null; try { taken = lockDataDirectory(other); } catch (error) { assert.equal(error.code, 'DATA_DIRECTORY_IN_USE'); }
+    assert.equal(!taken, running, `the service agrees for ${startedAt}`); taken?.();
+  }
+  assert.deepEqual(status.recording, { active: false, proposalsWait: false });
 });
 
 test('lists meetings with filters, paging and access-off meetings by ID only', async t => {
@@ -992,4 +1001,44 @@ test('deleting a meeting with agent access off changes nothing an agent sees abo
   const after = await answers();
   assert.deepEqual(after, before);
   assert.doesNotMatch(JSON.stringify(after), /HIDDEN-|Recently Deleted|No readable/);
+});
+
+test('while a recording runs, status and every proposal answer say proposals wait until it is saved', async t => {
+  const context = fixture(t), server = start(t, context.link);
+  await server.request('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'claude-code', version: '2.1.296' } });
+  write(path.join(context.root, 'server.lock'), { pid: process.pid, startedAt: new Date(performance.timeOrigin).toISOString() });
+  // A live recorder status in a meeting with agent access off: that a recording runs is all it tells.
+  write(path.join(context.root, 'meetings', ID.hidden, 'raw', 'capture-status.json'), { pid: process.pid, state: 'recording', updatedAt: new Date().toISOString() });
+  const status = data(await server.call('status', {}));
+  assert.deepEqual(status.recording, { active: true, proposalsWait: true });
+  const proposed = data(await server.call('propose_context', contextArgs()));
+  assert.match(proposed.message, /recording is in progress[^.]*\. MinuteShelf applies proposals once the recording is saved/);
+  assert.doesNotMatch(proposed.message, /within a few seconds/);
+  const pending = data(await server.call('get_proposal', { proposal_id: proposed.proposalId }));
+  assert.equal(pending.status, 'pending');
+  assert.match(pending.message, /once the recording is saved/);
+  assert.doesNotMatch(JSON.stringify([status.recording, proposed, pending]), /HIDDEN|cccccccc/);
+  // Saved: no recording, and the usual answer.
+  write(path.join(context.root, 'meetings', ID.hidden, 'raw', 'capture-status.json'), { pid: process.pid, state: 'recorded', updatedAt: new Date().toISOString() });
+  assert.deepEqual(data(await server.call('status', {})).recording, { active: false, proposalsWait: false });
+  assert.match(data(await server.call('get_proposal', { proposal_id: proposed.proposalId })).message, /running now/);
+});
+
+test('retrying a rejected proposal says it was rejected and why', async t => {
+  const context = fixture(t), server = start(t, context.link), inbox = path.join(context.root, 'agent-inbox');
+  await server.request('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'claude-code', version: '2.1.296' } });
+  const first = data(await server.call('propose_context', contextArgs()));
+  // The app rejects it, as server/agent-inbox.js writes a receipt.
+  const pendingFile = path.join(inbox, 'pending', `${first.proposalId}.json`), proposal = JSON.parse(fs.readFileSync(pendingFile, 'utf8'));
+  const { payload, ...envelope } = proposal;
+  write(path.join(inbox, 'done', `${first.proposalId}.json`), { ...envelope, target: payload.target, payloadDigest: crypto.createHash('sha256').update(JSON.stringify(payload)).digest('hex'),
+    receipt: { status: 'rejected', reasons: ['The operator edited this meeting\'s context pack in MinuteShelf, so agent proposals do not replace it.'], processedAt: '2026-12-01T00:00:01.000Z', result: {} } });
+  fs.rmSync(pendingFile);
+  const again = data(await server.call('propose_context', contextArgs()));
+  assert.equal(again.status, 'rejected');
+  assert.equal(again.repeated, true);
+  assert.deepEqual(again.reasons, ['The operator edited this meeting\'s context pack in MinuteShelf, so agent proposals do not replace it.']);
+  assert.match(again.message, /already processed and rejected: The operator edited/);
+  assert.doesNotMatch(again.message, /already queued|validates and applies/);
+  assert.deepEqual(pendingFiles(context.root), [], 'nothing is queued again');
 });

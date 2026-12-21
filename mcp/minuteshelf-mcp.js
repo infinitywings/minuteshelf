@@ -10,6 +10,7 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { spawnSync } = require('node:child_process');
 
 const SERVER_NAME = 'minuteshelf';
 const MODERN_VERSIONS = ['2026-07-28'];
@@ -156,11 +157,47 @@ function contract(data) {
     dataDirectory: str(value.dataDirectory, 4096), dataDirectoryMatches: value.dataDirectory === data.real };
 }
 
+// The rule in tools/desktop-server.js (ownerRunning): a pid alone is not the app, because after a crash the pid can
+// belong to another process. The app is the pid whose start time matches the lock.
 function appRunning(data) {
   const lock = data.json(['server.lock']);
-  if (!object(lock)) return false;
-  if (!Number.isSafeInteger(lock.pid) || lock.pid <= 0) return false;
-  try { process.kill(lock.pid, 0); return true; } catch (error) { return error.code === 'EPERM'; }
+  if (!object(lock) || !Number.isSafeInteger(lock.pid) || lock.pid <= 0) return false;
+  try { process.kill(lock.pid, 0); } catch (error) { if (error.code === 'ESRCH') return false; }
+  const ps = spawnSync('/bin/ps', ['-o', 'lstart=', '-p', String(lock.pid)], { encoding: 'utf8' });
+  if (ps.error) return true;
+  const started = Date.parse(ps.stdout.trim());
+  return Number.isFinite(started) && Math.abs(started - Date.parse(lock.startedAt)) < 3000;
+}
+
+// Whether a recording starts, runs or is being saved: the rule in server/archive-store.js (isLive and active()). The
+// app's inbox applies no proposal until then. It says that a recording runs, never which meeting.
+const LIVE_STATES = ['starting', 'recording', 'paused', 'finalizing'];
+function recorderAlive(status) {
+  if (!Number.isSafeInteger(status.pid) || status.pid <= 0) return false;
+  try { process.kill(status.pid, 0); } catch { return false; }
+  // A stalled heartbeat: the pid may have been reused, so it must still be the recorder.
+  if (Date.now() - Date.parse(status.updatedAt) > 15000) {
+    const command = spawnSync('/bin/ps', ['-p', String(status.pid), '-o', 'comm='], { encoding: 'utf8' }).stdout?.trim() || '';
+    return /(?:^|\/)archivecap$/.test(command);
+  }
+  return true;
+}
+function recordingActive(data) {
+  return meetingIds(data).some(id => {
+    try {
+      const status = data.json(['meetings', id, 'raw', 'capture-status.json']);
+      if (object(status) && LIVE_STATES.includes(status.state) && recorderAlive(status)) return true;
+      // A recorder just launched has no status yet.
+      if (object(status) && status.state !== 'starting') return false;
+      const manifest = data.json(['meetings', id, 'manifest.json']);
+      return object(manifest) && manifest.status === 'starting' && Date.now() - Date.parse(manifest.createdAt) <= 30000;
+    } catch (error) { if (!(error instanceof ToolError)) console.error(`minuteshelf-mcp: ${id}: ${error.message}`); return false; } // A damaged meeting is not a recording.
+  });
+}
+// When a waiting proposal is applied.
+function whenApplied(data) {
+  if (recordingActive(data)) return 'A recording is in progress now. MinuteShelf applies proposals once the recording is saved.';
+  return appRunning(data) ? 'The app is running now, so it applies it within a few seconds.' : 'The app is not running now; it applies it when the operator opens MinuteShelf.';
 }
 
 function projects(data) {
@@ -378,13 +415,21 @@ function propose(context, kind, clientRequestId, payload) {
       if (!existing) throw new ToolError(`The inbox already holds another proposal file named ${id}.json that MinuteShelf cannot read, so nothing was queued. Use a new client_request_id.`);
     }
   }
-  const running = appRunning(data);
-  return { proposalId: id, status: existing ? existing.status : 'pending', ...(existing ? { repeated: true } : {}),
-    ...(kind === 'upcoming-meeting' ? { upcomingId: upcomingIdFor(id) } : {}), appRunning: running,
-    message: `${existing ? 'This proposal was already queued' : 'Queued for MinuteShelf'}. The app validates and applies it when it is running`
-      + `${running ? ' (it is running now, so within a few seconds)' : ' (it is not running now; it will when the operator opens it)'}. Call get_proposal with ${id} to see whether it was applied or rejected, and why.`
+  const status = existing ? existing.status : 'pending', base = { proposalId: id, status, ...(existing ? { repeated: true } : {}),
+    ...(kind === 'upcoming-meeting' ? { upcomingId: upcomingIdFor(id) } : {}) };
+  // A retry of a processed proposal answers with its outcome, as get_proposal would.
+  if (status !== 'pending') {
+    const { reasons, result } = outcome(existing.proposal.receipt);
+    return { ...base, reasons, result, message: status === 'applied'
+      ? `This proposal was already processed and applied${reasons.length ? `, with notes: ${reasons.join(' ')}` : '.'} Nothing new was queued.`
+      : `This proposal was already processed and rejected: ${reasons.join(' ') || 'no reason was recorded.'} Nothing new was queued. Fix the content and send it with a new client_request_id.` };
+  }
+  return { ...base, appRunning: appRunning(data), proposalsWait: recordingActive(data),
+    message: `${existing ? 'This proposal was already queued' : 'Queued for MinuteShelf'}. The app validates and applies it. ${whenApplied(data)} Call get_proposal with ${id} to see whether it was applied or rejected, and why.`
       + (kind === 'upcoming-meeting' ? ` Once applied, the upcoming meeting has the ID ${upcomingIdFor(id)}; propose_context can target it now.` : '') };
 }
+const outcome = receipt => ({ reasons: strings(object(receipt) ? receipt.reasons : [], 1000, 50),
+  result: { upcomingId: str(receipt?.result?.upcomingId, 40), meetingId: str(receipt?.result?.meetingId, 100) } });
 
 // ---------- Result shaping ----------
 
@@ -566,7 +611,9 @@ const TOOLS = [
     description: 'Whether MinuteShelf data is available to agents: app running, data folder, contract, meeting counts, how many meetings have a transcript, and which meetings have agent access off. Call this first.',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
     run(_, { data }) {
-      const state = contract(data), base = { server: { name: SERVER_NAME, version: VERSION }, dataDirectory: data.real || data.requested, appRunning: appRunning(data), contract: state };
+      const state = contract(data), active = state.ok && recordingActive(data);
+      const base = { server: { name: SERVER_NAME, version: VERSION }, dataDirectory: data.real || data.requested, appRunning: appRunning(data),
+        recording: { active, proposalsWait: active }, contract: state };
       if (!state.ok) return { isError: true, content: [{ type: 'text', text: `MinuteShelf data is not available to agents. ${state.error}` }, { type: 'text', text: JSON.stringify(base) }] };
       const { index, readable, off, unreadable } = catalog(data), warnings = [], summaries = readable.map(m => summaryOf(m, data, warnings));
       return plainResult({ ...base, projects: index.list.length, upcomingMeetings: upcomingMeetings(data).length,
@@ -759,8 +806,8 @@ const TOOLS = [
       if (meetingOff(data, meetingId)) return plainResult({ proposalId: args.proposal_id, kind: str(proposal.kind, 40), meetingId, agentAccess: 'off',
         message: 'The operator switched off agent access for this meeting in MinuteShelf. Nothing else about it, or about this proposal, is available.' });
       return plainResult({ proposalId: args.proposal_id, kind: str(proposal.kind, 40), status, createdAt: str(proposal.createdAt, 40),
-        ...(status === 'pending' ? { appRunning: appRunning(data), message: 'MinuteShelf has not processed this proposal yet. It does when the app is running.' }
-          : { reasons: strings(receipt.reasons, 1000, 50), result: { upcomingId: str(receipt.result?.upcomingId, 40), meetingId: str(receipt.result?.meetingId, 100) }, processedAt: str(receipt.processedAt, 40) }) });
+        ...(status === 'pending' ? { appRunning: appRunning(data), proposalsWait: recordingActive(data), message: `MinuteShelf has not processed this proposal yet. ${whenApplied(data)}` }
+          : { ...outcome(receipt), processedAt: str(receipt.processedAt, 40) }) });
     } }
 ];
 const TOOL_BY_NAME = new Map(TOOLS.map(tool => [tool.name, tool]));
