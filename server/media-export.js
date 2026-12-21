@@ -4,7 +4,7 @@ const crypto = require('node:crypto');
 const { spawn, spawnSync } = require('node:child_process');
 const { atomicWrite, readJSON, indexRecords, isLive, audioSpans, JITTER_SECONDS } = require('./archive-store');
 const { relativeFile } = require('./meeting-artifacts');
-const { timelineMedia } = require('./archive-timeline');
+const { timelineMedia, meetingDuration } = require('./archive-timeline');
 const fail = (message, statusCode = 400) => Object.assign(new Error(message), { statusCode });
 // The worker stops itself after 2 minutes without progress; this is the
 // server's backstop for a worker that cannot (a hung process, an old build).
@@ -83,6 +83,11 @@ function exportPlan(archives, id, { audioSources = ['system', 'microphone'], aud
     interruptedTail: manifest.interruptedTail, rawUnchanged: true };
 }
 const MAX_DURATION_SECONDS = 86400;
+// How far after the recorder's last report (its heartbeat, written every second apart from the media queue, or its
+// stop) recovered media may reach. An unfinished file holds what was written before the recorder ended, about a
+// second past its last report; 60 s, the longest segment a recording can use, leaves room for a stalled report. An
+// index that places samples later than that is not trusted: it would stretch the meeting by its error.
+const RECOVERY_REACH_SECONDS = 60;
 const tailName = file => file.replace('-recovered', '.partial');
 // What the operator reads when a recovered file is not used. Each names the problem and what it means.
 function refusalReason(error, r) {
@@ -92,23 +97,30 @@ function refusalReason(error, r) {
     case 'missing': return 'Its recovered copy is missing from the meeting folder. Try recovery again to make it again.';
     case 'before-origin': return `Its ${r.kind === 'video' ? 'picture is' : 'audio is'} timed before the recording started, so it cannot be placed on the meeting timeline.`;
     case 'index': return `Its timing index (${base}.pts.jsonl) is missing or does not run continuously from its first sample, so the audio cannot be placed on the meeting timeline.`;
+    case 'reach': return `Its media is timed ${clock(error.reachSeconds)} after the recorder last reported, more than the ${RECOVERY_REACH_SECONDS} s an unfinished file can hold, so its timing is not trusted.`;
+    case 'duration': return 'With it the recording would be longer than 24 hours, more than export and analysis handle.';
     case 'overlap': return `It overlaps ${error.files.find(file => file !== r.file) || r.file}, recorded media of the same source, by ${error.overlapSeconds.toFixed(1)} s, so both cannot be placed on the meeting timeline.`;
     default: return `It cannot be placed on the meeting timeline: ${error.message}`;
   }
 }
 // Recovered media join the meeting only while the meeting, with them, still plans as playback, export and analysis
 // plan it: each recovered file, in the order it was recovered, is placed by planItem with the saved segments and the
-// files admitted before it. A file that does not fit is refused with the reason, as { file: its unfinished file,
-// reason }, and the rest of the meeting is planned without it. Saved segments are never refused.
-function admitRecovered(root, manifest) {
+// files admitted before it, within RECOVERY_REACH_SECONDS of the later of the recorder's last report (recorderEnd)
+// and the saved media. A file that does not fit is refused with the reason, as { file: its unfinished file, reason },
+// and the rest of the meeting is planned without it. Saved segments are never refused.
+function admitRecovered(root, manifest, recorderEnd) {
   const origin = manifest.timeline?.originPTS?.seconds, recovered = manifest.recovered || [];
   if (!Number.isFinite(origin) || !recovered.length) return { recovered, refused: [] };
   const placed = manifest.segments.flatMap(s => { try { return [planItem(root, s, origin)]; } catch { return []; } });
+  const itemEnd = item => item.source ? Math.max(...item.spans.map(span => span.startSeconds + span.frames / item.sampleRate)) : item.startSeconds + item.durationSeconds;
+  const reach = Math.max(Number.isFinite(recorderEnd) ? recorderEnd - origin : -Infinity, ...placed.map(itemEnd));
   const overlaps = items => { try { checkOverlaps(items.filter(i => !i.source), items.filter(i => i.source)); return null; } catch (error) { if (error.problem) return error; throw error; } };
   const admitted = [], refused = [];
   for (const r of recovered) {
     try {
       const item = planItem(root, r, origin);
+      if (Number.isFinite(reach) && itemEnd(item) - reach > RECOVERY_REACH_SECONDS) throw problem('Recovered media lies too far after the recording ended.', 'reach', { reachSeconds: itemEnd(item) - reach });
+      if (meetingDuration({ ...manifest, recovered: [...admitted, r] }, recorderEnd) > MAX_DURATION_SECONDS) throw problem('The recording would be longer than 24 hours.', 'duration');
       const overlap = !overlaps(placed) && overlaps([...placed, item]);
       if (overlap) throw overlap;
       admitted.push(r); placed.push(item);

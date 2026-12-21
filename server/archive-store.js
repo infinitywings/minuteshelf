@@ -155,10 +155,11 @@ class ArchiveStore {
     });
     if (Array.isArray(manifest.recovered)) manifest.recovered = manifest.recovered.map(r => ({ ...r, ...this.recordedSpans(r, raw, stats, cached, sidecars) }));
     manifest.timeline = effectiveTimeline(manifest.timeline, manifest.segments, events);
+    const stopped = events.findLast(e => e.event === 'stopped'), recorderEnd = stopped?.endPTS?.seconds ?? status?.clockPTS?.seconds;
     // Recovered media stay on the meeting timeline only while playback, export and analysis can use them; a file
     // that cannot be placed moves to unrecoverable with the reason, including one an earlier version recovered.
     if (Array.isArray(manifest.recovered) && manifest.recovered.length) {
-      const { recovered, refused } = require('./media-export').admitRecovered(this.dir(id), manifest);
+      const { recovered, refused } = require('./media-export').admitRecovered(this.dir(id), manifest, recorderEnd);
       const moved = new Set(refused.map(item => item.file));
       manifest.recovered = recovered;
       manifest.unrecoverable = [...(Array.isArray(manifest.unrecoverable) ? manifest.unrecoverable : []).filter(item => !moved.has(item?.file)), ...refused];
@@ -173,7 +174,6 @@ class ArchiveStore {
     manifest.gaps = events.filter(e => ['gap', 'gap-end', 'error', 'warning', 'pause', 'resume', 'mic'].includes(e.event)
       || (e.event === 'frame-state' && !e.usable));
     manifest.bookmarks = events.filter(e => e.event === 'bookmark');
-    const stopped = events.findLast(e => e.event === 'stopped');
     if (live) manifest.status = status.state;
     else if (stopped) manifest.status = stopped.clean && !manifest.interruptedTail.length && !unrecoverable.size ? 'recorded' : 'partial';
     else if (manifest.status !== 'starting' || Date.now() - Date.parse(manifest.createdAt) > 30000) {
@@ -186,7 +186,7 @@ class ArchiveStore {
     manifest.capture = !live && ['recording', 'paused', 'finalizing'].includes(status?.state)
       ? { ...status, state: manifest.interruptedTail.length ? 'needs-recovery' : manifest.status, endedBy: status.endedBy || 'recorder', endDetail: status.endDetail || RECORDER_GONE }
       : !live && status?.state === 'needs-recovery' && !manifest.interruptedTail.length ? { ...status, state: manifest.status } : status;
-    manifest.durationSeconds = meetingDuration(manifest, stopped?.endPTS?.seconds ?? status?.clockPTS?.seconds);
+    manifest.durationSeconds = meetingDuration(manifest, recorderEnd);
     manifest.recordedSpans = recordedSpans(manifest);
     manifest.bytes = [...stats.values()].reduce((n, stat) => n + (stat.isFile() ? stat.size : 0), 0);
     const json = JSON.stringify(manifest);

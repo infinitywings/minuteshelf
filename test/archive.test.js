@@ -347,7 +347,8 @@ test('a second Recover after every tail was recovered changes nothing', async t 
 });
 test('recovered audio lists the spans its samples cover, as committed audio does', async t => {
   const {store,manifest:m}=killedRecorder(t), raw=store.raw(m.id), sessions=new SessionManager(store,defaults,'/does/not/exist');
-  // 42 s and 30 s of samples at 100 Hz, one second apart in PTS.
+  // 42 s and 30 s of samples at 100 Hz, one second apart in PTS; the recorder last reported at 172 s.
+  atomicWrite(path.join(raw,'capture-status.json'),JSON.stringify({...store.status(m.id),clockPTS:{seconds:172}}));
   const frames=7200, wav=Buffer.alloc(44+frames*2); wav.write('RIFF',0); wav.write('WAVEfmt ',8); wav.writeUInt32LE(16,16); wav.writeUInt16LE(1,20); wav.writeUInt16LE(1,22);
   wav.writeUInt32LE(100,24); wav.writeUInt32LE(200,28); wav.writeUInt16LE(2,32); wav.writeUInt16LE(16,34); wav.write('data',36);
   fs.writeFileSync(path.join(raw,'microphone-000001.partial.wav'),wav);
@@ -611,6 +612,31 @@ test('a meeting an earlier build recovered into an unplayable state is repaired 
   const retried = await recoverAndPlan(store, sessions, m.id, { retryUnrecoverable: true });
   assert.deepEqual(retried.after.unrecoverable, []);
   assert.deepEqual(retried.plan.audio.map(a => a.source).sort(), ['microphone', 'system']);
+});
+test('recovered audio placed far after the recorder last reported does not stretch the meeting', async t => {
+  const { store, manifest: m, sessions } = crashedTwoSources(t); // Last heartbeat at 102 s.
+  placeTail(store.raw(m.id), 'system', 2, { start: 3700 });
+  store.refresh(m.id);
+  const { results, after, reasons, plan } = await recoverAndPlan(store, sessions, m.id);
+  assert.equal(results['system-000002.partial.wav']?.[0], 'unrecoverable');
+  assert.match(reasons['system-000002.partial.wav'], /after the recorder last reported/);
+  assert.equal(after.durationSeconds, 4, 'the meeting ends with the media that fit, not an hour later');
+  assert.equal(plan.durationSeconds, 4);
+  // Within a minute of the last report: kept, as samples written before the recorder ended are.
+  const near = crashedTwoSources(t);
+  placeTail(near.store.raw(near.manifest.id), 'system', 2, { start: 150 });
+  near.store.refresh(near.manifest.id);
+  assert.equal((await recoverAndPlan(near.store, near.sessions, near.manifest.id)).after.unrecoverable.length, 0);
+});
+test('a recovered file that would make the recording longer than 24 hours is unrecoverable when no recorder report bounds it', async t => {
+  const { store, manifest: m, sessions } = crashedTwoSources(t), raw = store.raw(m.id);
+  atomicWrite(path.join(raw, 'capture-status.json'), JSON.stringify({ ...store.status(m.id), clockPTS: undefined }));
+  placeTail(raw, 'system', 2, { start: 100 + 25 * 3600 });
+  store.refresh(m.id);
+  const { reasons, after, plan } = await recoverAndPlan(store, sessions, m.id);
+  assert.match(reasons['system-000002.partial.wav'], /longer than 24 hours/);
+  assert.equal(after.durationSeconds, 4);
+  assert.deepEqual(plan.audio.map(a => a.source).sort(), ['microphone', 'system']);
 });
 test('a recorder that saved "needs-recovery" itself shows the meeting status once nothing is left to recover', async t => {
   // The recorder's watchdog stopped it: it wrote its own final status and a stopped event that asks for recovery.
