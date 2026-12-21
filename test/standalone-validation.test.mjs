@@ -130,6 +130,18 @@ test('the skills can be followed literally without a failed call', () => {
   assert.match(prep, /number of terms you proposed/, 'the receipt does not count the terms');
 });
 
+// Retesters: a proposal rejected because the operator edited the pack, or for
+// low disk or the proposal quota, read as "fix the content and resend". Only a
+// reason about the content itself is fixed and sent again.
+test('meeting-prep resends a rejected proposal only to fix its content', () => {
+  const prep = fs.readFileSync(path.join(integrations, 'claude-code/plugins/minuteshelf/skills/meeting-prep/SKILL.md'), 'utf8');
+  const rejected = prep.split('\n').find(line => /^\s*- rejected:/.test(line));
+  assert.ok(rejected, 'meeting-prep has a rejected branch');
+  for (const reason of [/edited the context/, /5 GB free/, /64 MB/]) assert.match(rejected, reason, `the rejected branch names ${reason} as a reason not to resend`);
+  assert.match(rejected, /same content[^\n]*new `client_request_id`/, 'a new client_request_id does not make the same content a fix');
+  assert.match(rejected, /reasons[^\n]*not[^\n]*message/, 'the reasons decide, not the generic advice in a message');
+});
+
 test('the docs say what a glossary can get wrong', () => {
   for (const file of ['../docs/INSTALL.md', '../README.md']) {
     const paragraph = fs.readFileSync(path.join(import.meta.dirname, file), 'utf8').split('\n').find(line => line.startsWith('**What a glossary can get wrong.**'));
