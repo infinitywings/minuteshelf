@@ -191,6 +191,12 @@ test('inventory skips atomic-write temporaries and files that vanish between lis
   assert(!paths.includes('raw/capture-diagnostics.json'));
   assert.throws(() => artifacts.file(m.id, 'raw/capture-status.json.sb-1a2b3c4d-Xy12Zz'), { statusCode: 404 });
 });
+test('the recorder output log is not one of the meeting files', t => {
+  const { archives, artifacts, m } = fixture(t);
+  fs.writeFileSync(path.join(archives.dir(m.id), 'recorder-output.log'), '');
+  assert(!artifacts.inventory(m.id).entries.some(e => e.path === 'recorder-output.log'));
+  assert.throws(() => artifacts.file(m.id, 'recorder-output.log'), { statusCode: 404 });
+});
 test('downloading a zero-byte artifact returns an empty 200 response', async t => {
   const { root, archives, m } = fixture(t);
   fs.writeFileSync(path.join(archives.dir(m.id), 'outputs', 'empty.txt'), '');
