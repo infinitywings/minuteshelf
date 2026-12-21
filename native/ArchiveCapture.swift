@@ -868,14 +868,16 @@ final class ArchiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         }
         timer.resume()
     }
-    // Media queue. How long each source has been in its state, in recording
-    // time: the clock stands still before the start and while paused, and a
-    // state interrupted by a pause continues counting after Resume.
-    var sourceStates: [String: (state: String, seconds: Double)] = [:]
+    // Media queue. How long each source has been in its state, and how long
+    // it has been continuously not delivering across changes between trouble
+    // states, in recording time: the clock stands still before the start and
+    // while paused, and a count interrupted by a pause continues after Resume.
+    var sourceStates: [String: (state: String, seconds: Double, trouble: Double)] = [:]
     var sourceStatesSampledAt: CMTime?
     // Per selected audio source: whether buffers are arriving now, the age of
     // the last written buffer, how long it has been in its state, and a level
     // that is zero unless live.
+    static let audioTrouble: Set<String> = ["waiting", "stalled", "restarting", "unavailable"]
     func audioSourceStatus() -> [String: [String: Any]] {
         let now = CMClockGetTime(CMClockGetHostTimeClock())
         let counting = hasStarted && !paused
@@ -891,13 +893,17 @@ final class ArchiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
             else if case .reconnecting? = audioLink { state = "restarting" }
             else if let age = age { state = age < 1.5 ? "live" : "stalled" }
             else { state = "waiting" }
-            var seconds = 0.0
+            var seconds = 0.0, trouble = 0.0
             if state != "paused" {
                 let previous = sourceStates[source]
                 seconds = previous?.state == state ? previous!.seconds + elapsed : 0
-                sourceStates[source] = (state, seconds)
+                if Self.audioTrouble.contains(state) {
+                    trouble = Self.audioTrouble.contains(previous?.state ?? "") ? previous!.trouble + elapsed : 0
+                }
+                sourceStates[source] = (state, seconds, trouble)
             }
-            var entry: [String: Any] = ["state": state, "stateSeconds": seconds, "level": state == "live" ? level[source] ?? 0 : 0]
+            var entry: [String: Any] = ["state": state, "stateSeconds": seconds, "troubleSeconds": trouble,
+                "level": state == "live" ? level[source] ?? 0 : 0]
             if let age = age { entry["lastWriteAgeSeconds"] = age }
             result[source] = entry
         }
@@ -968,9 +974,7 @@ final class ArchiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         }
         if free < 100_000_000 && !stopping { abort("Less than 100 MB free; recording stopped to finalize existing media") }
         // The shared rule: a source in trouble for 10 seconds of recording time.
-        let audioInterrupted = audioSources.values.contains {
-            ["waiting", "stalled", "restarting", "unavailable"].contains($0["state"] as? String) && ($0["stateSeconds"] as? Double ?? 0) >= 10
-        }
+        let audioInterrupted = audioSources.values.contains { ($0["troubleSeconds"] as? Double ?? 0) >= 10 }
         let title = stopping ? "◌ Saving" : (!hasStarted ? "◌ Preparing to Record" : (paused ? "Ⅱ Recording Paused" : (!hasUsableVideo ? "⚠ Recording · Video Unavailable"
             : (audioInterrupted ? "⚠ Recording · Audio Interrupted" : (micEnabled ? "● Recording · Mic On" : "● Recording · Mic Off")))))
         let warning = videoWarning, micOn = micEnabled, saving = stopping

@@ -316,10 +316,15 @@ import WebKit
     // Each enabled audio source is announced like the picture: once after about
     // ten seconds of trouble, once when it returns, throttled, never for pause or off.
     @MainActor static func audioLossNotifications() throws {
-        func active(_ status: String = "recording", mic: String? = "live", system: String? = "live", pictureMissing: Double? = nil) -> [String: Any] {
+        // `trouble` is what the recorder reports as troubleSeconds for a source
+        // that is not delivering; a live, off or paused source reports 0.
+        func active(_ status: String = "recording", mic: String? = "live", system: String? = "live", pictureMissing: Double? = nil, trouble: Double = 0) -> [String: Any] {
+            func entry(_ state: String) -> [String: Any] {
+                ["state": state, "lastWriteAgeSeconds": 0.1, "troubleSeconds": RecordingAttention.audioTrouble.contains(state) ? trouble : 0]
+            }
             var sources: [String: Any] = [:]
-            if let mic { sources["microphone"] = ["state": mic, "lastWriteAgeSeconds": 0.1] }
-            if let system { sources["system"] = ["state": system, "lastWriteAgeSeconds": 0.1] }
+            if let mic { sources["microphone"] = entry(mic) }
+            if let system { sources["system"] = entry(system) }
             var capture: [String: Any] = ["state": status, "audioSources": sources]
             if let pictureMissing { capture["pictureMissingSeconds"] = pictureMissing }
             return ["id": "meeting-3", "title": "Design review", "status": status, "capture": capture]
@@ -329,16 +334,16 @@ import WebKit
         let notifier = FakeNotifier(), attention = RecordingAttention(notifier: notifier)
         attention.observe(active: [active()], at: at(0))
         for (offset, state) in [(2.0, "stalled"), (4.0, "restarting"), (6.0, "unavailable"), (8.0, "stalled")] {
-            attention.observe(active: [active(system: state)], at: at(offset))
+            attention.observe(active: [active(system: state, trouble: offset - 2)], at: at(offset))
         }
         try check(notifier.posted.isEmpty, "Audio trouble shorter than about ten seconds does not notify")
-        attention.observe(active: [active(system: "stalled")], at: at(12))
+        attention.observe(active: [active(system: "stalled", trouble: 10)], at: at(12))
         try check(notifier.posted.count == 1, "About ten seconds of stalled, restarting or unavailable system audio notifies once")
         try check(notifier.posted.last?.identifier == "system-audio-meeting-3", "System audio notices have their own identifier")
         try check(notifier.posted.last?.title == "System audio is not being recorded", "The notification names the lost source")
         try check(notifier.posted.last?.body.contains("Design review") == true, "The notification names the meeting")
         try check(notifier.posted.last?.body.contains("The picture and microphone continue to record.") == true, "The notification says the picture and the other source continue")
-        attention.observe(active: [active(system: "unavailable")], at: at(40))
+        attention.observe(active: [active(system: "unavailable", trouble: 38)], at: at(40))
         try check(notifier.posted.count == 1, "A continuing audio loss is not repeated")
         attention.observe(active: [active("paused", mic: "paused", system: "paused")], at: at(42))
         try check(notifier.posted.count == 1, "Pausing is not reported as audio returning")
@@ -346,11 +351,11 @@ import WebKit
         try check(notifier.posted.count == 2 && notifier.posted.last?.title == "System audio is recording again", "Returning system audio notifies")
         try check(notifier.posted.last?.identifier == "system-audio-meeting-3", "The return notice replaces the loss notice")
         // Flapping: a second loss within two minutes of the first notice stays quiet.
-        for offset in stride(from: 46.0, through: 60.0, by: 2) { attention.observe(active: [active(system: "stalled")], at: at(offset)) }
+        for offset in stride(from: 46.0, through: 60.0, by: 2) { attention.observe(active: [active(system: "stalled", trouble: offset - 46)], at: at(offset)) }
         attention.observe(active: [active()], at: at(62))
         try check(notifier.posted.count == 2, "A flapping audio source cannot spam notifications")
         // The microphone, with the picture also missing and system audio fine.
-        for offset in stride(from: 70.0, through: 82.0, by: 2) { attention.observe(active: [active(mic: "stalled", pictureMissing: 30)], at: at(offset)) }
+        for offset in stride(from: 70.0, through: 82.0, by: 2) { attention.observe(active: [active(mic: "stalled", pictureMissing: 30, trouble: offset - 70)], at: at(offset)) }
         let micNotice = notifier.posted.last { $0.identifier == "microphone-meeting-3" }
         try check(micNotice?.title == "Microphone is not being recorded", "Microphone loss notifies with its own title")
         try check(micNotice?.body.contains("System audio continues to record.") == true, "The microphone notice says system audio continues")
@@ -361,21 +366,22 @@ import WebKit
         for offset in stride(from: 62.0, through: 120.0, by: 2) { still.observe(active: [active("paused", mic: "paused", system: "paused")], at: at(offset)) }
         try check(quiet.posted.isEmpty, "A microphone turned off or a paused recording never notifies")
         // Turning a lost microphone off is the user's choice, not a return.
-        for offset in stride(from: 122.0, through: 134.0, by: 2) { still.observe(active: [active(mic: "stalled")], at: at(offset)) }
+        for offset in stride(from: 122.0, through: 134.0, by: 2) { still.observe(active: [active(mic: "stalled", trouble: offset - 122)], at: at(offset)) }
         try check(quiet.posted.count == 1, "A stalled microphone notifies")
         still.observe(active: [active(mic: "off")], at: at(136))
         try check(quiet.posted.count == 1, "Turning the microphone off sends no return notice")
         // A selected source that never delivers sound after the start counts as lost.
         let silent = FakeNotifier(), waiting = RecordingAttention(notifier: silent)
         waiting.observe(active: [active(mic: "waiting", system: nil)], at: at(0))
-        waiting.observe(active: [active(mic: "waiting", system: nil)], at: at(4))
+        waiting.observe(active: [active(mic: "waiting", system: nil, trouble: 4)], at: at(4))
         try check(silent.posted.isEmpty, "Waiting for the first sound at the start does not notify")
-        waiting.observe(active: [active(mic: "waiting", system: nil)], at: at(11))
+        waiting.observe(active: [active(mic: "waiting", system: nil, trouble: 11)], at: at(11))
         try check(silent.posted.first?.title == "Microphone is not being recorded", "A microphone that never delivers sound notifies")
         try check(silent.posted.first?.body.contains("The picture continues to record.") == true && silent.posted.first?.body.contains("System audio") == false,
                   "A source that was not selected is not mentioned")
-        // The recorder's stateSeconds counts trouble that began before the app
-        // first saw the recording, for example after the app was relaunched.
+        // The recorder's count covers trouble that began before the app first saw
+        // the recording, for example after a relaunch. A recorder that does not
+        // report troubleSeconds is read by its stateSeconds.
         let late = FakeNotifier(), relaunched = RecordingAttention(notifier: late)
         var long = active(mic: "waiting", system: nil)
         var capture = long["capture"] as! [String: Any]
@@ -383,6 +389,15 @@ import WebKit
         long["capture"] = capture
         relaunched.observe(active: [long], at: at(0))
         try check(late.posted.first?.title == "Microphone is not being recorded", "A source waiting for 42 seconds notifies at the first poll")
+        // A loss that went from restarting to unavailable one second ago is
+        // still one loss: the recorder's troubleSeconds decides.
+        let switched = FakeNotifier(), changed = RecordingAttention(notifier: switched)
+        var moved = active(mic: "live", system: nil)
+        var movedCapture = moved["capture"] as! [String: Any]
+        movedCapture["audioSources"] = ["microphone": ["state": "unavailable", "stateSeconds": 1.0, "troubleSeconds": 11.0]]
+        moved["capture"] = movedCapture
+        changed.observe(active: [moved], at: at(0))
+        try check(switched.posted.first?.title == "Microphone is not being recorded", "Trouble across a state change notifies at 10 seconds")
     }
 
     // The recording bar warning is readable small text in light and dark mode,

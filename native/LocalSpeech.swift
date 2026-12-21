@@ -182,8 +182,8 @@ struct DecodedWindow {
     let hitTokenLimit: Bool
     let headerCorrected: Bool
     let rejectedHeaderToken: Int?
-    /// "kept" or "rejected" when a glossary decode was tried for this window; nil otherwise.
-    var glossary: String? = nil
+    /// What happened to this window's glossary decode; nil when none was tried.
+    var glossary: SpeechGlossaryOutcome? = nil
 }
 
 /// Wall time of every Core ML call, by part, for the self-test.
@@ -330,7 +330,7 @@ private final class Engine {
         let audio = try encode(feats, frames: t)
         let (decoding, outcome) = try SpeechGlossary.decode(plain: start(prefix, audio: audio, limit: limit), glossary: decodePrefix != prefix,
                                                             biased: { try start(decodePrefix, audio: audio, limit: limit) }, text: { window($0).text }, terms: glossaryTerms)
-        var result = window(decoding); result.glossary = outcome?.rawValue
+        var result = window(decoding); result.glossary = outcome
         return result
     }
 }
@@ -356,7 +356,6 @@ private func scoped(_ relative: String, root: URL) throws -> URL {
 private func clock(_ ms: Double) -> String {
     let s = Int(ms / 1000); return String(format: "%02d:%02d:%02d", s / 3600, s / 60 % 60, s % 60)
 }
-private func round3(_ value: Double) -> Double { (value * 1000).rounded() / 1000 }
 
 // MARK: commands
 
@@ -380,7 +379,7 @@ private func transcribe(requestFile: URL) throws {
     let loaded = nowSeconds()
     var segments: [[String: Any]] = [], raw: [[String: Any]] = [], uncertainties = [
         "Speaker diarization has not been run; audio source is not a person's identity.",
-        "Local timestamps are pause-based window boundaries (at most 16 seconds), not word or sentence alignment.",
+        "Local timestamps span the sound in a pause-based window (at most 16 seconds), not word or sentence alignment.",
         "Speech at a window boundary may be incomplete; verify against the original recording.",
         "Recognition is limited to Chinese and English; speech in other languages is not transcribed faithfully."]
     if glossary.used > 0 {
@@ -396,7 +395,8 @@ private func transcribe(requestFile: URL) throws {
         stats["windows", default: 0] += 1
         var record: [String: Any] = ["chunk": chunk.path, "source": chunk.source, "startFrame": window.startFrame,
                                      "endChunk": request.audio[window.endChunkIndex].path, "endFrame": window.endFrame,
-                                     "startMs": round3(window.startMs), "endMs": round3(window.endMs), "tokenLimit": window.tokenLimit]
+                                     "startMs": round3(window.startMs), "endMs": round3(window.endMs),
+                                     "speechStartMs": round3(window.speechStartMs), "speechEndMs": round3(window.speechEndMs), "tokenLimit": window.tokenLimit]
         if window.samples.allSatisfy({ $0 == 0 }) {
             stats["silentWindows", default: 0] += 1; record["exactDigitalSilence"] = true; raw.append(record); completed += 1; return
         }
@@ -407,7 +407,7 @@ private func transcribe(requestFile: URL) throws {
             record.merge(["rawText": result.rawText, "language": result.language ?? NSNull(), "tokens": result.tokens, "hitTokenLimit": result.hitTokenLimit,
                           "headerCorrected": result.headerCorrected, "rejectedHeaderToken": result.rejectedHeaderToken ?? NSNull(),
                           "elapsedSeconds": round3(nowSeconds() - started)]) { $1 }
-            if let outcome = result.glossary { record["glossary"] = outcome; stats["glossary" + outcome.capitalized, default: 0] += 1 }
+            if let outcome = result.glossary?.rawValue { record["glossary"] = outcome; stats["glossary" + outcome.capitalized, default: 0] += 1 }
             if result.hitTokenLimit {
                 stats["tokenLimitHits", default: 0] += 1
                 uncertainties.append("ASR reached its token limit for \(chunk.path) at \(clock(window.startMs)); transcription may be truncated.")
@@ -415,13 +415,11 @@ private func transcribe(requestFile: URL) throws {
             if result.headerCorrected { stats["headerCorrections", default: 0] += 1 }
             if result.text.isEmpty { stats["emptyWindows", default: 0] += 1 }
             else {
-                var segment: [String: Any] = ["id": String(format: "asr_%06d", segments.count), "source": chunk.source, "startMs": round3(window.startMs), "endMs": round3(window.endMs),
-                                              "text": result.text, "language": result.language ?? NSNull(), "model": request.model, "modelRevision": request.revision ?? NSNull(),
-                                              "speaker": NSNull(), "timing": "pause-window", "audioPath": chunk.path]
-                if let reason = speechReviewReason(hitTokenLimit: result.hitTokenLimit, headerCorrected: result.headerCorrected, language: result.language, text: result.text) {
-                    segment["reviewRequired"] = true; segment["reviewReason"] = reason; stats["reviewSegments", default: 0] += 1
-                }
-                segments.append(segment)
+                let reason = speechReviewReason(hitTokenLimit: result.hitTokenLimit, headerCorrected: result.headerCorrected, language: result.language, text: result.text)
+                if reason != nil { stats["reviewSegments", default: 0] += 1 }
+                segments.append(speechLine(index: segments.count, source: chunk.source, window: window, text: result.text, language: result.language,
+                                           model: request.model, revision: request.revision, audioPath: chunk.path,
+                                           glossary: result.glossary, reviewReason: reason))
             }
         } catch is SpeechStopped { throw SpeechStopped() }
         catch {
