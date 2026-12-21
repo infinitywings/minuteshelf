@@ -1731,6 +1731,24 @@ test('a source waiting, stalled or reconnecting for 10 s of recording time is a 
   assert.equal(ui.get('level-mic').textContent, 'Microphone no audio for 12 s');
 });
 
+// The testers' sequence: a source reconnecting for a long time, then
+// unavailable from 0 s. stateSeconds restarts at each change; troubleSeconds
+// counts the whole time the source has not delivered audio.
+test('a source in trouble for 10 s across state changes stays a failure', () => {
+  const warn = sources => recordingHealthOf(liveMeeting({ sources })).warning;
+  assert.equal(warn({ system:{ state:'restarting', stateSeconds:4, troubleSeconds:4 } }), '');
+  assert.equal(warn({ system:{ state:'restarting', stateSeconds:119, troubleSeconds:119 } }), 'System audio: reconnecting');
+  for (const stateSeconds of [0, 3, 9]) {
+    const sources = { system:{ state:'unavailable', stateSeconds, troubleSeconds:119 + stateSeconds } };
+    assert.equal(warn(sources), 'System audio: unavailable', `unavailable for ${stateSeconds} s after reconnecting`);
+    const ui = harness(); ui.load(liveMeeting({ sources }));
+    assert.equal(ui.get('level-system').textContent, 'System audio unavailable');
+  }
+  assert.equal(warn({ microphone:{ state:'restarting', stateSeconds:7, troubleSeconds:7 + 6 } }), 'Microphone: reconnecting', 'waiting 6 s, then reconnecting 7 s');
+  assert.equal(warn({ microphone:{ state:'waiting', stateSeconds:1, troubleSeconds:12.4 } }), 'Microphone: no audio for 12 s');
+  assert.equal(warn({ system:{ state:'unavailable', stateSeconds:30, troubleSeconds:0 } }), '', 'troubleSeconds decides when the recorder reports it');
+});
+
 test('time paused by the operator or with the microphone turned off is not missing coverage', () => {
   const pts = seconds => ({ seconds:100 + seconds });
   const paused = harness();

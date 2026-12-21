@@ -263,14 +263,17 @@ function renderCaptureTargets() {
 const audioStateText = { waiting:'waiting for audio', restarting:'reconnecting', unavailable:'unavailable', paused:'paused', off:'Off' };
 // The shared recording-health contract. A media snapshot 5 s or older
 // confirms nothing. A source waiting, stalled, reconnecting or unavailable
-// for 10 s of recording time is a failure; a recorder that does not report
-// stateSeconds keeps the earlier rule, where only waiting is not one.
+// for 10 s of recording time is a failure. troubleSeconds counts that time
+// across changes between those states; a recorder without it reports only
+// stateSeconds, and one without either keeps the earlier rule, where only
+// waiting is not one.
 const staleMedia = capture => Number(capture?.mediaQueueAgeSeconds) >= 5;
 function audioSourceFault(state) {
   if (!['waiting','stalled','restarting','unavailable'].includes(state?.state)) return '';
-  if (Number.isFinite(state.stateSeconds) ? state.stateSeconds < 10 : state.state === 'waiting') return '';
+  const trouble = Number.isFinite(state.troubleSeconds) ? state.troubleSeconds : state.stateSeconds;
+  if (Number.isFinite(trouble) ? trouble < 10 : state.state === 'waiting') return '';
   if (state.state === 'stalled') return `no audio for ${Math.floor(state.lastWriteAgeSeconds)} s`;
-  if (state.state === 'waiting') return `no audio for ${Math.floor(state.stateSeconds)} s`;
+  if (state.state === 'waiting') return `no audio for ${Math.floor(trouble)} s`;
   return audioStateText[state.state];
 }
 function audioMeterText(capture, source, label, enabled) {
