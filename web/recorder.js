@@ -601,7 +601,7 @@ function announceEndedRecordings(active, meetings) {
   const ids = new Set(active.map(m => m.id));
   for (const id of activeRecordingIds || []) {
     const ended = !ids.has(id) && meetings.find(m => m.id === id);
-    if (ended && ['partial','failed'].includes(ended.status)) showMessage(`“${ended.title}” ended with unfinished or missing media. Open it to see what was saved and recover unfinished media.`, 'recording');
+    if (ended && ['partial','failed'].includes(ended.status)) showMessage(`“${ended.title}” ended with unfinished or missing media. Open it to see what was saved${ended.interruptedTail?.length ? ' and recover unfinished media' : ''}.`, 'recording');
   }
   activeRecordingIds = ids;
 }
@@ -841,7 +841,7 @@ function renderMeeting(value, initial) {
   // to record it covers, so a pause or a microphone turned off is no fault,
   // a sub-second gap never raises the banner, and low coverage is named.
   const low = coverage.filter(c => c.seconds < 0.95 * c.expected);
-  const gapsDetected = m.interruptedTail?.length || m.gaps?.some(e => e.event === 'error') || (coverage.length
+  const gapsDetected = m.interruptedTail?.length || m.unrecoverable?.length || m.gaps?.some(e => e.event === 'error') || (coverage.length
     ? coverage.some(c => c.expected - c.seconds >= 1)
     : m.gaps?.some(e => e.event === 'gap' || (e.event === 'frame-state' && e.usable === false)));
   $('capture-warning').textContent = health ? health
@@ -853,7 +853,10 @@ function renderMeeting(value, initial) {
   $('stop').hidden = !active; $('pause').hidden = !active; $('pause').textContent = m.status === 'paused' ? 'Resume' : 'Pause';
   $('mic-toggle').hidden = !active || !m.capture?.micAuthorized; $('mic-toggle').textContent = m.capture?.micEnabled ? 'Stop Recording Microphone' : 'Record Microphone';
   renderRecordingCommand(); renderEndedNotice(m); renderAttachmentNotice(m.id, value.upcomingAttachment);
+  // Recover is for media still unfinished. What a recovery could not save is
+  // tried again only when the operator asks for it.
   $('recover').hidden = live || !m.interruptedTail?.length;
+  $('retry-recovery').hidden = live || !m.unrecoverable?.length;
   $('bookmark').disabled = $('bookmark-text').disabled = !active;
   $('clock').textContent = `Duration ${seconds(m.durationSeconds)}`;
   $('size').textContent = `${(m.bytes / 1e9).toFixed(3)} GB${m.durationSeconds > 60 ? ` · ${(m.bytes / 1e9 * 3600 / m.durationSeconds).toFixed(2)} GB/hour` : ''}`;
@@ -867,7 +870,7 @@ function renderMeeting(value, initial) {
   $('manifest').href = `/api/meetings/${selected}/manifest`;
   if (initial) { $('bookmark-text').value = bookmarkDrafts.get(m.id) || ''; rawPlaying = false; rawPosition = 0; playbackGroup = 'raw'; videoLoadError = null; resetPictures(); resetMeetingAudio(); notesMeetingId = m.id; $('notes').value = value.notes; sizeNotes(); notesDirty = false; notesRevision++; $('notes-state').textContent = value.notes ? 'Saved' : ''; $('meeting-project').value = value.projectId || ''; }
   $('open-project').hidden = !value.projectId;
-  updateList('gaps', [m.id, m.gaps, m.interruptedTail, origin()], root => {
+  updateList('gaps', [m.id, m.gaps, m.interruptedTail, m.unrecoverable, origin()], root => {
   root.replaceChildren();
   for (const e of m.gaps || []) {
     const row = document.createElement('div'); row.className = 'event';
@@ -882,7 +885,8 @@ function renderMeeting(value, initial) {
     root.append(row);
   }
   for (const file of m.interruptedTail || []) { const row = document.createElement('div'); row.className='event'; row.textContent=`Unfinished recording segment: ${file}. Recovery keeps the original file.`; root.append(row); }
-  if (!m.gaps.length && !m.interruptedTail.length) root.textContent = 'No recording issues were reported.';
+  for (const { file, reason } of m.unrecoverable || []) { const row = document.createElement('div'); row.className='event'; row.textContent=[`${file} could not be recovered; the original unfinished file is kept in the meeting folder.`, reason].filter(Boolean).join(' '); root.append(row); }
+  if (!m.gaps.length && !m.interruptedTail.length && !m.unrecoverable?.length) root.textContent = 'No recording issues were reported.';
   });
   updateList('bookmarks', [m.id, m.bookmarks, origin()], root => {
     root.replaceChildren();
@@ -917,7 +921,8 @@ function renderEndedNotice(m) {
   if (!by || by === 'operator' || ['starting','recording','paused','finalizing'].includes(m.status)) return showEndedNotice(m.id, '');
   const detail = String(m.capture.endDetail || '').trim();
   const reason = detail ? (/[.!?]$/.test(detail) ? detail : `${detail}.`) : by === 'signal' ? 'macOS asked the recorder to quit.' : 'The recorder ended without saving its final status.';
-  showEndedNotice(m.id, `This recording stopped without you stopping it. ${reason} ${m.interruptedTail?.length ? 'Unfinished media was kept: use Recover unfinished media.' : 'What was recorded until then is saved.'}`);
+  showEndedNotice(m.id, `This recording stopped without you stopping it. ${reason} ${m.interruptedTail?.length ? 'Unfinished media was kept: use Recover unfinished media.'
+    : m.unrecoverable?.length ? 'Some unfinished media could not be recovered; the original unfinished files are kept in the meeting folder.' : 'What was recorded until then is saved.'}`);
 }
 // A prepared meeting whose context could not be attached when the recording
 // started, or that could not be marked as recorded afterwards.
@@ -1710,7 +1715,12 @@ $('bookmark').onclick = run(async () => {
   if (selected === id && $('bookmark-text').value === text) $('bookmark-text').value = '';
   await refresh();
 });
-$('recover').onclick = run(async () => { const result = await post(`/api/meetings/${selected}/recover`); showMessage(`Recovered ${countLabel(result.filter(r=>r.recovered).length, 'unfinished segment')}; ${result.filter(r=>r.status==='unrecoverable').length} could not be recovered. The original files are kept.`, 'info'); await refresh(); });
+const recoverMedia = body => run(async () => {
+  const result = await post(`/api/meetings/${selected}/recover`, body), failed = result.filter(r => r.status === 'unrecoverable').length;
+  showMessage(`Recovered ${countLabel(result.filter(r => r.status === 'recovered').length, 'unfinished segment')}${failed ? `; ${failed} could not be recovered` : ''}. The original files are kept.`, 'info'); await refresh();
+});
+$('recover').onclick = recoverMedia({});
+$('retry-recovery').onclick = recoverMedia({ retryUnrecoverable:true });
 $('notes').oninput = () => { if (meetingLoading || meetingMutationInFlight || !notesMeetingId) return; sizeNotes(); notesDirty = true; notesRevision++; $('notes-state').textContent = 'Unsaved'; clearTimeout(notesTimer); notesTimer = setTimeout(() => saveNotes().catch(error => showMessage(error.message)), 900); publishDesktopState(); };
 $('notes').onblur = () => { if (notesDirty) saveNotes().catch(error => showMessage(error.message)); };
 $('message-dismiss').onclick = () => { dismissedPollingError = $('message').textContent; showMessage(''); };

@@ -2577,6 +2577,42 @@ test('a recorder that crashed says so, and a recovered meeting is not shown as f
   assert.equal(ui.get('ended-text').textContent, 'This recording stopped without you stopping it. The recorder ended without saving its final status. What was recorded until then is saved.');
 });
 
+// The testers' crash left two WAVs that recovered and an MP4 that did not.
+// The service moves a tail that failed to manifest.unrecoverable; Recover is
+// for what is still unfinished, and only an explicit Try again retries the rest.
+test('Recover is offered only while unfinished media is left, and media that could not be recovered has its own Try again', async () => {
+  const posts = [];
+  const ui = harness((url, options) => {
+    if (url === '/api/meetings/K/recover') { posts.push(JSON.parse(options.body)); return [{ file:'video-000001.partial.mp4', status:'unrecoverable', error:'The unfinished MP4 contains no playable fragments.' }]; }
+    if (url === '/api/status') return { active:[], freeBytes:100e9, nativeBuilt:true, archivePath:'/test' };
+    if (url === '/api/meetings' || url === '/api/projects') return [];
+    if (url === '/api/meetings/K') return value;
+    throw new Error(url);
+  }), value = meeting('K');
+  value.manifest.status = 'partial';
+  value.manifest.capture = { state:'partial', endedBy:'recorder', endDetail:'The recorder ended without saving its final status.' };
+  value.manifest.recovered = [{ kind:'system', file:'system-000001-recovered.wav', recovered:true, startPTS:{ seconds:0 }, endPTS:{ seconds:3 } }];
+  value.manifest.unrecoverable = [{ file:'video-000001.partial.mp4', reason:'The unfinished MP4 contains no playable fragments.' }];
+  ui.load(value);
+  assert.equal(ui.get('recover').hidden, true, 'nothing recoverable is left');
+  assert.equal(ui.get('retry-recovery').hidden, false);
+  assert.equal(ui.get('ended-text').textContent, 'This recording stopped without you stopping it. The recorder ended without saving its final status. Some unfinished media could not be recovered; the original unfinished files are kept in the meeting folder.');
+  assert.deepEqual(ui.get('gaps').children.map(row => row.textContent), ['video-000001.partial.mp4 could not be recovered; the original unfinished file is kept in the meeting folder. The unfinished MP4 contains no playable fragments.']);
+  assert.equal(ui.get('capture-warning').hidden, false);
+  await ui.get('retry-recovery').click();
+  assert.deepEqual(posts, [{ retryUnrecoverable:true }]);
+  assert.equal(ui.get('message').textContent, 'Recovered 0 unfinished segments; 1 could not be recovered. The original files are kept.');
+  value.manifest.interruptedTail = ['microphone-000002.partial.wav'];
+  ui.run('renderMeeting(fixture, false)');
+  assert.equal(ui.get('recover').hidden, false);
+  assert.equal(ui.get('ended-text').textContent, 'This recording stopped without you stopping it. The recorder ended without saving its final status. Unfinished media was kept: use Recover unfinished media.');
+  await ui.get('recover').click();
+  assert.deepEqual(posts[1], {}, 'Recover alone never retries what could not be recovered');
+  value.manifest.unrecoverable = []; value.manifest.interruptedTail = [];
+  ui.run('renderMeeting(fixture, false)');
+  assert.equal(ui.get('retry-recovery').hidden, true);
+});
+
 test('a prepared context that failed to attach is shown on the meeting page until dismissed', () => {
   const ui = harness(), value = meeting('A');
   value.upcomingAttachment = { upcomingId:'u-1', attached:false, error:'The context pack is damaged.', at:'2026-12-16T12:00:00Z' };
