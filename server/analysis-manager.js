@@ -146,10 +146,10 @@ class AnalysisManager {
   }
   // The upload review. Per remote provider, `content` gives the permission
   // categories it needs and `inputs` every kind of content it receives. The
-  // revision covers the settings and the reviewed content (notes, documents,
-  // the context pack's brief and sources, its glossary terms and whether it can
-  // be used), so a confirmation is bound to what was shown: settingsRevision
-  // and reviewRevision carry the same value.
+  // revision covers the settings, the recording plan and the reviewed content
+  // (notes, documents, the context pack's brief and sources, its glossary terms
+  // and whether it can be used), so a confirmation is bound to what was shown:
+  // settingsRevision and reviewRevision carry the same value.
   preview(id, options = {}) {
     const settings = this.settings(), plan = this.dependencies.exportPlan(this.store, id), uploads = [];
     const reviewed = this.reviewed(id, options), pack = this.pack(id);
@@ -171,7 +171,11 @@ class AnalysisManager {
     // Neural Engine transcriber gets. Changing either after a review needs a new review.
     const ane = settings.tasks.transcription.provider === 'local-qwen-ane';
     const glossary = { packError: pack.error || null, terms: ane && !pack.error ? packs.transcriberTerms(pack.pack) : [] };
-    const revision = `${settingsAPI.revision(settings)}.${settingsAPI.revision({ uploads, reviewed, glossary })}`;
+    // The recording plan: which sources and media files are analysed, over which length. A Recover after the review can
+    // add a source, and the review covered only what it showed.
+    const recording = { durationSeconds: plan.durationSeconds, audioSources: plan.audioSources,
+      media: [...plan.audio, ...plan.video].map(item => [item.path, item.source || 'video', item.startSeconds, item.durationSeconds]) };
+    const revision = `${settingsAPI.revision(settings)}.${settingsAPI.revision({ uploads, reviewed, glossary, recording })}`;
     return { settingsRevision: revision, reviewRevision: revision, uploads, durationSeconds: plan.durationSeconds,
       limits: { transcriptCharacters: MAX_IMPORTED, segmentCharacters: MAX_LINE, requestBytes: MAX_START_BYTES },
       audioSources: plan.audioSources, maxSelectedImages: settings.tasks.vision.provider === 'disabled' ? 0 : 60,

@@ -380,6 +380,21 @@ test('a review covers the glossary terms and whether the pack can be used: chang
   write([{ term: 'Kalman filter', aliases: ['common filter'], kind: 'term', weight: 3 }]);
   assert.equal(f.manager.preview(f.meeting.id).reviewRevision, revision(), 'stable between previews');
 });
+test('a review covers the recording plan: media that a later Recover adds needs a new review', t => {
+  // Recover added the microphone after the review: the plan now holds both sources.
+  let plan = { durationSeconds: 10, originPTS: 100, audioSources: ['system'], video: [],
+    audio: [{ path: 'derived/recovery/system-000001-recovered.wav', source: 'system', startSeconds: 0, durationSeconds: 10, sampleRate: 100, spans: [{ startSeconds: 0, frameOffset: 0, frames: 1000 }] }] };
+  const f = fixture(t, { exportPlan: () => plan });
+  for (const [name, settings] of [['imported transcript', preferences()], ['local speech', { ...preferences(), networkPolicy: 'local-only',
+    tasks: { ...preferences().tasks, summary: { ...disabled }, transcription: { provider: 'local-qwen-ane', model: 'raymondchins/qwen3-asr-1.7b-coreml-ane', endpoint: '', authentication: 'none' } } }]]) {
+    f.setSettings(settings);
+    plan = { ...plan, audioSources: ['system'], audio: plan.audio.slice(0, 1) };
+    const reviewed = f.manager.preview(f.meeting.id).reviewRevision;
+    plan = { ...plan, audioSources: ['system', 'microphone'], audio: [...plan.audio, { ...plan.audio[0], path: 'derived/recovery/microphone-000001-recovered.wav', source: 'microphone' }] };
+    assert.notEqual(f.manager.preview(f.meeting.id).reviewRevision, reviewed, `${name}: a new source`);
+    assert.throws(() => f.manager.start(f.meeting.id, { reviewRevision: reviewed, transcript }), error => error.statusCode === 409 && /Meeting content changed/.test(error.message), name);
+  }
+});
 test('local transcription that would need more than 20,000 audio pieces is refused at the preview, with the limit', t => {
   // 20,001 one-second runs of system audio with a second of silence between them.
   const spans = Array.from({ length: 20001 }, (_, i) => ({ startSeconds: 2 * i, frameOffset: i * 16000, frames: 16000 }));
