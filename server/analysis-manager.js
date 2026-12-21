@@ -139,8 +139,9 @@ class AnalysisManager {
   // The upload review. Per remote provider, `content` gives the permission
   // categories it needs and `inputs` every kind of content it receives. The
   // revision covers the settings and the reviewed content (notes, documents,
-  // the context pack's brief and sources), so a confirmation is bound to what
-  // was shown: settingsRevision and reviewRevision carry the same value.
+  // the context pack's brief and sources, its glossary terms and whether it can
+  // be used), so a confirmation is bound to what was shown: settingsRevision
+  // and reviewRevision carry the same value.
   preview(id, options = {}) {
     const settings = this.settings(), plan = this.dependencies.exportPlan(this.store, id), uploads = [];
     const reviewed = this.reviewed(id, options), pack = this.pack(id);
@@ -158,7 +159,11 @@ class AnalysisManager {
       const pieces = audioRuns(plan.audio).reduce((n, [start, end]) => n + Math.ceil(Math.round((end - start) * 16000) / (mediaAPI.CHUNK_SECONDS * 16000)), 0);
       if (pieces > 20000) throw fail(`Local transcription would cut this recording's audio into ${pieces.toLocaleString('en-US')} pieces (up to ${mediaAPI.CHUNK_SECONDS} seconds each, and a new one at every break in the audio). The local transcriber takes at most 20,000 in one run. Import a transcript or use another speech provider for this recording.`);
     }
-    const revision = `${settingsAPI.revision(settings)}.${settingsAPI.revision({ uploads, reviewed })}`;
+    // What the run will do with the context pack, as inputs() decides it: whether the pack is usable, and the terms the
+    // Neural Engine transcriber gets. Changing either after a review needs a new review.
+    const ane = settings.tasks.transcription.provider === 'local-qwen-ane';
+    const glossary = { packError: pack.error || null, terms: ane && !pack.error ? packs.transcriberTerms(pack.pack) : [] };
+    const revision = `${settingsAPI.revision(settings)}.${settingsAPI.revision({ uploads, reviewed, glossary })}`;
     return { settingsRevision: revision, reviewRevision: revision, uploads, durationSeconds: plan.durationSeconds,
       limits: { transcriptCharacters: MAX_IMPORTED, segmentCharacters: MAX_LINE, requestBytes: MAX_START_BYTES },
       audioSources: plan.audioSources, maxSelectedImages: settings.tasks.vision.provider === 'disabled' ? 0 : 60,

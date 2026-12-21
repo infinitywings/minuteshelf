@@ -359,6 +359,23 @@ test('the analysis preview names a damaged context pack and says none of it is u
   assert.match(preview.contextPack.effect, /none of it/);
   assert.equal(f.manager.preview(f.meeting.id, { includeContext: false }).contextPack.error !== undefined, true, 'the glossary is used even without background context');
 });
+test('a review covers the glossary terms and whether the pack can be used: changing either needs a new review', t => {
+  const f = fixture(t), file = path.join(f.store.dir(f.meeting.id), 'context', 'pack.json');
+  const settings = preferences(); settings.networkPolicy = 'local-only'; settings.tasks.summary = { ...disabled };
+  settings.tasks.transcription = { provider: 'local-qwen-ane', model: 'raymondchins/qwen3-asr-1.7b-coreml-ane', endpoint: '', authentication: 'none' }; f.setSettings(settings);
+  const write = glossary => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, JSON.stringify({ schemaVersion: 1, glossary, brief: '', sources: [], origin: { by: 'operator', agent: null, proposalId: null, upcomingId: null }, updatedAt: '2026-12-05T00:00:00Z' })); };
+  const revision = () => f.manager.preview(f.meeting.id).reviewRevision;
+  write([{ term: 'x'.repeat(49), aliases: [], kind: 'term', weight: 3 }]);
+  const damaged = revision();
+  write([{ term: 'SINDy', aliases: [], kind: 'term', weight: 3 }]);
+  const valid = revision();
+  assert.notEqual(valid, damaged, 'a damaged pack made valid');
+  assert.throws(() => f.manager.start(f.meeting.id, { reviewRevision: damaged }), error => error.statusCode === 409 && /Meeting content changed/.test(error.message));
+  write([{ term: 'Kalman filter', aliases: [], kind: 'term', weight: 3 }]);
+  assert.notEqual(revision(), valid, 'other glossary terms');
+  write([{ term: 'Kalman filter', aliases: ['common filter'], kind: 'term', weight: 3 }]);
+  assert.equal(f.manager.preview(f.meeting.id).reviewRevision, revision(), 'stable between previews');
+});
 test('local transcription that would need more than 20,000 audio pieces is refused at the preview, with the limit', t => {
   // 20,001 one-second runs of system audio with a second of silence between them.
   const spans = Array.from({ length: 20001 }, (_, i) => ({ startSeconds: 2 * i, frameOffset: i * 16000, frames: 16000 }));
