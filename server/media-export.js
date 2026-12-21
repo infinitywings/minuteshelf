@@ -157,16 +157,17 @@ function workerLive(state) {
   const command = spawnSync('/bin/ps', ['-p', String(state.pid), '-o', 'comm='], { encoding: 'utf8' }).stdout?.trim() || '';
   return /(?:^|\/)archive-export$/.test(command);
 }
-// What a prepared file was made from: the timeline media of these kinds (their files, places and bytes), the meeting's
-// length and origin. Playback preparation is reused, and an export is current, only while it is unchanged.
+// What a prepared file was made from: the timeline media of these kinds (their files, places and sizes, with the
+// index sizes), the meeting's length and origin. Playback preparation is reused, and an export is current, only while
+// it is unchanged. File times are not part of it: copying or restoring a data folder changes them, not the media.
 function mediaRevision(archives, manifest, kinds = ['video', 'system', 'microphone']) {
   const root = archives.dir(manifest.id);
-  const signature = file => { const stat = fs.statSync(file); return [stat.size, stat.mtimeMs]; };
+  const signature = file => fs.statSync(file).size;
   const files = timelineMedia(manifest).filter(s => kinds.includes(s.kind)).map(s => {
     const media = relativeFile(root, `${s.recovered ? 'derived/recovery' : 'raw'}/${s.file}`);
     return [s.kind, s.file, s.startPTS, s.endPTS, s.frames, s.sampleRate, signature(media), ...(s.kind === 'video' ? [] : [signature(relativeFile(root, `raw/${s.index}`))])];
   }).sort((a, b) => a[1].localeCompare(b[1]));
-  return crypto.createHash('sha256').update(JSON.stringify({ version: 1, duration: manifest.durationSeconds, origin: manifest.timeline?.originPTS, files })).digest('hex');
+  return crypto.createHash('sha256').update(JSON.stringify({ version: 2, duration: manifest.durationSeconds, origin: manifest.timeline?.originPTS, files })).digest('hex');
 }
 const playbackRevision = (archives, manifest) => mediaRevision(archives, manifest, ['system', 'microphone']);
 class MediaExports {

@@ -51,6 +51,19 @@ test('playback prepares one audio-only cache from every source and reuses a comp
   fs.appendFileSync(path.join(f.archives.raw(f.m.id),'system-000001.pts.jsonl'),'\n');
   assert.equal(f.exports.playback(f.m.id).status,'missing','Changed source index invalidates the old mix');
 });
+test('new file times alone (a copied or restored data folder) neither mark an export out of date nor rebuild playback', t=>{
+  const f=playbackFixture(t), root=f.archives.dir(f.m.id);
+  const started=f.exports.playback(f.m.id,{create:true}), dir=path.join(root,'exports',started.jobId);
+  fs.writeFileSync(path.join(dir,'recording.m4a'),'synthetic committed cache');
+  const state=JSON.parse(fs.readFileSync(path.join(dir,'export-status.json')));
+  state.status='ready';state.files=[{path:`exports/${started.jobId}/recording.m4a`}];fs.writeFileSync(path.join(dir,'export-status.json'),JSON.stringify(state));
+  const job=f.exports.start(f.m.id,{}), jobDir=path.join(root,'exports',job.id);
+  const exported=JSON.parse(fs.readFileSync(path.join(jobDir,'export-status.json')));exported.status='ready';fs.writeFileSync(path.join(jobDir,'export-status.json'),JSON.stringify(exported));
+  const later=new Date(Date.now()+86400000);
+  for(const file of fs.readdirSync(f.archives.raw(f.m.id))) fs.utimesSync(path.join(f.archives.raw(f.m.id),file),later,later);
+  assert.equal(f.exports.jobs(f.m.id).find(j=>j.id===job.id).outOfDate,undefined,'the export is current: its media did not change');
+  const again=f.exports.playback(f.m.id);assert.equal(again.status,'ready');assert.equal(again.jobId,started.jobId,'the prepared playback audio is reused');
+});
 test('an export made before a later Recover added media is marked out of date', t=>{
   const f=playbackFixture(t);
   const job=f.exports.start(f.m.id,{}), dir=path.join(f.archives.dir(f.m.id),'exports',job.id);
