@@ -380,7 +380,7 @@ private func transcribe(requestFile: URL) throws {
     let loaded = nowSeconds()
     var segments: [[String: Any]] = [], raw: [[String: Any]] = [], uncertainties = [
         "Speaker diarization has not been run; audio source is not a person's identity.",
-        "Local timestamps are pause-based window boundaries (at most 16 seconds), not word or sentence alignment.",
+        "Local timestamps span the sound in a pause-based window (at most 16 seconds), not word or sentence alignment.",
         "Speech at a window boundary may be incomplete; verify against the original recording.",
         "Recognition is limited to Chinese and English; speech in other languages is not transcribed faithfully."]
     if glossary.used > 0 {
@@ -396,7 +396,8 @@ private func transcribe(requestFile: URL) throws {
         stats["windows", default: 0] += 1
         var record: [String: Any] = ["chunk": chunk.path, "source": chunk.source, "startFrame": window.startFrame,
                                      "endChunk": request.audio[window.endChunkIndex].path, "endFrame": window.endFrame,
-                                     "startMs": round3(window.startMs), "endMs": round3(window.endMs), "tokenLimit": window.tokenLimit]
+                                     "startMs": round3(window.startMs), "endMs": round3(window.endMs),
+                                     "speechStartMs": round3(window.speechStartMs), "speechEndMs": round3(window.speechEndMs), "tokenLimit": window.tokenLimit]
         if window.samples.allSatisfy({ $0 == 0 }) {
             stats["silentWindows", default: 0] += 1; record["exactDigitalSilence"] = true; raw.append(record); completed += 1; return
         }
@@ -415,7 +416,8 @@ private func transcribe(requestFile: URL) throws {
             if result.headerCorrected { stats["headerCorrections", default: 0] += 1 }
             if result.text.isEmpty { stats["emptyWindows", default: 0] += 1 }
             else {
-                var segment: [String: Any] = ["id": String(format: "asr_%06d", segments.count), "source": chunk.source, "startMs": round3(window.startMs), "endMs": round3(window.endMs),
+                var segment: [String: Any] = ["id": String(format: "asr_%06d", segments.count), "source": chunk.source,
+                                              "startMs": round3(window.speechStartMs), "endMs": round3(window.speechEndMs),
                                               "text": result.text, "language": result.language ?? NSNull(), "model": request.model, "modelRevision": request.revision ?? NSNull(),
                                               "speaker": NSNull(), "timing": "pause-window", "audioPath": chunk.path]
                 if let reason = speechReviewReason(hitTokenLimit: result.hitTokenLimit, headerCorrected: result.headerCorrected, language: result.language, text: result.text) {

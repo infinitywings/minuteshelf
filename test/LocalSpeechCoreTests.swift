@@ -121,6 +121,39 @@ import Foundation
         try check(abs(late.sessionMs(frame: 96000) - 6003.8) < 0.001, "the end of a late-drifting chunk keeps its mapped time instead of the nominal 6000 ms")
     }
 
+    /// A line's time is the sound inside its pause window, not the window: leading and trailing audio below the
+    /// pause threshold is trimmed, so lines from two sources sort in spoken order.
+    static func speechTimes() throws {
+        let startMs = 40_000.0
+        // Microphone: quiet from 40 s, speech 58.0-60.7 s, quiet, speech 64.0-66.0 s (Fable's line spoken at 58.0-60.7 s
+        // was timed 49.92-65.91 s). The noise floor is below the threshold but not digital silence.
+        let floor = signal([(1, 120)])
+        func quiet(_ seconds: Double) -> [Int16] { (0..<Int((seconds * 16000).rounded())).map { floor[$0 % floor.count] } }
+        let mic = quiet(18) + speech(2.7) + quiet(3.3) + speech(2) + quiet(4)
+        let micWindows = plan(mic, startMs: startMs)
+        try check(micWindows.flatMap(\.samples) == mic, "trimming does not change which audio is decoded")
+        let spoken = [(58_000.0, 60_700.0), (64_000.0, 66_000.0)]
+        for (from, to) in spoken {
+            guard let window = micWindows.first(where: { $0.startMs <= from && $0.endMs >= to }) else { throw SpeechFailure("FAILED: no window holds \(from)") }
+            try check(window.startMs < from - 1000, "the window starts well before the speech (\(window.startMs))")
+            try check(abs(window.speechStartMs - from) <= 20 && abs(window.speechEndMs - to) <= 20,
+                      "the line is timed to its speech \(from)-\(to): \(window.speechStartMs)-\(window.speechEndMs)")
+        }
+        // System audio spoken at 54.6-57.1 s, in a window that opens after the microphone's (53.5 s), sorts before the
+        // microphone line spoken at 58.0 s.
+        let system = speech(13) + quiet(1.6) + speech(2.5) + quiet(2.9)
+        var planner = SpeechWindowPlanner()
+        let chunk = SpeechChunk(path: "audio/system-0.wav", source: "system", startMs: startMs, endMs: startMs + Double(system.count) / 16, timeline: nil)
+        let systemWindows = planner.append(index: 0, chunk: chunk, samples: system) + planner.finish()
+        let line = systemWindows.first { $0.startMs <= 54_600 && $0.endMs >= 57_100 }
+        try check(line.map { abs($0.speechStartMs - 54_600) <= 20 && abs($0.speechEndMs - 57_100) <= 20 } == true, "system speech is timed 54.6-57.1 s")
+        let micLine = micWindows.first { $0.startMs <= 58_000 && $0.endMs >= 60_700 }!
+        try check(line!.speechStartMs < micLine.speechStartMs && line!.startMs > micLine.startMs, "sorted by speech, the system line comes first; by window it would not")
+        // A window with no sound above the threshold keeps its window bounds.
+        let hush = plan(quiet(6), startMs: 0)
+        try check(hush.allSatisfy { $0.speechStartMs == $0.startMs && $0.speechEndMs == $0.endMs }, "a window without audible sound keeps its bounds")
+    }
+
     /// A decode that produces `tokens` then ends, as the engine's does: it fails at token index `failAt`, and stops at `limit`.
     struct Scripted: SpeechDecoding {
         let tokens: [Int]; var limit = 100; var failAt: Int? = nil; var error: Error = SpeechFailure("synthetic Core ML failure")
@@ -242,6 +275,7 @@ import Foundation
         try check(windows.map(\.startMs) == [5000, 20000] && windows.map(\.endMs) == [20000, 35000] && windows.allSatisfy { $0.chunkIndex == 2 && $0.tokenLimit == 136 }, "windows carry session times and token limits")
 
         try crossChunkWindows()
+        try speechTimes()
 
         // WAVE reading.
         func wave(rate: Int, channels: Int, samples: [Int16], extra: Bool) -> Data {

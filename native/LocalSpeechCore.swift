@@ -6,6 +6,8 @@ enum Speech {
     static let sampleRate = 16000
     static let cacheRows = 512
     static let provider = "local-qwen-ane"
+    /// A 20 ms block is quiet when its mean square is below this level squared: the pause rule's threshold.
+    static let quietLevel = 250
 }
 
 struct SpeechFailure: Error, CustomStringConvertible {
@@ -57,7 +59,7 @@ func speechPauseWindows(_ samples: [Int16], capSeconds: Double? = 16) -> [Range<
     }
     var quietRanges: [(Int, Int)] = [], quietStart: Int? = nil
     for w in 0..<count {
-        let offset = w * width, quiet = energy[w] < Double(250 * 250 * sizes[w])
+        let offset = w * width, quiet = energy[w] < Double(Speech.quietLevel * Speech.quietLevel * sizes[w])
         if quiet && quietStart == nil { quietStart = offset }
         else if !quiet, let start = quietStart {
             if offset - start >= rate * 2 / 5 { quietRanges.append((start, offset)) }
@@ -88,6 +90,21 @@ func speechPauseWindows(_ samples: [Int16], capSeconds: Double? = 16) -> [Range<
     force(until: n)
     cuts.append(n)
     return zip(cuts, cuts.dropFirst()).map { $0..<$1 }
+}
+
+/// The audible part of a window: from the first to the end of the last 20 ms block at or above the pause rule's
+/// threshold, or nil when every block is quiet.
+func speechAudibleRange(_ samples: ArraySlice<Int16>) -> Range<Int>? {
+    let width = Speech.sampleRate / 50, base = samples.startIndex
+    func loud(_ block: Int) -> Bool {
+        let lower = base + block * width, upper = min(samples.endIndex, lower + width)
+        var sum: Int64 = 0
+        for i in lower..<upper { let v = Int64(samples[i]); sum += v * v }
+        return Double(sum) >= Double(Speech.quietLevel * Speech.quietLevel * (upper - lower))
+    }
+    let count = (samples.count + width - 1) / width
+    guard let first = (0..<count).first(where: loud), let last = (0..<count).last(where: loud) else { return nil }
+    return first * width..<min(samples.count, (last + 1) * width)
 }
 
 /// Qwen2 byte-level BPE from the model's vocab.json alone (the model folder has no merges.txt). In this vocabulary every
@@ -312,6 +329,10 @@ struct SpeechWindow: Equatable {
     let endFrame: Int
     let startMs: Double
     let endMs: Double
+    /// The audible sound inside the window (`speechAudibleRange`), on the session clock: a line's time. The window
+    /// bounds when nothing in it is above the pause threshold.
+    let speechStartMs: Double
+    let speechEndMs: Double
     let tokenLimit: Int
     let samples: [Int16]
 }
@@ -346,10 +367,20 @@ struct SpeechWindowPlanner {
         parts = parts.compactMap { $0.start + $0.count > end ? ($0.index, $0.chunk, $0.start - end, $0.count) : nil }
         return windows
     }
+    /// The chunk holding `pending[index]`, or for an end the one holding the sample before it.
+    private func part(_ index: Int, end: Bool = false) -> (index: Int, chunk: SpeechChunk, start: Int, count: Int) {
+        parts.last { end ? $0.start < index : $0.start <= index }!
+    }
+    private func sessionMs(_ index: Int, end: Bool = false) -> Double {
+        let part = part(index, end: end)
+        return part.chunk.sessionMs(frame: index - part.start)
+    }
     private func window(_ range: Range<Int>) -> SpeechWindow {
-        let first = parts.last { $0.start <= range.lowerBound }!, last = parts.last { $0.start < range.upperBound }!
+        let first = part(range.lowerBound), last = part(range.upperBound, end: true)
+        let audible = speechAudibleRange(pending[range]).map { (range.lowerBound + $0.lowerBound)..<(range.lowerBound + $0.upperBound) } ?? range
         return SpeechWindow(chunkIndex: first.index, startFrame: range.lowerBound - first.start, endChunkIndex: last.index, endFrame: range.upperBound - last.start,
-                            startMs: first.chunk.sessionMs(frame: range.lowerBound - first.start), endMs: last.chunk.sessionMs(frame: range.upperBound - last.start),
+                            startMs: sessionMs(range.lowerBound), endMs: sessionMs(range.upperBound, end: true),
+                            speechStartMs: sessionMs(audible.lowerBound), speechEndMs: sessionMs(audible.upperBound, end: true),
                             tokenLimit: speechTokenLimit(samples: range.count), samples: Array(pending[range]))
     }
 }
