@@ -34,7 +34,7 @@ function startupExit(file, { code, signal }) {
 
 class SessionManager {
   constructor(store, config, binary = path.join(__dirname, '..', '.build', 'archivecap')) {
-    this.store = store; this.config = config; this.binary = binary; this.starting = false;
+    this.store = store; this.config = config; this.binary = binary; this.starting = false; this.startTimeoutMs = 30000;
     this.previews = new Map();
   }
   async native(args, timeoutMs = 30000) {
@@ -125,7 +125,7 @@ class SessionManager {
       child.on('exit', (code, signal) => { exited = { code, signal }; });
       child.unref();
       try { whileStarting?.(meeting.id); } catch (error) { console.error(`Meeting ${meeting.id}: ${error.message}`); }
-      const until = Date.now() + 30000;
+      const until = Date.now() + this.startTimeoutMs;
       while (Date.now() < until) {
         if (spawnError) throw spawnError;
         const gone = exited; // Read before its files, so what it wrote before exiting is seen.
@@ -136,8 +136,18 @@ class SessionManager {
         if (gone) throw new Error(startupExit(output, gone));
         await delay(150);
       }
-      // Do not kill an independently running recorder on an HTTP timeout.
-      throw new Error(`Recording startup timed out. Check the menu bar and permission dialogs. Meeting ID: ${meeting.id}`);
+      // A recorder that never reported recording is stopped: left running it would hold the recording lock, capturing
+      // nothing the app shows. One that reports recording later than this is not touched.
+      if (!exited) {
+        const status = this.store.status(meeting.id);
+        if (isLive(status) && status.state === 'recording') return this.store.refresh(meeting.id);
+        for (const [signal, waitMs] of [['SIGTERM', 2000], ['SIGKILL', 1000]]) {
+          if (exited) break;
+          child.kill(signal);
+          for (const stopBy = Date.now() + waitMs; !exited && Date.now() < stopBy;) await delay(50);
+        }
+      }
+      throw new Error(`Recording startup timed out: the recorder did not start recording within ${Math.round(this.startTimeoutMs / 1000)} seconds and was stopped. Check the menu bar and permission dialogs. Meeting ID: ${meeting.id}`);
     } catch (error) {
       if (meeting && !isLive(this.store.status(meeting.id))) {
         meeting.status = 'failed'; meeting.startError = error.message; this.store.save(meeting);

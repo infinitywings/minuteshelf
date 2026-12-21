@@ -387,3 +387,18 @@ test('a recorder that exits during startup fails the start at once with what it 
     assert.ok(failed,'the meeting is marked failed with the reason');
   }
 });
+test('a recorder that never reports recording is stopped when the start times out', async t => {
+  const {root,store,manifest:old}=fixture(t), binary=path.join(root,'silent'); old.status='failed'; store.save(old);
+  fs.writeFileSync(binary,`#!/bin/sh\necho $$ > "$3/pid"\nexec sleep 30\n`,{mode:0o755});
+  const sessions=new SessionManager(store,defaults,binary); sessions.startTimeoutMs=600;
+  sessions.permissions=async()=>({screenRecording:'granted',microphone:'granted'});
+  sessions.sources=async()=>({windows:[{id:8,title:'Test',app:'Test'}],microphones:[]});
+  sessions.previews.set('p',{windowID:8,expires:Date.now()+10000});
+  let pid; t.after(()=>{ try { process.kill(pid,'SIGKILL'); } catch {} });
+  await assert.rejects(sessions.start({previewID:'p',windowID:8,confirmed:true,microphone:false,systemAudio:false,fps:15}),/Recording startup timed out/);
+  const meeting=store.list().find(m=>m.status==='failed'&&/timed out/.test(m.startError||''));
+  assert.ok(meeting,'the meeting is marked failed');
+  pid=Number(fs.readFileSync(path.join(store.raw(meeting.id),'pid'),'utf8'));
+  assert.throws(()=>process.kill(pid,0),{code:'ESRCH'},'the recorder is no longer running');
+  assert.equal(sessions.starting,false);
+});
