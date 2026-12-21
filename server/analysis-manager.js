@@ -47,9 +47,12 @@ function importedLines(text) {
 const IMPORT_TOLERANCE_MS = 250;
 function transcriptSegments(value, durationMs) {
   const plain = text => importedLines(text).map(piece => ({ text: piece, startMs: 0, endMs: durationMs, timingAccuracy: 'whole-meeting-import' }));
-  // Pasted text is a structured transcript only when it is a JSON list of line objects, or an object with one under
-  // "segments". Anything else is plain text, also when it parses as JSON ("2026", "true", [1,2,3], {}).
-  const lineList = list => Array.isArray(list) && list.length > 0 && list.every(line => line && typeof line === 'object' && !Array.isArray(line));
+  // Pasted text is a structured transcript only when it is a JSON list of objects, or an object with one under
+  // "segments", and at least one of them is a transcript line (text and times). Anything else is plain text, also when it
+  // parses as JSON ("2026", "true", [1,2,3], {}, [{"budget":3000}]). The other objects of a structured list are then
+  // checked as lines.
+  const isLine = line => typeof line?.text === 'string' && line.startMs !== undefined && line.endMs !== undefined;
+  const lineList = list => Array.isArray(list) && list.length > 0 && list.every(line => line && typeof line === 'object' && !Array.isArray(line)) && list.some(isLine);
   const raw = typeof value === 'string' ? (() => { let parsed; try { parsed = JSON.parse(value); } catch { return plain(value); } return lineList(parsed) || lineList(parsed?.segments) ? parsed : plain(value); })() : value;
   const segments = Array.isArray(raw) ? raw : raw?.segments;
   if (!Array.isArray(segments) || !segments.length) throw fail('Supply transcript text or a JSON array with text, startMs, and endMs.');

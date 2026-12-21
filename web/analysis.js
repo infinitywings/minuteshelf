@@ -59,7 +59,9 @@
     const bytes = new TextEncoder().encode(JSON.stringify(request)).length;
     if (bytes > limits.requestBytes) return { count, error: `The pasted transcript is too long to send: ${number(Math.round(bytes / 1024))} KB of the ${number(Math.round(limits.requestBytes / 1024))} KB one request can carry. Shorten it or paste part of the meeting.` };
     let segments = null;
+    // Lines only as the service reads them: a list in which at least one object has text and times. Otherwise it is text.
     try { const parsed = JSON.parse(value); segments = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.segments) ? parsed.segments : null; } catch {}
+    if (!segments?.some(line => typeof line?.text === 'string' && line.startMs !== undefined && line.endMs !== undefined)) segments = null;
     const long = (segments || []).findIndex(segment => typeof segment?.text === 'string' && segment.text.length > limits.segmentCharacters);
     if (long >= 0) return { count, error: `Transcript line ${long + 1} is longer than ${number(limits.segmentCharacters)} characters. Split it into shorter lines.` };
     return { count };

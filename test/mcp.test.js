@@ -1044,6 +1044,7 @@ test('retrying a rejected proposal says it was rejected and why', async t => {
   // The advice fits why it was rejected.
   const receiptFile = path.join(inbox, 'done', `${first.proposalId}.json`), stored = JSON.parse(fs.readFileSync(receiptFile, 'utf8'));
   for (const [cause, advice, not] of [['operator-edited', /Do not send it again/, /Fix the content/], ['storage', /Do not send the same content again until/, /Fix the content/],
+    ['operator-action', /Do not send it again: changing the content cannot fix this/, /Fix the content/],
     ['content', /Fix the content and send it with a new client_request_id/, /Do not send/]]) {
     write(receiptFile, { ...stored, receipt: { ...stored.receipt, cause } });
     const message = data(await server.call('propose_context', contextArgs())).message;

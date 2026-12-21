@@ -515,6 +515,7 @@ function propose(context, kind, clientRequestId, payload) {
 const RETRY_ADVICE = {
   content: 'Fix the content and send it with a new client_request_id.',
   'operator-edited': 'Do not send it again: the operator\'s edits stay. Tell the operator what you would change.',
+  'operator-action': 'Do not send it again: changing the content cannot fix this. Tell the operator what the reasons say is needed in MinuteShelf.',
   storage: 'Do not send the same content again until the operator frees disk space or dismisses prepared meetings in MinuteShelf. Tell the operator.',
   unknown: 'If the reasons are about the content, fix it and send it with a new client_request_id; otherwise do not send it again and tell the operator.'
 };

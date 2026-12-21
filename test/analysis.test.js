@@ -344,7 +344,9 @@ test('plain text that is also valid JSON is imported as text', () => {
   for (const text of ['2026', 'true', '"x"', 'null']) assert.deepEqual(transcriptSegments(text, 10000).map(line => line.text), [text], text);
   // JSON that is not a list of transcript lines is text too.
   for (const text of ['[1,2,3]', '["a","b"]', '{}', '[]', '{"segments":"x"}']) assert.deepEqual(transcriptSegments(text, 10000).map(line => line.text), [text], text);
-  assert.throws(() => transcriptSegments('[{"text":"no times"}]', 10000), /timestamps/, 'a list of lines is still checked as a transcript');
+  // Objects are transcript lines only when at least one has text and times.
+  for (const text of ['[{"budget":3000}]', '{"segments":[{"category":"abc"}]}', '[{"text":"no times"}]']) assert.deepEqual(transcriptSegments(text, 10000).map(line => line.text), [text], text);
+  assert.throws(() => transcriptSegments('[{"text":"a","startMs":0,"endMs":1},{"text":"no times"}]', 10000), /timestamps/, 'a list of lines is still checked as a transcript');
   assert.equal(transcriptSegments('{"segments":[{"text":"a","startMs":0,"endMs":1}]}', 10000).length, 1);
 });
 test('a structured transcript line over the limit is refused before a run is queued', t => {

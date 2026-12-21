@@ -288,6 +288,9 @@ test('a pasted transcript over the limits the review reports is refused before a
   assert.match(ui.get('analysis-transcript-limit').textContent, /^800,001 characters\. A pasted transcript can have at most 800,000 characters/, 'the field now names the limit');
   ui.get('analysis-transcript').value = JSON.stringify([{ text: 'x'.repeat(16001), startMs: 0, endMs: 1000 }]); ui.get('analysis-transcript').oninput();
   assert.match(ui.get('analysis-transcript-limit').textContent, /Transcript line 1 is longer than 16,000 characters\. Split it into shorter lines\./);
+  const notLines = ui.get('analysis-transcript').value = JSON.stringify([{ text: 'x'.repeat(16001) }]); ui.get('analysis-transcript').oninput();
+  assert.equal(ui.get('analysis-transcript-limit').textContent, `${notLines.length.toLocaleString('en-US')} characters.`, 'objects without times are text, as the service imports them');
+  ui.get('analysis-transcript').value = JSON.stringify([{ text: 'x'.repeat(16001), startMs: 0, endMs: 1000 }]); ui.get('analysis-transcript').oninput();
   await ui.get('analysis-start').click();
   assert.equal(ui.requests.some(r => r.method === 'POST' && r.url.endsWith('/analysis')), false);
 });

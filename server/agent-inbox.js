@@ -56,7 +56,8 @@ function agentOf(name) { return /claude/i.test(name) ? 'claude-code' : /codex/i.
 
 const accessOff = id => `Agent access is off for the meeting ${id}. The operator controls this in MinuteShelf.`;
 // cause tells the agent whether resending can help: content (fix it and send it again), operator-edited (never: the
-// operator's pack stays) or storage (not until the operator frees space).
+// operator's pack stays), operator-action (never: only the operator can change what stands in the way, such as a
+// meeting in Recently Deleted or a pack that cannot be read) or storage (not until the operator frees space).
 class Rejection extends Error { constructor(reasons, cause = 'content') { super(reasons[0]); this.reasons = reasons; this.cause = cause; } }
 const reject = (...reasons) => { throw new Rejection(reasons); };
 const refuse = (cause, reason) => { throw new Rejection([reason], cause); };
@@ -330,7 +331,7 @@ class AgentInbox {
   // validated may be the operator's work: it is never replaced by an agent.
   readCurrent(read, what) {
     try { return read(); }
-    catch (error) { reject(`The ${what}'s current context pack cannot be read (${error.message}). MinuteShelf does not replace it: the operator can repair or remove it in MinuteShelf.`); }
+    catch (error) { refuse('operator-action', `The ${what}'s current context pack cannot be read (${error.message}). MinuteShelf does not replace it: the operator can repair or remove it in MinuteShelf.`); }
   }
   refuseOperatorEdit(current, what) {
     if (current?.origin.by === 'operator') refuse('operator-edited', `The operator edited this ${what}'s context pack in MinuteShelf, so agent proposals do not replace it. Ask the operator to change it in the app, or to delete it there first.`);
@@ -345,12 +346,12 @@ class AgentInbox {
       if (fs.existsSync(trashed)) {
         // Deleting a meeting does not reveal it: with access off, only that is said.
         if (!readSidecar(path.join(trashed, ACCESS_FILE)).read) reject(accessOff(id));
-        reject(`The meeting ${id} is in Recently Deleted.`);
+        refuse('operator-action', `The meeting ${id} is in Recently Deleted.`);
       }
       reject(`No meeting has the ID ${id}.`);
     }
-    if (!stat.isDirectory() || stat.isSymbolicLink()) reject(`The meeting ${id} is not a regular local archive.`);
-    try { this.store.manifest(id); } catch { reject(`The meeting ${id} has no readable manifest.`); }
+    if (!stat.isDirectory() || stat.isSymbolicLink()) refuse('operator-action', `The meeting ${id} is not a regular local archive.`);
+    try { this.store.manifest(id); } catch { refuse('operator-action', `The meeting ${id} has no readable manifest.`); }
     let access;
     try { access = this.agentAccess.read(id); } catch { access = { read: false }; }
     if (!access.read) reject(accessOff(id));

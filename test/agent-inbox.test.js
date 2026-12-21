@@ -188,6 +188,9 @@ test('the inbox rejects what it cannot trust, with plain reasons, and changes no
     assert.equal(receipt.status, 'rejected', id);
     assert.match(receipt.reasons.join(' | '), pattern);
   }
+  // Changing the content cannot bring a meeting back from Recently Deleted: only the operator can.
+  assert.equal(f.receipt(cases[3][0]).cause, 'operator-action');
+  assert.equal(f.receipt(cases[2][0]).cause, 'content', 'a wrong ID can be fixed');
   assert.deepEqual(fs.readdirSync(f.pending), []);
   assert.equal(fs.readFileSync(outside, 'utf8'), '{"secret":true}');
   assert.equal(f.meetingPack(f.meeting.id), null);
@@ -394,6 +397,7 @@ test('a pack that cannot be read or validated is never replaced by an agent', t 
     f.inbox.processPending();
     assert.equal(f.receipt(id).status, 'rejected');
     assert.match(f.receipt(id).reasons[0], /current context pack cannot be read/);
+    assert.equal(f.receipt(id).cause, 'operator-action', 'the operator repairs or removes the pack; other content does not help');
     assert.equal(fs.readFileSync(file, 'utf8'), content, 'the file is kept as it was');
   }
 });
