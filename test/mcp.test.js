@@ -1193,3 +1193,16 @@ test('get_meeting reports an invalid context pack as invalid, with the reason, a
     assert.equal(result.isError, true, part); assert.match(text(result), /context pack file is invalid/);
   }
 });
+
+test('a recording whose recorder died is reported as needing recovery, not as recording', async t => {
+  const context = fixture(t), server = start(t, context.link);
+  await server.request('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'claude-code', version: '2.1.296' } });
+  const file = path.join(context.root, 'meetings', ID.standup, 'manifest.json'), manifest = JSON.parse(fs.readFileSync(file, 'utf8'));
+  write(file, { ...manifest, status: 'recording' });
+  // A pid that is not running: the app has not read the meeting since the recorder was killed.
+  write(path.join(context.root, 'meetings', ID.standup, 'raw', 'capture-status.json'), { pid: 2147483646, state: 'recording', updatedAt: new Date().toISOString() });
+  assert.equal(data(await server.call('get_meeting', { meeting_id: ID.standup })).status, 'needs-recovery');
+  // A live recorder keeps the status.
+  write(path.join(context.root, 'meetings', ID.standup, 'raw', 'capture-status.json'), { pid: process.pid, state: 'recording', updatedAt: new Date().toISOString() });
+  assert.equal(data(await server.call('get_meeting', { meeting_id: ID.standup })).status, 'recording');
+});

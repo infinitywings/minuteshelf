@@ -558,11 +558,22 @@ function segmentSpans(manifest) {
 // Which evidence exists, from file presence where reading would be costly: a
 // transcript file with at least one line counts as a transcript. A file that
 // cannot be read counts as absent and adds a warning for that meeting.
+// The saved manifest of a recording whose recorder died still says it is recording until the app reads the
+// meeting again. An agent must not be told that a dead recording runs: say that the app has to check it.
+function meetingStatus(meeting, data) {
+  const status = str(meeting.manifest.status, 50);
+  if (!LIVE_STATES.includes(status) || status === 'starting') return status;
+  try {
+    const capture = data.json(['meetings', meeting.id, 'raw', 'capture-status.json']);
+    if (object(capture) && LIVE_STATES.includes(capture.state) && recorderAlive(capture)) return status;
+  } catch (error) { if (!(error instanceof ToolError)) console.error(`minuteshelf-mcp: ${meeting.id}: ${error.message}`); }
+  return 'needs-recovery';
+}
 function summaryOf(meeting, data, warnings = null) {
   const run = meeting.run, parts = name => ['meetings', meeting.id, 'outputs', run.id, name];
   const attempt = (read, fallback) => { try { return read(); } catch (error) { warn(warnings, meeting.id, error); return fallback; } };
   const transcript = run && data.inside(parts('transcript.jsonl'));
-  return { id: meeting.id, title: meeting.title, createdAt: meeting.createdAt, status: str(meeting.manifest.status, 50),
+  return { id: meeting.id, title: meeting.title, createdAt: meeting.createdAt, status: meetingStatus(meeting, data),
     durationSeconds: num(meeting.manifest.durationSeconds), project: meeting.project,
     hasTranscript: Boolean(transcript && attempt(() => { const stat = fs.lstatSync(transcript); return stat.isFile() && stat.size > 1; }, false)),
     hasScreens: Boolean(run && attempt(() => screenEvents(data, meeting.id, run)?.length, false)), hasSummary: Boolean(run && attempt(() => hasContent(summary(data, meeting.id, run)), false)),
