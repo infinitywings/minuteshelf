@@ -145,6 +145,7 @@ class ArchiveStore {
       const stat = stats.get(m.file) || statIfPresent(path.join(raw, m.file));
       return stat?.isFile() && stat.size > 0 ? [{ ...m, bytes: stat.size, ...this.recordedSpans(m, raw, stats, cached, sidecars) }] : [];
     });
+    if (Array.isArray(manifest.recovered)) manifest.recovered = manifest.recovered.map(r => ({ ...r, ...this.recordedSpans(r, raw, stats, cached, sidecars) }));
     manifest.timeline = effectiveTimeline(manifest.timeline, manifest.segments, events);
     // A tail that Recover turned into a derived copy, or tried and could not recover, is no longer waiting for Recover.
     const recovered = new Set((Array.isArray(manifest.recovered) ? manifest.recovered : []).map(item => item?.file).filter(Boolean));
@@ -176,6 +177,7 @@ class ArchiveStore {
   }
   // An audio segment's audioSpans: [startPTS, endPTS] in seconds for each run of samples, from its PTS index, as the
   // export planner maps them. A gap inside one segment is not recorded time. Absent when the index cannot be read.
+  // A recovered WAV keeps only the index records its complete samples cover, as the export planner does.
   recordedSpans(segment, raw, stats, cached, sidecars) {
     if (!['microphone', 'system'].includes(segment.kind) || typeof segment.index !== 'string' || !/^(microphone|system)-\d{6}\.pts\.jsonl$/.test(segment.index)) return {};
     const key = `index:${segment.index}`, version = `${stamp(stats.get(segment.index))}|${segment.frames}|${segment.sampleRate}`, known = cached?.sidecars.get(key);
@@ -183,7 +185,8 @@ class ArchiveStore {
     if (!value) {
       try {
         const round = seconds => Math.round(seconds * 1e6) / 1e6;
-        value = audioSpans(segment, jsonLines(path.join(raw, segment.index)), 0).map(span => [round(span.startSeconds), round(span.startSeconds + span.frames / segment.sampleRate)]);
+        const records = jsonLines(path.join(raw, segment.index)).filter(r => !segment.recovered || r.frameOffset + r.frames <= segment.frames);
+        value = audioSpans(segment, records, 0).map(span => [round(span.startSeconds), round(span.startSeconds + span.frames / segment.sampleRate)]);
       } catch { value = []; }
     }
     sidecars.set(key, { version, value });

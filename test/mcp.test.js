@@ -1075,6 +1075,12 @@ test('get_meeting counts recovered media, a summary only with content, and keeps
     'summary.json': { schemaVersion: 1, overview: [], topics: [], decisions: [], actionItems: [], openQuestions: [], uncertainties: [{ text: 'Meeting summary was disabled.', evidence_refs: [] }] } });
   const meeting = data(await server.call('get_meeting', { meeting_id: ID.standup }));
   assert.deepEqual(meeting.coverageSeconds, { microphone: 8.1, picture: 5 });
+  // Recover keeps the samples written after the recorder's last status: coverage stops at the meeting's end. Spans inside one file
+  // count their samples only.
+  write(path.join(standup, 'manifest.json'), manifest(ID.standup, 'Standup', '2026-11-02T12:00:00.000Z', { status: 'partial', durationSeconds: 6,
+    recovered: [{ kind: 'microphone', file: 'microphone-000001-recovered.wav', recovered: true, status: 'recovered', startPTS: { seconds: 100 }, endPTS: { seconds: 106.1 } },
+      { kind: 'system', file: 'system-000001-recovered.wav', recovered: true, status: 'recovered', startPTS: { seconds: 100 }, endPTS: { seconds: 106.1 }, audioSpans: [[100, 102], [103, 106.1]] }] }));
+  assert.deepEqual(data(await server.call('get_meeting', { meeting_id: ID.standup })).coverageSeconds, { microphone: 6, system: 5 });
   assert.equal(meeting.hasSummary, false, 'warnings alone are not a summary');
   assert.equal(meeting.hasTranscript, true);
   assert.deepEqual(meeting.gaps.map(g => [g.event, g.enabled]), [['mic', false], ['mic', true]]);

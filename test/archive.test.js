@@ -345,6 +345,19 @@ test('a second Recover after every tail was recovered changes nothing', async t 
   assert.equal(second.status,'partial','not back to failed');
   assert.deepEqual(second.interruptedTail,[]);
 });
+test('recovered audio lists the spans its samples cover, as committed audio does', async t => {
+  const {store,manifest:m}=killedRecorder(t), raw=store.raw(m.id), sessions=new SessionManager(store,defaults,'/does/not/exist');
+  // 42 s and 30 s of samples at 100 Hz, one second apart in PTS.
+  const frames=7200, wav=Buffer.alloc(44+frames*2); wav.write('RIFF',0); wav.write('WAVEfmt ',8); wav.writeUInt32LE(16,16); wav.writeUInt16LE(1,20); wav.writeUInt16LE(1,22);
+  wav.writeUInt32LE(100,24); wav.writeUInt32LE(200,28); wav.writeUInt16LE(2,32); wav.writeUInt16LE(16,34); wav.write('data',36);
+  fs.writeFileSync(path.join(raw,'microphone-000001.partial.wav'),wav);
+  atomicWrite(path.join(raw,'microphone-000001.json'),JSON.stringify({kind:'microphone',file:'microphone-000001.wav',status:'recording',sampleRate:100,startPTS:{seconds:100}}));
+  fs.writeFileSync(path.join(raw,'microphone-000001.pts.jsonl'),[{frameOffset:0,frames:4200,pts:{seconds:100}},{frameOffset:4200,frames:3000,pts:{seconds:143}}].map(r=>JSON.stringify(r)).join('\n')+'\n');
+  store.refresh(m.id); await sessions.recover(m.id);
+  const recovered=store.refresh(m.id).recovered[0];
+  assert.deepEqual(recovered.audioSpans,[[100,142],[143,173]]);
+  assert.equal(recovered.audioSpans.reduce((n,[a,b])=>n+b-a,0),72,'72 s of samples, not 73 s from first to last');
+});
 test('the recover route passes retryUnrecoverable', async t => {
   const {root,store,manifest:m}=killedRecorder(t), seen=[];
   const sessions={recover:async(id,options)=>{ seen.push([id,options]); return []; }};
