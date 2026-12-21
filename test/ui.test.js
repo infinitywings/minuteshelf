@@ -2535,6 +2535,7 @@ test('glossary lines follow the server rules: weight 3 without a number, one ter
   const html = fs.readFileSync(path.join(__dirname, '../web/recorder.html'), 'utf8');
   const card = /<section class="card context-card"[\s\S]*?<\/section>/.exec(html)[0];
   assert.match(card, /English speech/); assert.match(card, /Chinese/); assert.match(card, /3 if there is no number/); assert.match(card, /capital letters/);
+  assert.match(card, /sounds like an ordinary word or a name that will also be spoken/, 'the glossary can turn Cindy into SINDy');
 });
 
 // A recording the operator did not stop says why on its meeting page until

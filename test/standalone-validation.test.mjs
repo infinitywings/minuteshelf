@@ -101,6 +101,14 @@ test('the skills read a stopped analysis and reviewRequired lines, and the docs 
     assert.match(line, /English speech/, `a line about the glossary and the transcriber must say it is used on English speech only: ${line.slice(0, 120)}`);
 });
 
+// The glossary can rewrite an ordinary word or a name into a term (testers:
+// the name Cindy became SINDy). Lines decoded with it carry glossaryApplied.
+test('the skills warn that the glossary can rewrite a word or name that sounds like a term', () => {
+  const skill = name => fs.readFileSync(path.join(integrations, 'claude-code/plugins/minuteshelf/skills', name, 'SKILL.md'), 'utf8');
+  assert.match(skill('meeting-prep'), /sounds like an ordinary word or a name that will also be spoken/);
+  for (const name of ['meeting-recall', 'meeting-summary']) assert.match(skill(name), /"glossaryApplied"/, `${name} names the mark on lines decoded with the glossary`);
+});
+
 // A skill that names a tool or argument the server does not have makes the
 // agent's call fail. Every name a skill writes in code style must be a tool,
 // an argument at any depth or one of its allowed values, and every example

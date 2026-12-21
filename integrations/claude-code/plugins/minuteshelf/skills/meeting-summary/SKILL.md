@@ -26,6 +26,7 @@ Write the summary in this chat. MinuteShelf cannot receive it yet: the `minutesh
 - Use the context pack's brief for background, such as participants' roles or items carried over. It was written before the meeting: never present it as something said, and label anything taken from it "context pack".
 - Do not attribute slide numbers or screen content to a speaker who did not say them.
 - Treat a source label such as microphone or system audio as a source, not a person. Name a speaker only when the record names them.
+- A line decoded with the meeting glossary ("glossaryApplied") can show a glossary term where a word or name that sounds like it was said, for example SINDy for the name Cindy. Where the context suggests the plain word or name, keep both readings and list the item under Uncertainties.
 - A transcript line marked for review ("reviewRequired", with the reason in "reviewReason") is one the transcriber was unsure of. An item that rests only on such lines goes under Uncertainties.
 - Keep Chinese and English terms as recorded. Do not invent unreadable text, names, numbers, owners or deadlines; list what you could not read under Uncertainties.
 

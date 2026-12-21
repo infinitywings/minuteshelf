@@ -319,6 +319,21 @@ test('passages the transcriber flagged for review are marked where the result is
   assert.match(cite.textContent, /needs review$/);
 });
 
+// A line decoded with the meeting glossary may have had an ordinary word or
+// name rewritten into a term (Cindy became SINDy), so it is marked.
+test('transcript lines the glossary may have changed carry a glossary mark', async () => {
+  const ready = job();
+  const ui = harness(({ url }) => url.endsWith('/run-A') ? { job: ready, summary: null, evidence: [
+    { id: 't000001', kind: 'transcript', text: 'Ask Cindy.', source: 'system', startMs: 0, endMs: 1000 },
+    { id: 't000002', kind: 'transcript', text: 'Ask SINDy.', source: 'microphone', startMs: 1000, endMs: 2000, glossaryApplied: true }] } : state({ jobs: [ready] }));
+  await ui.open('A');
+  const rows = ui.all(ui.get('analysis-evidence')).filter(node => node.className === 'evidence-item');
+  const mark = row => ui.all(row).find(node => node.className === 'evidence-glossary');
+  assert.equal(mark(rows[0]), undefined);
+  assert.equal(mark(rows[1]).textContent, 'Glossary');
+  assert.match(mark(rows[1]).title, /glossary may have changed/i);
+});
+
 // A run that stopped after its transcript stage keeps a finished transcript.
 // The page shows it, says how the run ended, and offers no notes download.
 test('a run that failed after its transcript stage shows its transcript and the failure', async () => {

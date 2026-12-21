@@ -164,7 +164,10 @@
     $('analysis-evidence').replaceChildren();
     for (const item of evidence.values()) {
       const row = document.createElement('article'); row.id = `evidence-${item.id}`; row.className = 'evidence-item';
-      row.append(text('strong', evidenceLabel(item)), text('p', item.text), evidenceButton(item));
+      row.append(text('strong', evidenceLabel(item)));
+      // The glossary can turn an ordinary word or name into a term.
+      if (item.glossaryApplied) { const mark = text('span', 'Glossary', 'evidence-glossary'); mark.title = 'The meeting glossary may have changed words in this line. Check names and terms against the audio.'; row.append(mark); }
+      row.append(text('p', item.text), evidenceButton(item));
       if (item.reviewRequired) row.append(text('p', `Needs review: ${item.reviewReason || 'Check the original audio.'}`, 'evidence-flag'));
       if (item.framePath) { const img = document.createElement('img'); img.src = artifactURL(meetingId, item.framePath, true); img.alt = item.title || 'Selected meeting frame'; img.loading = 'lazy'; row.append(img); }
       if (item.provenance?.path) row.append(artifactLink(meetingId, item.provenance.path, 'Open context document'));

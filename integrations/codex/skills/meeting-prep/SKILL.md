@@ -32,6 +32,7 @@ The glossary helps the local transcriber spell names and terms in English speech
 - Set `kind` to `person`, `organization`, `acronym` or `term`.
 - Set `weight` from 1 to 5 by how likely the term is to be spoken and how much a wrong spelling would hurt. Give 5 to the few names and terms the meeting is about.
 - Leave out sentences, explanations, definitions and common words that any transcriber spells correctly.
+- Leave out a term that sounds like an ordinary word or a name that will also be spoken in the meeting. The transcriber may write the term where the word or name was said: with the term "SINDy", the name Cindy was transcribed as SINDy. Ask the operator when you cannot tell.
 - Aim for the 20 to 60 most valuable terms. More is not better: the transcriber can use only a short list. The limits are 200 entries and 48 characters per term.
 
 ## Brief
