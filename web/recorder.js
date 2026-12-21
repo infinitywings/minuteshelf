@@ -1,10 +1,11 @@
 'use strict';
 const $ = id => document.getElementById(id);
-const stateNames = { starting:'Starting', recording:'Recording', paused:'Paused', finalizing:'Saving', recorded:'Saved', partial:'Partially saved · Gaps detected', failed:'Recording failed', unavailable:'Archive unavailable' };
+const stateNames = { starting:'Starting', recording:'Recording', paused:'Paused', finalizing:'Saving', recorded:'Saved', partial:'Partially saved · Gaps detected', 'needs-recovery':'Needs recovery', failed:'Recording failed', unavailable:'Archive unavailable' };
 const stateName = status => stateNames[status] || 'Status unavailable';
 // Recovered media is saved media: a recording that saved nothing until
-// Recover is partially saved, not failed.
-const meetingStatus = m => m.status === 'failed' && m.recovered?.length ? 'partial' : m.status;
+// Recover is partially saved, not failed. One that saved nothing yet but
+// left unfinished media needs recovery.
+const meetingStatus = m => m.status !== 'failed' ? m.status : m.recovered?.length ? 'partial' : m.interruptedTail?.length ? 'needs-recovery' : 'failed';
 let current = null, selected = null, previewID = null, connected = false, notesDirty = false;
 let captureSources = { windows:[], displays:[] }, sourceListRevision = 0, previewRequestRevision = 0, sourcesLoaded = false;
 let localProjects = [], meetingCatalog = [], deletedMeetings = [], lastProjectId = null, projectViewId = null, view = 'home', firstRefresh = true;
@@ -595,7 +596,7 @@ async function refresh() {
   $('storage').textContent = `${(status.freeBytes / 1e9).toFixed(1)} GB free`;
   $('storage').title = status.archivePath; archiveRoot = status.archivePath; $('settings-archive-path').textContent = archiveRoot;
   if (!status.nativeBuilt) showMessage(nativeShell ? 'A required recording component is missing. Reinstall MinuteShelf.' : 'The recorder helper is not built. Run npm run build:native in the project folder.');
-  updateList('meetings', meetings.map(m => [m.id, m.title, m.createdAt, m.status]), root => {
+  updateList('meetings', meetings.map(m => [m.id, m.title, m.createdAt, meetingStatus(m)]), root => {
     root.replaceChildren();
     for (const m of meetings) {
       const button = document.createElement('button'); button.dataset.focusKey = m.id;
@@ -651,7 +652,7 @@ function renderLibrary() {
   const matches = meetingCatalog.filter(m => `${m.title}\n${m.notesPreview || ''}`.toLocaleLowerCase().includes(query));
   $('library-count').textContent = query ? `${countLabel(matches.length, 'meeting')} found` : `${countLabel(meetingCatalog.length, 'meeting')} · Notes, recordings, and materials together`;
   $('library-empty').hidden = meetingCatalog.length > 0;
-  updateList('library-list', [query, meetingCatalog.length, matches.map(m => [m.id, m.title, m.createdAt, m.status, m.durationSeconds, m.notesPreview, m.archiveError, localProjects.find(p => p.id === m.projectId)?.name])], root => {
+  updateList('library-list', [query, meetingCatalog.length, matches.map(m => [m.id, m.title, m.createdAt, meetingStatus(m), m.durationSeconds, m.notesPreview, m.archiveError, localProjects.find(p => p.id === m.projectId)?.name])], root => {
     root.replaceChildren();
     for (const m of matches) {
       const button = document.createElement('button'); button.className = 'library-meeting'; button.dataset.focusKey = m.id;
@@ -1613,7 +1614,7 @@ async function openProject(id = null) {
 function renderProjectTimeline(data) {
   $('project-stats').textContent = `${countLabel(data.meetings.length, 'meeting')} · ${seconds(data.durationSeconds)} total`;
   $('project-context-export').hidden = !projectViewId; $('project-context-export').href = `/api/projects/${projectViewId}/analysis-context`;
-  updateList('project-timeline', [projectViewId, data.meetings.map(m => [m.id, m.title, m.createdAt, m.status, m.durationSeconds, m.notes])], root => {
+  updateList('project-timeline', [projectViewId, data.meetings.map(m => [m.id, m.title, m.createdAt, meetingStatus(m), m.durationSeconds, m.notes])], root => {
     root.replaceChildren();
     if (!data.meetings.length) { root.textContent = 'Add meetings to this project to see their timeline here.'; return; }
     for (const m of [...data.meetings].reverse()) {

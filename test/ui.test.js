@@ -2592,7 +2592,13 @@ test('a recorder that crashed says so, and a recovered meeting is not shown as f
   assert.equal(ui.get('ended-notice').hidden, false);
   assert.equal(ui.get('ended-text').textContent, 'This recording stopped without you stopping it. The recorder ended without saving its final status. Unfinished media was kept: use Recover unfinished media.');
   assert.equal(ui.get('recover').hidden, false);
-  assert.equal(ui.get('state').textContent, 'Recording failed', 'nothing was saved yet');
+  // Killed before its first segment: nothing is saved yet, but the unfinished
+  // media can be recovered, so the meeting needs recovery, not failed.
+  assert.equal(ui.get('state').textContent, 'Needs recovery');
+  ui.run('meetingCatalog = [fixture.manifest]; renderLibrary()');
+  assert.match(ui.get('library-list').textContent, /Needs recovery/);
+  assert.doesNotMatch(ui.get('library-list').textContent, /Recording failed/);
+  assert.equal(ui.window.MeetingArchiveDesktop.snapshot().meetings[0].status, 'needs-recovery', 'the native list shows the same');
   value.manifest.interruptedTail = [];
   value.manifest.recovered = [{ kind:'system', file:'system-000001-recovered.wav', recovered:true, startPTS:{ seconds:0 }, endPTS:{ seconds:3 } }];
   ui.run('meetingCatalog = [fixture.manifest]; renderMeeting(fixture, false)');
