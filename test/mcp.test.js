@@ -1049,6 +1049,11 @@ test('retrying a rejected proposal says it was rejected and why', async t => {
     write(receiptFile, { ...stored, receipt: { ...stored.receipt, cause } });
     const message = data(await server.call('propose_context', contextArgs())).message;
     assert.match(message, advice, cause); assert.doesNotMatch(message, not, cause);
+    // get_proposal, which the agent is told to call, gives the same advice.
+    const checked = data(await server.call('get_proposal', { proposal_id: first.proposalId }));
+    assert.equal(checked.status, 'rejected');
+    assert.match(checked.message, advice, `get_proposal ${cause}`); assert.doesNotMatch(checked.message, not, `get_proposal ${cause}`);
+    assert.equal(checked.message.slice(checked.message.lastIndexOf('. ') + 2), message.slice(message.lastIndexOf('. ') + 2), `the same advice for ${cause}`);
   }
 });
 

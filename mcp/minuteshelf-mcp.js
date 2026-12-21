@@ -505,7 +505,7 @@ function propose(context, kind, clientRequestId, payload) {
     const { reasons, result } = outcome(existing.proposal.receipt);
     return { ...base, reasons, result, message: status === 'applied'
       ? `This proposal was already processed and applied${reasons.length ? `, with notes: ${reasons.join(' ')}` : '.'} Nothing new was queued.`
-      : `This proposal was already processed and rejected: ${reasons.join(' ') || 'no reason was recorded.'} Nothing new was queued. ${RETRY_ADVICE[existing.proposal.receipt?.cause] || RETRY_ADVICE.unknown}` };
+      : `This proposal was already processed and rejected: ${reasons.join(' ') || 'no reason was recorded.'} Nothing new was queued. ${retryAdvice(existing.proposal.receipt)}` };
   }
   return { ...base, appRunning: appRunning(data), proposalsWait: recordingActive(data),
     message: `${existing ? 'This proposal was already queued' : 'Queued for MinuteShelf'}. The app validates and applies it. ${whenApplied(data)} Call get_proposal with ${id} to see whether it was applied or rejected, and why.`
@@ -519,6 +519,7 @@ const RETRY_ADVICE = {
   storage: 'Do not send the same content again until the operator frees disk space or dismisses prepared meetings in MinuteShelf. Tell the operator.',
   unknown: 'If the reasons are about the content, fix it and send it with a new client_request_id; otherwise do not send it again and tell the operator.'
 };
+const retryAdvice = receipt => RETRY_ADVICE[receipt?.cause] || RETRY_ADVICE.unknown;
 const outcome = receipt => ({ reasons: strings(object(receipt) ? receipt.reasons : [], 1000, 50),
   result: { upcomingId: str(receipt?.result?.upcomingId, 40), meetingId: str(receipt?.result?.meetingId, 100) } });
 
@@ -919,7 +920,8 @@ const TOOLS = [
       const off = proposalOff(data, args.proposal_id, proposal); if (off) return plainResult(off);
       return plainResult({ proposalId: args.proposal_id, kind: str(proposal.kind, 40), status, createdAt: str(proposal.createdAt, 40),
         ...(status === 'pending' ? { appRunning: appRunning(data), proposalsWait: recordingActive(data), message: `MinuteShelf has not processed this proposal yet. ${whenApplied(data)}` }
-          : { ...outcome(receipt), processedAt: str(receipt.processedAt, 40) }) });
+          : { ...outcome(receipt), processedAt: str(receipt.processedAt, 40),
+            ...(status === 'rejected' ? { message: `MinuteShelf rejected this proposal: ${outcome(receipt).reasons.join(' ') || 'no reason was recorded.'} ${retryAdvice(receipt)}` } : {}) }) });
     } }
 ];
 const TOOL_BY_NAME = new Map(TOOLS.map(tool => [tool.name, tool]));

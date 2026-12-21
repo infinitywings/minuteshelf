@@ -346,8 +346,16 @@ test('plain text that is also valid JSON is imported as text', () => {
   for (const text of ['[1,2,3]', '["a","b"]', '{}', '[]', '{"segments":"x"}']) assert.deepEqual(transcriptSegments(text, 10000).map(line => line.text), [text], text);
   // Objects are transcript lines only when at least one has text and times.
   for (const text of ['[{"budget":3000}]', '{"segments":[{"category":"abc"}]}', '[{"text":"no times"}]']) assert.deepEqual(transcriptSegments(text, 10000).map(line => line.text), [text], text);
-  assert.throws(() => transcriptSegments('[{"text":"a","startMs":0,"endMs":1},{"text":"no times"}]', 10000), /timestamps/, 'a list of lines is still checked as a transcript');
+  assert.throws(() => transcriptSegments('[{"text":"a","startMs":0,"endMs":1},{"text":"no times"}]', 10000), /line 2 is not a transcript line/, 'a list of lines is still checked as a transcript');
   assert.equal(transcriptSegments('{"segments":[{"text":"a","startMs":0,"endMs":1}]}', 10000).length, 1);
+});
+test('an imported structured line without real times is refused, and the refusal names the line', () => {
+  for (const line of [{ text: 'second', startMs: null, endMs: null }, { text: 'second', startMs: '1000', endMs: 2000 }, { text: 'second', startMs: 0, endMs: true }]) {
+    assert.throws(() => transcriptSegments(JSON.stringify([{ text: 'first', startMs: 0, endMs: 500 }, line]), 10000),
+      /^Error: Transcript line 2 is not a transcript line/, JSON.stringify(line));
+  }
+  assert.throws(() => transcriptSegments('[{"text":"a","startMs":0,"endMs":1},{"budget":3000},{"text":"b","startMs":1,"endMs":2}]', 10000),
+    /Transcript line 2 is not a transcript line: each line needs text, and startMs and endMs as numbers of milliseconds/);
 });
 test('a structured transcript line over the limit is refused before a run is queued', t => {
   const f = fixture(t), outputs = path.join(f.store.dir(f.meeting.id), 'outputs');
