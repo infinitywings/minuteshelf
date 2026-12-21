@@ -59,6 +59,7 @@ function transcriptSegments(value, durationMs) {
       speaker: null, language: cleanText(s.language, 100) || null, timingAccuracy: cleanText(s.timingAccuracy || s.timing, 100) || 'ASR-estimated',
       model: cleanText(s.model, 1024) || null, modelRevision: cleanText(s.modelRevision, 200) || null,
       audioPath: cleanText(s.audioPath, 2048) || null, speakerCluster: cleanText(s.speakerCluster, 200) || null,
+      ...(s.glossaryApplied === true ? { glossaryApplied: true } : {}),
       ...(s.reviewRequired === true ? { reviewRequired: true, reviewReason: cleanText(s.reviewReason, 1000) || 'Check the original audio.' } : {}) };
   });
 }

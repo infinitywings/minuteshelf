@@ -336,3 +336,7 @@ test('settings saved with a removed speech option fall back to the default local
     assert.equal(f.manager.state(f.meeting.id).settingsNotice, null);
   }
 });
+test('a transcript line from a glossary decode keeps glossaryApplied into transcript.jsonl and evidence', () => {
+  const lines = transcriptSegments([{ text: 'SINDy model', startMs: 0, endMs: 1000, source: 'system', glossaryApplied: true }, { text: 'plain', startMs: 1000, endMs: 2000, source: 'system', glossaryApplied: 'yes' }], 10000);
+  assert.deepEqual(lines.map(line => line.glossaryApplied), [true, undefined]);
+});

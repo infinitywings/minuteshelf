@@ -1062,3 +1062,86 @@ test('retrying a processed proposal for a meeting whose agent access is now off 
     assert.deepEqual(data(await server.call('get_proposal', { proposal_id: first.proposalId })), viaProposal, where);
   }
 });
+
+test('get_meeting counts recovered media, a summary only with content, and keeps the microphone switch in gaps', async t => {
+  const context = fixture(t), server = start(t, context.link), standup = path.join(context.root, 'meetings', ID.standup);
+  // Killed at 8 s: nothing was committed; Recover made 8.1 s of microphone audio and 5 s of picture from the unfinished files.
+  write(path.join(standup, 'manifest.json'), manifest(ID.standup, 'Standup', '2026-11-02T12:00:00.000Z', { status: 'partial',
+    recovered: [{ kind: 'microphone', file: 'microphone-000001-recovered.wav', recovered: true, status: 'recovered', startPTS: { seconds: 100 }, endPTS: { seconds: 108.1 } },
+      { kind: 'video', file: 'video-000001-recovered.mp4', recovered: true, status: 'recovered', startPTS: { seconds: 100 }, endPTS: { seconds: 105 } }],
+    gaps: [{ event: 'mic', enabled: false, pts: { seconds: 102 } }, { event: 'mic', enabled: true, pts: { seconds: 104 } }] }));
+  // An analysis with the summary switched off: its summary holds warnings only.
+  run(standup, RUN_NEW, 'ready', '2026-11-02T13:00:00.000Z', { 'transcript.jsonl': jsonl([{ id: 't000001', source: 'microphone', startMs: 0, endMs: 1000, text: 'Morning' }]),
+    'summary.json': { schemaVersion: 1, overview: [], topics: [], decisions: [], actionItems: [], openQuestions: [], uncertainties: [{ text: 'Meeting summary was disabled.', evidence_refs: [] }] } });
+  const meeting = data(await server.call('get_meeting', { meeting_id: ID.standup }));
+  assert.deepEqual(meeting.coverageSeconds, { microphone: 8.1, picture: 5 });
+  assert.equal(meeting.hasSummary, false, 'warnings alone are not a summary');
+  assert.equal(meeting.hasTranscript, true);
+  assert.deepEqual(meeting.gaps.map(g => [g.event, g.enabled]), [['mic', false], ['mic', true]]);
+  assert.equal(data(await server.call('status', {})).meetings.withSummary, 1, 'only the planning summary has content');
+  assert.equal(data(await server.call('list_meetings', {})).meetings.find(m => m.id === ID.standup).hasSummary, false);
+});
+
+test('"more" holds only part names; transcript lines from a glossary decode say so in get_transcript and search', async t => {
+  const context = fixture(t), server = start(t, context.link), planning = path.join(context.root, 'meetings', ID.planning);
+  write(path.join(planning, 'user_notes.md'), 'n'.repeat(9000));
+  const meeting = data(await server.call('get_meeting', { meeting_id: ID.planning }));
+  for (const name of Object.keys(meeting.more)) assert.ok(['notes', 'bookmarks', 'gaps', 'contextDocuments', 'terms', 'brief', 'sources'].includes(name), `${name} is a part`);
+  assert.ok(meeting.more.notes);
+  assert.match(meeting.moreHint, /part/);
+  write(path.join(planning, 'outputs', RUN_NEW, 'transcript.jsonl'), jsonl([{ id: 't000001', source: 'system', startMs: 0, endMs: 1000, text: 'We use SINDy here', glossaryApplied: true },
+    { id: 't000002', source: 'system', startMs: 1000, endMs: 2000, text: 'Plain SINDy line' }]));
+  const lines = data(await server.call('get_transcript', { meeting_id: ID.planning })).lines;
+  assert.deepEqual(lines.map(l => l.glossaryApplied), [true, undefined]);
+  const hits = data(await server.call('search', { query: 'SINDy', kinds: ['transcript'] })).hits;
+  assert.deepEqual(hits.map(h => [h.evidenceId, h.glossaryApplied]), [['t000001', true], ['t000002', undefined]]);
+});
+
+test('propose_context for a meeting with agent access off is an error result that says what to do', async t => {
+  const context = fixture(t), server = start(t, context.link);
+  await server.request('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'claude-code', version: '2.1.296' } });
+  const result = await server.call('propose_context', contextArgs({ meeting_id: ID.hidden, client_request_id: 'off' }));
+  assert.equal(result.isError, true);
+  const value = data(result);
+  assert.equal(value.agentAccess, 'off'); assert.equal(value.queued, false); assert.equal(value.proposalId, undefined);
+  assert.match(value.message, /Nothing was queued[\s\S]*get_proposal[\s\S]*switch agent access on/);
+});
+
+// The app's rule (server/context-pack.js readPack) and the MCP server's copy, run on the same files.
+const PACK_CASES = (() => {
+  const origin = { by: 'agent', agent: 'codex', proposalId: null, upcomingId: null }, base = { schemaVersion: 1, glossary: [{ term: 'SINDy', aliases: ['cindy'], kind: 'term', weight: 5 }], brief: 'Agenda', sources: [], origin, updatedAt: '2026-12-01T00:00:00.000Z' };
+  const json = value => JSON.stringify(value);
+  return [['valid', json(base)], ['normalized', json({ ...base, glossary: [{ term: '  Cafe\u0301 ' }], brief: ' x ', sources: [{ title: ' T ', url: 'https://example.com/a b', retrievedAt: '2026-12-01T01:00:00+01:00' }] })],
+    ['duplicate terms', json({ ...base, glossary: [{ term: 'SINDy' }, { term: 'sindy' }] })], ['damaged', '{"schemaVersion":1,'], ['not an object', '[1]'],
+    ['unknown schema', json({ ...base, schemaVersion: 2 })], ['no origin', json({ ...base, origin: undefined })], ['term too long', json({ ...base, glossary: [{ term: 'x'.repeat(49) }, { term: 'Valid' }] })],
+    ['term with a line break', json({ ...base, glossary: [{ term: 'a\nb' }] })], ['bad kind and weight', json({ ...base, glossary: [{ term: 'A', kind: 'thing', weight: 9 }] })],
+    ['unknown entry field', json({ ...base, glossary: [{ term: 'A', note: 'x' }] })], ['too many aliases', json({ ...base, glossary: [{ term: 'A', aliases: Array(9).fill('b') }] })],
+    ['too many entries', json({ ...base, glossary: Array.from({ length: 201 }, (_, i) => ({ term: `t${i}` })) })], ['brief too long', json({ ...base, brief: 'b'.repeat(60001) })],
+    ['brief with NUL', json({ ...base, brief: 'a\u0000b' })], ['empty', json({ ...base, glossary: [], brief: '' })], ['bad source url', json({ ...base, sources: [{ title: 'T', url: 'ftp://x' }] })],
+    ['source without title', json({ ...base, sources: [{ url: 'https://example.com' }] })], ['bad retrievedAt', json({ ...base, sources: [{ title: 'T', retrievedAt: 'soon' }] })],
+    ['glossary not a list', json({ ...base, glossary: 'SINDy' })], ['too large', json({ ...base, brief: 'b'.repeat(4 * 1024 * 1024) })]];
+})();
+
+test('the MCP server judges a context pack exactly as the app does', t => {
+  const packs = require('../server/context-pack'), { checkPack } = require('../mcp/minuteshelf-mcp');
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'minuteshelf-pack-')); t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  for (const [name, content] of PACK_CASES) {
+    const file = path.join(directory, `${name}.json`); fs.writeFileSync(file, content);
+    let app; try { app = { value: packs.readPack(file) }; } catch (error) { app = { error: error.message, reasons: error.reasons }; }
+    const mcp = checkPack(content);
+    if (app.error) assert.deepEqual({ error: mcp.error, reasons: mcp.reasons }, app, name);
+    else assert.deepEqual(mcp.value, (({ glossary, brief, sources }) => ({ glossary, brief, sources }))(app.value), name);
+  }
+});
+
+test('get_meeting reports an invalid context pack as invalid, with the reason, and offers none of it', async t => {
+  const context = fixture(t), server = start(t, context.link), planning = path.join(context.root, 'meetings', ID.planning);
+  const pack = JSON.parse(fs.readFileSync(path.join(planning, 'context', 'pack.json'), 'utf8'));
+  write(path.join(planning, 'context', 'pack.json'), { ...pack, glossary: [{ term: 'SINDy' }, { term: 'SINDy' }] });
+  const meeting = data(await server.call('get_meeting', { meeting_id: ID.planning }));
+  assert.deepEqual(meeting.contextPack, { error: 'The context pack file is invalid: The glossary has the term "SINDy" twice.', reasons: ['The glossary has the term "SINDy" twice.'] });
+  for (const part of ['terms', 'brief', 'sources']) {
+    const result = await server.call('get_meeting', { meeting_id: ID.planning, part });
+    assert.equal(result.isError, true, part); assert.match(text(result), /context pack file is invalid/);
+  }
+});
