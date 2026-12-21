@@ -2,7 +2,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { spawn } = require('node:child_process');
-const { atomicWrite, readJSON, isLive, jsonLines, recoverWav } = require('./archive-store');
+const { atomicWrite, readJSON, isLive, jsonLines, indexRecords, recoverWav } = require('./archive-store');
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 // Bind consent to both kind and ID. Window and display IDs can overlap; a
@@ -203,7 +203,8 @@ class SessionManager {
         if (file.endsWith('.wav')) {
           const recovered = recoverWav(source, output);
           const index = meta.index || base + '.pts.jsonl';
-          const records = jsonLines(path.join(this.store.raw(id), index)).filter(r => r.frameOffset + r.frames <= recovered.frames);
+          const records = indexRecords({ recovered: true, frames: recovered.frames }, path.join(this.store.raw(id), index));
+          if (!records.length) { fs.rmSync(output, { force: true }); throw new Error('Its timing index covers none of its audio, so the audio cannot be placed on the meeting timeline.'); }
           const last = records.at(-1);
           results.push({ ...meta, ...recovered, file: outputName, recovered: true, status: 'recovered',
             index, endPTS: last && meta.sampleRate ? { seconds: last.pts.seconds + last.frames / meta.sampleRate } : null });

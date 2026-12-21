@@ -402,3 +402,46 @@ test('a recorder that never reports recording is stopped when the start times ou
   assert.throws(()=>process.kill(pid,0),{code:'ESRCH'},'the recorder is no longer running');
   assert.equal(sessions.starting,false);
 });
+
+// A recorder killed with both audio sources unfinished, 100 samples a second from PTS 100. Each source's index lists
+// one entry per second of samples; `records` keeps the first n entries of a source's index.
+function wavBytes(frames, rate = 100) {
+  const wav = Buffer.alloc(44 + frames * 2); wav.write('RIFF', 0); wav.write('WAVEfmt ', 8); wav.writeUInt32LE(16, 16); wav.writeUInt16LE(1, 20); wav.writeUInt16LE(1, 22);
+  wav.writeUInt32LE(rate, 24); wav.writeUInt32LE(rate * 2, 28); wav.writeUInt16LE(2, 32); wav.writeUInt16LE(16, 34); wav.write('data', 36);
+  wav.writeUInt32LE(0, 40); wav.writeUInt32LE(0, 4); // An unfinished WAV has not written its sizes yet.
+  return wav;
+}
+function crashedTwoSources(t, { seconds = 4, clock = 102, records = {} } = {}) {
+  const fx = killedRecorder(t), { store, manifest: m } = fx, raw = store.raw(m.id);
+  atomicWrite(path.join(raw, 'capture-status.json'), JSON.stringify({ ...store.status(m.id), clockPTS: { seconds: clock } }));
+  for (const kind of ['microphone', 'system']) {
+    fs.writeFileSync(path.join(raw, `${kind}-000001.partial.wav`), wavBytes(seconds * 100));
+    atomicWrite(path.join(raw, `${kind}-000001.json`), JSON.stringify({ kind, file: `${kind}-000001.wav`, status: 'recording', sampleRate: 100, startPTS: { seconds: 100 } }));
+    const index = Array.from({ length: seconds }, (_, i) => ({ frameOffset: i * 100, frames: 100, pts: { seconds: 100 + i } })).slice(0, records[kind] ?? seconds);
+    fs.writeFileSync(path.join(raw, `${kind}-000001.pts.jsonl`), index.map(r => JSON.stringify(r) + '\n').join(''));
+  }
+  m.selection = { ...m.selection, microphone: true, systemAudio: true }; m.status = 'recording'; store.save(m);
+  return { ...fx, sessions: new SessionManager(store, defaults, '/does/not/exist') };
+}
+test('a recovered WAV whose timing index lacks its last entries is used up to what the index covers', async t => {
+  const { store, manifest: m, sessions } = crashedTwoSources(t, { records: { microphone: 3 } });
+  store.refresh(m.id);
+  assert.deepEqual((await sessions.recover(m.id)).map(r => [r.file, r.status]), [['microphone-000001-recovered.wav', 'recovered'], ['system-000001-recovered.wav', 'recovered']]);
+  const after = store.refresh(m.id), microphone = after.recovered.find(r => r.kind === 'microphone');
+  assert.deepEqual(microphone.audioSpans, [[100, 103]], 'the three indexed seconds, not the fourth');
+  const { exportPlan } = require('../server/media-export');
+  const plan = exportPlan(store, m.id);
+  assert.deepEqual(plan.audio.map(a => [a.source, a.spans.reduce((n, s) => n + s.frames, 0)]), [['microphone', 300], ['system', 400]], 'both sources export');
+  assert.ok(fs.statSync(path.join(store.raw(m.id), 'microphone-000001.partial.wav')).size === 44 + 800, 'the original is unchanged');
+});
+test('a recovered WAV whose timing index covers none of it is unrecoverable with a plain reason, and the other source still exports', async t => {
+  const { store, manifest: m, sessions } = crashedTwoSources(t, { records: { microphone: 0 } });
+  store.refresh(m.id);
+  const results = await sessions.recover(m.id);
+  assert.deepEqual(results.map(r => [r.file, r.status]), [['microphone-000001.partial.wav', 'unrecoverable'], ['system-000001-recovered.wav', 'recovered']]);
+  const after = store.refresh(m.id);
+  assert.deepEqual(after.recovered.map(r => r.kind), ['system']);
+  assert.match(after.unrecoverable[0].reason, /^Its timing index covers none of its audio/);
+  const plan = require('../server/media-export').exportPlan(store, m.id);
+  assert.deepEqual(plan.audio.map(a => a.source), ['system']);
+});

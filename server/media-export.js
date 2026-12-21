@@ -2,7 +2,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { spawn, spawnSync } = require('node:child_process');
-const { atomicWrite, readJSON, jsonLines, isLive, audioSpans, JITTER_SECONDS } = require('./archive-store');
+const { atomicWrite, readJSON, indexRecords, isLive, audioSpans, JITTER_SECONDS } = require('./archive-store');
 const { relativeFile } = require('./meeting-artifacts');
 const fail = (message, statusCode = 400) => Object.assign(new Error(message), { statusCode });
 // The worker stops itself after 2 minutes without progress; this is the
@@ -37,10 +37,10 @@ function exportPlan(archives, id, { audioSources = ['system', 'microphone'] } = 
       let index;
       try { index = relativeFile(archives.dir(id), `raw/${s.index}`); }
       catch (error) { if (error.statusCode === 404) throw fail(`Audio is missing its PTS index: ${s.file}. Without it the audio cannot be placed on the meeting timeline.`); throw error; }
-      const records = jsonLines(index);
-      // Recovered WAVs may have an unfinished last original PTS entry.
-      const complete = s.recovered ? records.filter(r => r.frameOffset + r.frames <= s.frames) : records;
-      audio.push({ ...item, source: s.kind, sampleRate: s.sampleRate, spans: audioSpans(s, complete, origin) });
+      const records = indexRecords(s, index);
+      // A recovered WAV that its index does not place is not on the timeline (Recover no longer keeps one).
+      if (s.recovered && !records.length) continue;
+      audio.push({ ...item, source: s.kind, sampleRate: s.sampleRate, spans: audioSpans(s, records, origin) });
     }
   }
   if (!video.length && !audio.length) throw fail('No committed media is available to export.');

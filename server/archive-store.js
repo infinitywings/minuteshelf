@@ -33,6 +33,8 @@ const RECORDER_GONE = 'The recorder ended without saving its final status.';
 const spanError = message => Object.assign(new Error(message), { statusCode: 400 });
 // Map sample spans to PTS. Coalesce only if accumulated drift stays below 2ms;
 // pauses/discontinuities create new spans, never disappear by concatenation.
+// A recovered WAV is used up to what its index covers: the recorder writes samples before their index entry, so a
+// crash can leave the last samples unindexed. Those are not placed on the meeting timeline.
 function audioSpans(segment, records, origin) {
   if (!(segment.sampleRate > 0) || !Number.isSafeInteger(segment.frames) || segment.frames < 1) throw spanError('Audio format or frame count is missing.');
   if (!records.length) throw spanError(`Audio is missing its PTS index: ${segment.file}`);
@@ -47,8 +49,13 @@ function audioSpans(segment, records, origin) {
     else spans.push({ startSeconds: Math.max(0, start), frameOffset: record.frameOffset, frames: record.frames });
     previousFrame = record.frameOffset + record.frames;
   }
-  if (previousFrame !== segment.frames) throw spanError(`The audio PTS index does not cover the complete file: ${segment.file}`);
+  if (!segment.recovered && previousFrame !== segment.frames) throw spanError(`The audio PTS index does not cover the complete file: ${segment.file}`);
   return spans;
+}
+// The index records that place a segment's samples. A recovered WAV keeps only those its complete samples cover.
+function indexRecords(segment, file) {
+  const records = jsonLines(file);
+  return segment.recovered ? records.filter(r => r.frameOffset + r.frames <= segment.frames) : records;
 }
 function isLive(status) {
   if (!status || !['starting', 'recording', 'paused', 'finalizing'].includes(status.state)) return false;
@@ -185,8 +192,7 @@ class ArchiveStore {
     if (!value) {
       try {
         const round = seconds => Math.round(seconds * 1e6) / 1e6;
-        const records = jsonLines(path.join(raw, segment.index)).filter(r => !segment.recovered || r.frameOffset + r.frames <= segment.frames);
-        value = audioSpans(segment, records, 0).map(span => [round(span.startSeconds), round(span.startSeconds + span.frames / segment.sampleRate)]);
+        value = audioSpans(segment, indexRecords(segment, path.join(raw, segment.index)), 0).map(span => [round(span.startSeconds), round(span.startSeconds + span.frames / segment.sampleRate)]);
       } catch { value = []; }
     }
     sidecars.set(key, { version, value });
@@ -257,4 +263,4 @@ function recoverWav(input, output) {
   atomicWrite(output, result);
   return { frames: completeBytes / blockAlign, truncatedBytes: bytes.length - result.length, bytes: result.length };
 }
-module.exports = { audioSpans, JITTER_SECONDS, ArchiveStore, atomicWrite, readJSON, jsonLines, isLive, recoverWav };
+module.exports = { audioSpans, indexRecords, JITTER_SECONDS, ArchiveStore, atomicWrite, readJSON, jsonLines, isLive, recoverWav };
