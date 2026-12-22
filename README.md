@@ -12,7 +12,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/infinitywings/minuteshelf/releases/tag/v0.4.0">Download for Mac</a> ·
+  <a href="https://github.com/infinitywings/minuteshelf/releases/tag/v0.4.1">Download for Mac</a> ·
   <a href="#get-started">Get started</a> ·
   <a href="#a-quick-look">Screenshots</a> ·
   <a href="#choose-your-models">Models</a> ·
@@ -27,7 +27,7 @@ MinuteShelf keeps the original meeting on your Mac, then helps you revisit it wi
 
 **Privacy by default, model choice by task.** Capture and storage are local. Use local models for local inference, or explicitly allow a remote provider for STT, VLM, or LLM work. Remote analysis sends only the content categories you approve; signing in or saving a model choice does not upload a meeting.
 
-**Status:** 0.4.0 development preview. Since 0.2.0 this release shows audio problems during a recording and notifies you about them, records system audio by default, applies Analysis settings as you change them, chooses local transcription windows at pauses instead of every 30 seconds, and adds a read-only MCP server with a Claude Code plugin, Codex setup and three skills, plus a pre-meeting context pack whose glossary helps the local transcriber on English speech. The automated tests pass, and the recorder, playback audio, export and Neural Engine transcription were used on one short real recording on one Mac (M4, macOS 27) with an earlier 0.2.x build of the same recorder. The glossary was measured on one English and one mostly Chinese recording; it is applied to English speech only. The agent tools were exercised with Claude Code 2.1 and Codex 0.164 on test data. Its legacy bundle identifier and storage path are retained so existing installations keep their data and credential scope.
+**Status:** 0.4.1 development preview. 0.4.1 fixes defects found by an independent code review and by two independent end-to-end test runs on synthetic recordings (recording health reporting, recovery after a recorder crash, the agent access boundary, the upload review, transcript timing). It has not been installed or used for a live recording yet. Since 0.2.0 the 0.4 line shows audio problems during a recording and notifies you about them, records system audio by default, applies Analysis settings as you change them, chooses local transcription windows at pauses instead of every 30 seconds, and adds a read-only MCP server with a Claude Code plugin, Codex setup and three skills, plus a pre-meeting context pack whose glossary helps the local transcriber on English speech. The automated tests pass, and the recorder, playback audio, export and Neural Engine transcription were used on one short real recording on one Mac (M4, macOS 27) with an earlier 0.2.x build of the same recorder. The glossary was measured on one English and one mostly Chinese recording; it is applied to English speech only. The agent tools were exercised with Claude Code 2.1 and Codex 0.164 on test data. Its legacy bundle identifier and storage path are retained so existing installations keep their data and credential scope.
 
 ## Record once. Choose how to understand it.
 
@@ -76,7 +76,7 @@ Closing the app window leaves recording running. Quitting asks to stop and save;
 
 ### Download and install
 
-Download the [Apple Silicon DMG](https://github.com/infinitywings/minuteshelf/releases/download/v0.4.0/MinuteShelf-0.4.0-macOS-arm64.dmg), open it, and drag **MinuteShelf** into **Applications**. A ZIP and SHA-256 checksums are available on the [release page](https://github.com/infinitywings/minuteshelf/releases/tag/v0.4.0). Requires an M-series Mac and macOS 15+; Node.js and Codex are included.
+Download the [Apple Silicon DMG](https://github.com/infinitywings/minuteshelf/releases/download/v0.4.1/MinuteShelf-0.4.1-macOS-arm64.dmg), open it, and drag **MinuteShelf** into **Applications**. A ZIP and SHA-256 checksums are available on the [release page](https://github.com/infinitywings/minuteshelf/releases/tag/v0.4.1). Requires an M-series Mac and macOS 15+; Node.js and Codex are included.
 
 This development preview is **ad-hoc signed, without Apple notarization**. macOS may block the first launch; if you trust the downloaded copy, use **System Settings → Privacy & Security → Open Anyway**. You do not need to disable Gatekeeper.
 
