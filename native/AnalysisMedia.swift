@@ -85,6 +85,22 @@ private final class AudioChunks {
     }
 }
 
+/// The mean of all channels. AVAudioConverter given a multichannel input without a channel layout keeps channel 0 and
+/// drops the rest, so a source with a silent first channel would convert to silence.
+private func downmix(_ input: AVAudioPCMBuffer, to format: AVAudioFormat) -> AVAudioPCMBuffer? {
+    let channels = Int(input.format.channelCount), frames = Int(input.frameLength)
+    guard channels > 1 else { return input }
+    guard let mono = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: input.frameLength),
+          let source = input.floatChannelData, let target = mono.floatChannelData?[0] else { return nil }
+    mono.frameLength = input.frameLength
+    for frame in 0..<frames {
+        var sum: Float = 0
+        for channel in 0..<channels { sum += source[channel][frame] }
+        target[frame] = sum / Float(channels)
+    }
+    return mono
+}
+
 private func audio(_ plan: MediaPlan, root: URL, output: URL, seconds: Int) throws -> [[String: Any]] {
     var result: [[String: Any]] = []
     for source in Set(plan.audio.map { $0.source }).sorted() {
@@ -102,7 +118,8 @@ private func audio(_ plan: MediaPlan, root: URL, output: URL, seconds: Int) thro
                 if let end = previousEnd, span.startSeconds < end - 0.002 { throw failure("Overlapping audio timeline requires review") }
                 file.framePosition = span.frameOffset
                 guard let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16000, channels: 1, interleaved: false),
-                      let converter = AVAudioConverter(from: inputFormat, to: format),
+                      let monoInput = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: inputFormat.sampleRate, channels: 1, interleaved: false),
+                      let converter = AVAudioConverter(from: monoInput, to: format),
                       let converted = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 4096) else { throw failure("Cannot create audio converter") }
                 converter.primeMethod = .none
                 var remaining = span.frames, produced: Int64 = 0, readError: Error?
@@ -117,7 +134,8 @@ private func audio(_ plan: MediaPlan, root: URL, output: URL, seconds: Int) thro
                         catch { readError = error; state.pointee = .endOfStream; return nil }
                         remaining -= Int64(input.frameLength)
                         if input.frameLength == 0 { remaining = 0; state.pointee = .endOfStream; return nil }
-                        state.pointee = .haveData; return input
+                        guard let mono = downmix(input, to: monoInput) else { readError = failure("Cannot mix audio channels"); state.pointee = .endOfStream; return nil }
+                        state.pointee = .haveData; return mono
                     }
                     if let error = readError ?? conversionError { throw error }
                     let count = min(Int64(converted.frameLength), expected - produced)
