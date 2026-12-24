@@ -128,7 +128,8 @@ function defaultExecutable() {
   if (path.basename(path.dirname(process.execPath)) === 'Helpers') return path.join(path.dirname(process.execPath), 'codex');
   return path.resolve(__dirname, '../.build/vendor/codex/bin/codex');
 }
-async function generateCodex({ config, system, prompt, images = [], signal, dataDirectory, timeoutMs = 180000, executable = defaultExecutable(), spawnImpl = spawn }) {
+// Runs action with the app-owned Codex runtime in a temporary folder, and always stops it.
+async function withCodex({ signal, dataDirectory, timeoutMs, executable = defaultExecutable(), spawnImpl = spawn }, action) {
   if (signal?.aborted) throw fail('Analysis cancelled.', 'aborted');
   const codexHome = await managedCodexHome(dataDirectory);
   const directory = await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()), 'meeting-codex-analysis-'));
@@ -140,6 +141,19 @@ async function generateCodex({ config, system, prompt, images = [], signal, data
     // hooks and tools are disabled and checked before a turn is submitted.
     process = new JSONProcess(executable, ['app-server', '--listen', 'stdio://', ...configArguments()],
       { cwd: directory, env: minimalEnvironment(directory, codexHome, os.homedir()) }, { spawnImpl, signal, timeoutMs });
+    return await action(process, directory);
+  } finally { if (process) await process.dispose(); await fs.rm(directory, { recursive: true, force: true }); }
+}
+async function requireAccount(process, refreshToken) {
+  await process.request('initialize', { clientInfo: { name: 'meeting_archive', title: 'MinuteShelf', version: '0.1.13' }, capabilities: { experimentalApi: false } });
+  process.send({ method: 'initialized' });
+  const account = await process.request('account/read', { refreshToken });
+  if (account.account?.type !== 'chatgpt') throw fail('Codex is not connected. Connect it in Settings → Analysis.', 'provider_auth');
+}
+// Whether Codex is signed in, as Settings shows it: reads the saved account, sends no meeting content, starts no turn.
+const checkCodex = options => withCodex({ timeoutMs: 15000, ...options }, process => requireAccount(process, false));
+async function generateCodex({ config, system, prompt, images = [], timeoutMs = 180000, ...options }) {
+  return withCodex({ timeoutMs, ...options }, async (process, directory) => {
     let threadId, turnId;
     const messages = new Map(); let usage = {};
     let finish, reject;
@@ -171,10 +185,7 @@ async function generateCodex({ config, system, prompt, images = [], signal, data
         finish({ text, usage, provider: 'chatgpt-plan', model: config.model });
       }
     });
-    await process.request('initialize', { clientInfo: { name: 'meeting_archive', title: 'MinuteShelf', version: '0.1.13' }, capabilities: { experimentalApi: false } });
-    process.send({ method: 'initialized' });
-    const account = await process.request('account/read', { refreshToken: true });
-    if (account.account?.type !== 'chatgpt') throw fail('Connect Codex in Settings before starting analysis.', 'provider_auth');
+    await requireAccount(process, true);
     const effective = await process.request('config/read', { includeLayers: false, cwd: directory });
     if (Object.keys(effective.config?.mcp_servers || {}).length || effective.config?.model_provider && effective.config.model_provider !== 'openai') throw fail('Codex has unsupported custom provider or MCP configuration.');
     for (const feature of ['plugins', 'remote_plugin', 'hooks', 'apps', 'shell_tool', 'unified_exec']) {
@@ -189,6 +200,6 @@ async function generateCodex({ config, system, prompt, images = [], signal, data
       input: [{ type: 'text', text: prompt }, ...images.map(image => ({ type: 'image', url: `data:${image.mimeType};base64,${image.data}` }))] });
     turnId = start.turn?.id;
     return await completed;
-  } finally { if (process) await process.dispose(); await fs.rm(directory, { recursive: true, force: true }); }
+  });
 }
-module.exports = { generateCodex, JSONProcess, minimalEnvironment, configArguments, managedCodexHome };
+module.exports = { generateCodex, checkCodex, JSONProcess, minimalEnvironment, configArguments, managedCodexHome };

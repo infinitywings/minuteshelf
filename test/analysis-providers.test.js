@@ -6,7 +6,7 @@ const path = require('node:path');
 const { EventEmitter } = require('node:events');
 const { PassThrough } = require('node:stream');
 const { generate, transcribeAPI, endpointURL } = require('../server/analysis-providers');
-const { generateCodex, managedCodexHome } = require('../server/codex-analysis');
+const { generateCodex, checkCodex, managedCodexHome } = require('../server/codex-analysis');
 const { generateClaude } = require('../server/claude-analysis');
 const { readCredential } = require('../server/analysis-settings');
 
@@ -210,4 +210,12 @@ test('STT rejects invalid timing and escaping files before upload', async t => {
   let called = false;
   await assert.rejects(transcribeAPI({ ...settings, audio: [{ ...settings.audio[0], path: 'escape.wav' }], fetchImpl: async () => { called = true; } }), /outside the current analysis run/);
   assert.equal(called, false);
+});
+
+test('the Codex connection check reads the account only: no turn, no meeting content, and says when it is not connected', async t => {
+  const root = await temporary(t), capture = {};
+  await checkCodex({ dataDirectory: root, spawnImpl: fakeSpawn(codexResponder(), capture) });
+  assert.deepEqual(capture.calls.map(call => call.method), ['initialize', 'initialized', 'account/read']); assert.equal(capture.killed, true);
+  const signedOut = (m, send) => m.method === 'account/read' ? send({ id: m.id, result: { account: null } }) : codexResponder()(m, send);
+  await assert.rejects(checkCodex({ dataDirectory: root, spawnImpl: fakeSpawn(signedOut) }), error => error.code === 'provider_auth' && /Codex is not connected/.test(error.message));
 });

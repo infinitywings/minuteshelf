@@ -125,6 +125,11 @@ function fingerprint(input) {
   if (brief) context.brief = brief.error ? { error: brief.error } : { text: brief.text, sources: brief.sources, by: (brief.author || brief.origin).by, agent: (brief.author || brief.origin).agent };
   return settingsAPI.revision({ ...input, context });
 }
+// What a run does: 'full' (every enabled task), or 'transcript', which prepares the audio, transcribes it and is then
+// complete. A transcript run is the saved settings with the screen and summary tasks off, so its upload review, its
+// credentials and its fingerprint cover speech only; job.scope records it (absent on full runs).
+const off = task => ({ task, provider: 'disabled', endpoint: '', model: '', authentication: 'none' });
+const scoped = (settings, scope) => scope === 'transcript' ? { ...settings, tasks: { transcription: settings.tasks.transcription, vision: off('vision'), summary: off('summary') } } : settings;
 class AnalysisManager {
   constructor({ store, artifacts, dataDirectory, exports, dependencies = {} }) {
     this.store = store; this.artifacts = artifacts; this.dataDirectory = dataDirectory; this.exports = exports;
@@ -151,6 +156,51 @@ class AnalysisManager {
     return { jobs: this.jobs(id), settings, settingsRevision: settings ? settingsAPI.revision(settings) : null, settingsError, settingsNotice: settings?.notice || null,
       installation: this.install?.state || null, busy: Boolean(this.worker || this.install?.running), recording: Boolean(this.store.active().length) };
   }
+  // A retry keeps the scope of the run it continues.
+  scope(id, options) {
+    if (options.retryRunId) return RUN.test(options.retryRunId) && readJSON(path.join(this.store.dir(id), 'outputs', options.retryRunId, 'job.json'))?.scope === 'transcript' ? 'transcript' : 'full';
+    if (![undefined, 'full', 'transcript'].includes(options.scope)) throw fail('Choose a full analysis or a transcript only.');
+    return options.scope || 'full';
+  }
+  // The connections and saved credentials these settings need and do not have, one entry per cause:
+  // { tasks, provider, message }. Sends no meeting content.
+  async missingConnections(settings) {
+    const { checkCodex, locateClaude, readCredential } = this.dependencies, dataDirectory = this.dataDirectory, missing = [];
+    let codex; // One check for both tasks.
+    await Promise.all(Object.entries(settings.tasks).map(async ([task, config]) => {
+      try {
+        if (config.provider === 'chatgpt-plan') await (codex ||= checkCodex({ dataDirectory }));
+        if (config.provider === 'claude-agent-sdk') await locateClaude();
+        const saved = await readCredential({ config, dataDirectory, operation: 'status' });
+        if (saved?.required && !saved.stored) throw fail('No credential is saved for this provider. Save it in Settings → Analysis.');
+        if (saved?.required && !saved.readable) throw fail('The saved credential cannot be read. Unlock your login Keychain and choose Authorize Access in Settings → Analysis.');
+      } catch (error) {
+        const same = missing.find(item => item.provider === config.provider && item.message === error.message);
+        if (same) same.tasks.push(task); else missing.push({ tasks: [task], provider: config.provider, message: error.message });
+      }
+    }));
+    return missing;
+  }
+  // What the review dialog shows: the preview of the full run, `blocked` (why it cannot start; empty when it can) and
+  // `transcriptOnly`, the preview of a transcript run with its own `blocked`. A retry reviews its one run. When the
+  // settings do not allow the full run but do allow a transcript, reviewRevision is null: there is no full run to confirm.
+  async review(id, options = {}) {
+    const single = Boolean(options.retryRunId) || this.scope(id, options) === 'transcript';
+    let full = null, refused, transcriptOnly = null;
+    try { full = this.preview(id, options); } catch (error) { if (single || error.statusCode !== 400) throw error; refused = error; }
+    if (!single) try { transcriptOnly = this.preview(id, { scope: 'transcript' }); } catch (error) { if (error.statusCode !== 400) throw error; }
+    if (!full && !transcriptOnly) throw refused;
+    const missing = await this.missingConnections(scoped(this.settings(), this.scope(id, options)));
+    if (transcriptOnly) transcriptOnly.blocked = missing.filter(item => item.tasks.includes('transcription'));
+    return { ...(full || { ...transcriptOnly, uploads: [], settingsRevision: null, reviewRevision: null }),
+      blocked: full ? missing : [{ tasks: [], provider: null, message: refused.message }], transcriptOnly };
+  }
+  // start() for the app's route: refused while a connection the run needs is missing, before anything is queued.
+  async begin(id, options = {}) {
+    const missing = await this.missingConnections(scoped(this.settings(), this.scope(id, options)));
+    if (missing.length) throw fail(`Nothing was started. ${missing.map(item => item.message).join(' ')}`, 409);
+    return this.start(id, options);
+  }
   // The upload review. Per remote provider, `content` gives the permission
   // categories it needs and `inputs` every kind of content it receives. The
   // revision covers the settings, the recording plan and the reviewed content
@@ -158,8 +208,9 @@ class AnalysisManager {
   // and whether it can be used), so a confirmation is bound to what was shown:
   // settingsRevision and reviewRevision carry the same value.
   preview(id, options = {}) {
-    const settings = this.settings(), plan = this.dependencies.exportPlan(this.store, id), uploads = [];
-    const reviewed = this.reviewed(id, options), pack = this.pack(id);
+    const scope = this.scope(id, options), settings = scoped(this.settings(), scope), plan = this.dependencies.exportPlan(this.store, id), uploads = [];
+    // A transcript run reads neither notes nor context, so changing them needs no new review.
+    const reviewed = scope === 'transcript' ? { context: null } : this.reviewed(id, options), pack = this.pack(id);
     for (const [task, config] of Object.entries(settings.tasks)) {
       if (config.provider === 'disabled') continue;
       const kinds = task === 'transcription' ? ['audio'] : task === 'vision' ? ['images'] : ['transcriptsAndNotes'];
@@ -168,7 +219,7 @@ class AnalysisManager {
       if (settingsAPI.remote(config)) uploads.push({ task, provider: config.provider, model: config.model, endpoint: config.endpoint || null, content: kinds,
         inputs: this.uploadInputs(task, settings, plan, reviewed) });
     }
-    if (Object.values(settings.tasks).every(c => c.provider === 'disabled')) throw fail('Enable at least one analysis provider in Settings → Analysis.');
+    if (Object.values(settings.tasks).every(c => c.provider === 'disabled')) throw fail(scope === 'transcript' ? 'Choose a speech provider in Settings → Analysis to make a transcript.' : 'Enable at least one analysis provider in Settings → Analysis.');
     if (settings.tasks.transcription.provider === 'local-qwen-ane') {
       // The local transcriber (native/LocalSpeechCore.swift) takes at most 20,000 pieces of audio in one run.
       const pieces = audioRuns(plan.audio).reduce((n, [start, end]) => n + Math.ceil(Math.round((end - start) * 16000) / (mediaAPI.CHUNK_SECONDS * 16000)), 0);
@@ -182,11 +233,11 @@ class AnalysisManager {
     // add a source, and the review covered only what it showed.
     const recording = { durationSeconds: plan.durationSeconds, audioSources: plan.audioSources,
       media: [...plan.audio, ...plan.video].map(item => [item.path, item.source || 'video', item.startSeconds, item.durationSeconds]) };
-    const revision = `${settingsAPI.revision(settings)}.${settingsAPI.revision({ uploads, reviewed, glossary, recording })}`;
-    return { settingsRevision: revision, reviewRevision: revision, uploads, durationSeconds: plan.durationSeconds,
+    const revision = `${settingsAPI.revision(settings)}.${settingsAPI.revision({ scope, uploads, reviewed, glossary, recording })}`;
+    return { scope, settingsRevision: revision, reviewRevision: revision, uploads, durationSeconds: plan.durationSeconds,
       limits: { transcriptCharacters: MAX_IMPORTED, segmentCharacters: MAX_LINE, requestBytes: MAX_START_BYTES },
       audioSources: plan.audioSources, maxSelectedImages: settings.tasks.vision.provider === 'disabled' ? 0 : 60,
-      includeContext: options.includeContext !== false, transcriptImportRequired: settings.tasks.transcription.provider === 'imported-transcript',
+      includeContext: scope === 'full' && options.includeContext !== false, transcriptImportRequired: settings.tasks.transcription.provider === 'imported-transcript',
       ...(pack.error ? { contextPack: { error: pack.error, effect: 'MinuteShelf uses none of this context pack: the transcriber gets none of its glossary terms and the summary gets no brief. Fix or delete it under Meeting context on the Files tab.' } } : {}),
       limitations: ['Images are selected locally; sparse analysis can miss brief visual changes.', 'Audio sources are preserved, but automatic speaker diarization and real-name matching are not yet available.', 'Background context is separately cited and cannot replace missing recording evidence.'] };
   }
@@ -218,7 +269,7 @@ class AnalysisManager {
   }
   start(id, options = {}) {
     if (this.stopping || this.store.active().length || this.install?.running || this.exports?.active().length) throw fail('Wait for the recording, model setup, or media export to finish before analysis.', 409);
-    const preview = this.preview(id, options), settings = this.settings(), current = settingsAPI.revision(settings);
+    const preview = this.preview(id, options), { scope } = preview, settings = scoped(this.settings(), scope), current = settingsAPI.revision(settings);
     const confirmed = String(options.reviewRevision ?? options.settingsRevision);
     if (confirmed.split('.')[0] !== current || preview.reviewRevision.split('.')[0] !== current) throw fail('Analysis settings changed. Review the upload plan again.', 409);
     if (confirmed !== preview.reviewRevision) throw fail('Meeting content changed. Review what will be sent again.', 409);
@@ -229,7 +280,7 @@ class AnalysisManager {
       const previous = readJSON(path.join(root, 'outputs', options.retryRunId, 'inputs.json'));
       if (typeof previous?.imported === 'string') inputOptions = { ...options, transcript: previous.imported };
     }
-    const input = this.inputs(id, settings, plan, inputOptions), inputPrint = fingerprint(input);
+    const input = this.inputs(id, settings, plan, inputOptions, scope), inputPrint = fingerprint(input);
     let job, directory;
     if (options.retryRunId) {
       if (!RUN.test(options.retryRunId)) throw fail('Invalid run ID.');
@@ -240,7 +291,7 @@ class AnalysisManager {
     } else {
       const runId = crypto.randomUUID(); directory = path.join(root, 'outputs', runId);
       fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
-      job = { id: runId, meetingId: id, createdAt: stamp(), updatedAt: stamp(), status: 'queued', stage: 'queued', progress: 0, fingerprint: inputPrint,
+      job = { id: runId, meetingId: id, createdAt: stamp(), updatedAt: stamp(), status: 'queued', stage: 'queued', progress: 0, fingerprint: inputPrint, ...(scope === 'transcript' ? { scope } : {}),
         settings, uploads: preview.uploads, includeContext: preview.includeContext, completedStages: [], files: [], warnings: [] };
       save(path.join(directory, 'inputs.json'), input);
       save(path.join(directory, 'media-plan.json'), plan);
@@ -249,9 +300,9 @@ class AnalysisManager {
     this.queue.push({ job, directory, root, input, plan, controller: new AbortController() });
     queueMicrotask(() => this.pump()); return job;
   }
-  inputs(id, settings, plan, options) {
-    const notes = this.store.meeting(id).notes || '', docs = this.artifacts.documents(id), read = this.pack(id);
-    const context = options.includeContext === false ? null : { documents: docs.map(doc => {
+  inputs(id, settings, plan, options, scope) {
+    const transcriptOnly = scope === 'transcript', notes = transcriptOnly ? '' : this.store.meeting(id).notes || '', docs = this.artifacts.documents(id), read = this.pack(id);
+    const context = transcriptOnly || options.includeContext === false ? null : { documents: docs.map(doc => {
       const actualHash = fileHash(relativeFile(this.store.dir(id), doc.path));
       if (actualHash !== doc.sha256) throw fail(`The imported document changed: ${doc.name}. Import the revised document as a new copy before including context.`);
       return { ...doc, sha256: actualHash };
@@ -266,7 +317,7 @@ class AnalysisManager {
     // fingerprint: editing the glossary makes a new analysis. Absent when empty, so runs without one keep their fingerprint.
     // A pack that cannot be read gives no terms at all, as the Files tab shows it: never part of one.
     const ane = settings.tasks.transcription.provider === 'local-qwen-ane', glossary = ane ? packs.transcriberTerms(read.pack) : [];
-    return { settings, plan, media, notes, context, imported, title: this.store.manifest(id).title, ...(glossary.length ? { glossary } : {}), ...(ane && read.error ? { glossaryError: read.error } : {}) };
+    return { settings, plan, media, notes, context, imported, title: this.store.manifest(id).title, ...(transcriptOnly ? { scope } : {}), ...(glossary.length ? { glossary } : {}), ...(ane && read.error ? { glossaryError: read.error } : {}) };
   }
   // The meeting's context pack, read once by one parser: { pack } (null when there is none) or { error }.
   pack(id) {
@@ -351,6 +402,8 @@ class AnalysisManager {
       return { ...result, uncertainties: [...(result.uncertainties || []), ...unread], segments: result.segments.length ? transcriptSegments(result.segments, work.plan.durationSeconds * 1000) : [] };
     });
     atomicWrite(path.join(work.directory, 'transcript.jsonl'), transcription.segments.map(s => JSON.stringify(s)).join('\n') + '\n');
+    const speakers = 'Speaker identities are unassigned. Microphone and system audio indicate sources, not people.';
+    if (work.job.scope === 'transcript') return this.finish(work, [...(transcription.uncertainties || []), speakers], ['transcript.jsonl']);
     const visual = await this.stage(work, 'visual', 0.45, async () => {
       const config = settings.tasks.vision, events = [], uncertainties = [];
       if (config.provider === 'disabled') return { events, uncertainties: ['Screen understanding was disabled.'] };
@@ -381,7 +434,7 @@ class AnalysisManager {
     if (work.input.notes.trim()) evidence.push({ id: 'n000001', kind: 'user-note', text: work.input.notes, startMs: null, endMs: null });
     save(path.join(work.directory, 'evidence.json'), evidence);
     const warnings = [...(prepared.uncertainties || []), ...(transcription.uncertainties || []), ...(visual.uncertainties || []), ...context.uncertainties,
-      'Speaker identities are unassigned. Microphone and system audio indicate sources, not people.', 'Citations point to source evidence; they do not guarantee that every model inference is correct.'];
+      speakers, 'Citations point to source evidence; they do not guarantee that every model inference is correct.'];
     const summary = await this.stage(work, 'summary', 0.8, async () => {
       const config = settings.tasks.summary;
       if (config.provider === 'disabled') return normalizeSummary({}, evidence, [...warnings, 'Meeting summary was disabled.']);
@@ -419,8 +472,10 @@ class AnalysisManager {
       return normalizeSummary(merged, evidence, warnings);
     });
     atomicWrite(path.join(work.directory, 'summary.md'), markdown(summary, work.input.title));
-    this.update(work, { status: 'ready', stage: 'complete', progress: 1, detail: null, completedAt: stamp(), warnings,
-      files: ['summary.md', 'summary.json', 'transcript.jsonl', 'visual.json', 'evidence.json'].map(name => ({ name, path: `outputs/${work.job.id}/${name}` })) });
+    this.finish(work, warnings, ['summary.md', 'summary.json', 'transcript.jsonl', 'visual.json', 'evidence.json']);
+  }
+  finish(work, warnings, files) {
+    this.update(work, { status: 'ready', stage: 'complete', progress: 1, detail: null, completedAt: stamp(), warnings, files: files.map(name => ({ name, path: `outputs/${work.job.id}/${name}` })) });
   }
   async context(work) {
     const evidence = [], uncertainties = [], input = work.input.context;

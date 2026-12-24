@@ -91,7 +91,7 @@
           <details id="analysis-import" hidden><summary>Imported transcript</summary><label for="analysis-transcript">Paste a transcript</label><textarea id="analysis-transcript" aria-describedby="analysis-transcript-limit" placeholder="Plain text covers the whole meeting. To keep times, paste JSON segments, each with text and its start and end in milliseconds."></textarea><p id="analysis-transcript-limit" class="hint"></p></details></div>
         <div class="actions"><button id="analysis-start" class="primary">Review &amp; analyze</button></div>
         <div id="analysis-jobs"></div>
-        <section id="analysis-result" hidden><div class="label-row"><h3>Generated notes</h3><a id="analysis-download">Download Markdown</a></div><p id="analysis-result-label" class="hint"></p><div id="analysis-summary"></div><details><summary>Transcript &amp; source evidence</summary><div id="analysis-evidence"></div></details></section>
+        <section id="analysis-result" hidden><div class="label-row"><h3 id="analysis-result-heading">Generated notes</h3><a id="analysis-download">Download Markdown</a></div><p id="analysis-result-label" class="hint"></p><div id="analysis-summary"></div><details id="analysis-evidence-section"><summary>Transcript &amp; source evidence</summary><div id="analysis-evidence"></div></details></section>
       </section>
     </section>
     <section id="panel-playback" role="tabpanel" aria-labelledby="tab-playback" hidden>
@@ -159,7 +159,7 @@
     <p class="hint">Shortcuts apply while this app window is active.</p>
   </section>
 </dialog>
-<dialog id="analysis-review" aria-labelledby="analysis-review-heading"><h2 id="analysis-review-heading">Review analysis</h2><pre id="analysis-review-details" class="analysis-review-text"></pre><p id="analysis-review-error" role="alert"></p><div class="actions"><button id="analysis-review-cancel">Cancel</button><button id="analysis-review-confirm" class="primary">Start analysis</button></div></dialog>
+<dialog id="analysis-review" aria-labelledby="analysis-review-heading"><h2 id="analysis-review-heading">Review analysis</h2><pre id="analysis-review-details" class="analysis-review-text"></pre><p id="analysis-review-error" role="alert"></p><div class="actions"><button id="analysis-review-cancel">Cancel</button><button id="analysis-review-transcript" hidden>Transcript only</button><button id="analysis-review-confirm" class="primary">Start analysis</button></div></dialog>
 <dialog id="no-audio-dialog" aria-labelledby="no-audio-heading" aria-describedby="no-audio-detail"><h2 id="no-audio-heading">Record without audio?</h2><p id="no-audio-detail">System audio and the microphone are both off. Only the picture will be recorded.</p><div class="actions"><button id="no-audio-cancel" type="button" autofocus>Cancel</button><button id="no-audio-confirm" type="button">Record Picture Only</button></div></dialog>
 <dialog id="confirm-dialog" aria-labelledby="confirm-heading" aria-describedby="confirm-detail"><h2 id="confirm-heading"></h2><p id="confirm-detail"></p><div class="actions"><button id="confirm-cancel" type="button" autofocus>Cancel</button><button id="confirm-accept" type="button"></button></div></dialog>
 <script src="/recorder.js" defer></script>

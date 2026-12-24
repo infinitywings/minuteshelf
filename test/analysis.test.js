@@ -432,3 +432,77 @@ test('speech helper output is not capped at 20,000 lines; an imported transcript
   assert.equal(transcriptSegments(lines, 20001 * 4000).length, 20001);
   assert.throws(() => transcriptSegments(JSON.stringify(lines), 20001 * 4000), /at most 20,000 lines; this one has 20,001/);
 });
+
+// Speech on this Mac, screen and summary through one managed connection, as in the installed app.
+const codex = { provider: 'chatgpt-plan', endpoint: '', model: 'test-model', authentication: 'subscription-oauth-token' };
+function localSpeech() {
+  const settings = preferences(); settings.uploads.images = true;
+  settings.tasks = { transcription: { provider: 'local-qwen-ane', endpoint: '', model: 'raymondchins/qwen3-asr-1.7b-coreml-ane', authentication: 'none' }, vision: { ...codex }, summary: { ...codex } };
+  return settings;
+}
+const notConnected = async () => { throw new Error('Codex is not connected. Connect it in Settings → Analysis.'); };
+function speechFixture(t, overrides = {}) {
+  const calls = { transcribe: 0, video: [] };
+  const f = fixture(t, { prepareMedia: async ({ plan }) => { calls.video.push(plan.video.length); return { audio: [{ path: 'audio.wav', source: 'system' }], frames: [], uncertainties: [] }; },
+    exportPlan: () => ({ durationSeconds: 10, audioSources: ['system'], audio: [], video: [] }),
+    transcribeLocal: async () => { calls.transcribe++; return { segments: JSON.parse(transcript), uncertainties: ['Synthetic speech note.'] }; }, checkCodex: async () => {}, ...overrides });
+  f.setSettings(localSpeech()); return Object.assign(f, { speech: calls });
+}
+test('a transcript-only run transcribes, ends ready and reaches no screen or summary provider', async t => {
+  const f = speechFixture(t, { checkCodex: notConnected });
+  f.store.notes(f.meeting.id, 'Private note');
+  const { transcriptOnly } = await f.manager.review(f.meeting.id);
+  assert.deepEqual(transcriptOnly.uploads, [], 'local speech sends nothing'); assert.deepEqual(transcriptOnly.blocked, []);
+  const job = await f.manager.begin(f.meeting.id, { scope: 'transcript', reviewRevision: transcriptOnly.reviewRevision }); await idle(f.manager);
+  const result = f.manager.result(f.meeting.id, job.id), directory = path.join(f.store.dir(f.meeting.id), 'outputs', job.id);
+  assert.equal(result.job.status, 'ready', result.job.error); assert.equal(result.job.scope, 'transcript');
+  assert.deepEqual(result.job.completedStages, ['prepare-media', 'transcript']); assert.deepEqual(result.job.files.map(file => file.name), ['transcript.jsonl']);
+  assert.ok(result.job.warnings.includes('Synthetic speech note.'));
+  assert.equal(result.transcript.length, 1); assert.equal(result.summary, null); assert.equal(f.calls.generate, 0);
+  assert.match(fs.readFileSync(path.join(directory, 'transcript.jsonl'), 'utf8'), /t000001/);
+  assert.deepEqual(fs.readdirSync(directory).filter(name => /visual|summary|evidence/.test(name)), []);
+});
+test('a transcript-only run with a speech API reviews and needs that upload only', async t => {
+  const f = speechFixture(t), settings = localSpeech(); settings.uploads = { audio: true };
+  settings.tasks.transcription = { provider: 'stt-api', endpoint: 'https://stt.example.test/v1', model: 'stt', authentication: 'none' }; f.setSettings(settings);
+  const review = await f.manager.review(f.meeting.id);
+  assert.equal(review.reviewRevision, null, 'images are not allowed, so there is no full run to confirm'); assert.match(review.blocked[0].message, /Allow images/);
+  assert.deepEqual(review.transcriptOnly.uploads.map(u => [u.task, u.inputs.map(i => i.kind)]), [['transcription', ['audio']]]);
+});
+test('a failed transcript-only run is retried as a transcript', async t => {
+  let attempts = 0;
+  const f = speechFixture(t, { transcribeLocal: async () => { if (!attempts++) throw new Error('Synthetic speech failure'); return { segments: JSON.parse(transcript), uncertainties: [] }; } });
+  const first = start(f, { scope: 'transcript' }); await idle(f.manager); assert.equal(first.status, 'failed');
+  f.store.notes(f.meeting.id, 'Notes are not part of a transcript');
+  const review = await f.manager.review(f.meeting.id, { retryRunId: first.id });
+  assert.equal(review.scope, 'transcript'); assert.equal(review.transcriptOnly, null);
+  await f.manager.begin(f.meeting.id, { retryRunId: first.id, reviewRevision: review.reviewRevision }); await idle(f.manager);
+  const { job } = f.manager.result(f.meeting.id, first.id); assert.equal(job.status, 'ready'); assert.equal(f.calls.generate, 0);
+});
+test('a review of one kind of run does not confirm the other', async t => {
+  const f = speechFixture(t), settings = localSpeech(); settings.tasks.vision = { ...disabled }; settings.tasks.summary = { ...disabled }; f.setSettings(settings);
+  const review = await f.manager.review(f.meeting.id);
+  await assert.rejects(f.manager.begin(f.meeting.id, { reviewRevision: review.transcriptOnly.reviewRevision }), { statusCode: 409 });
+  await assert.rejects(f.manager.begin(f.meeting.id, { scope: 'transcript', reviewRevision: review.reviewRevision }), { statusCode: 409 });
+  await assert.rejects(f.manager.begin(f.meeting.id, { scope: 'summary' }), { statusCode: 400 });
+});
+test('a missing connection is named in the review and refuses the full run before anything is queued', async t => {
+  let checks = 0; const f = speechFixture(t, { checkCodex: async () => { checks++; return notConnected(); } });
+  const review = await f.manager.review(f.meeting.id);
+  assert.deepEqual(review.blocked, [{ tasks: ['vision', 'summary'], provider: 'chatgpt-plan', message: 'Codex is not connected. Connect it in Settings → Analysis.' }]);
+  assert.equal(checks, 1, 'one check for both tasks');
+  await assert.rejects(f.manager.begin(f.meeting.id, { reviewRevision: review.reviewRevision }), error => error.statusCode === 409 && /Nothing was started\. Codex is not connected/.test(error.message));
+  assert.deepEqual(f.manager.jobs(f.meeting.id), []); assert.equal(f.speech.transcribe, 0);
+  f.manager.dependencies.checkCodex = async () => {};
+  assert.deepEqual((await f.manager.review(f.meeting.id)).blocked, []);
+  await f.manager.begin(f.meeting.id, { reviewRevision: review.reviewRevision }); await idle(f.manager); assert.equal(f.speech.transcribe, 1, 'connected, the same review starts');
+});
+test('a credential that is missing or unreadable blocks its tasks', async t => {
+  let saved = { stored: false, readable: false, required: true };
+  const f = speechFixture(t, { readCredential: async ({ config, operation }) => config.authentication === 'none' ? { stored: false, required: false } : operation === 'status' ? saved : 'key' });
+  const settings = localSpeech(); settings.tasks.vision = { ...disabled }; settings.tasks.summary = { ...preferences().tasks.summary }; f.setSettings(settings);
+  const blocked = async () => (await f.manager.review(f.meeting.id)).blocked.map(item => [item.tasks, item.message]);
+  assert.match((await blocked())[0][1], /No credential is saved/);
+  saved = { stored: true, readable: false, required: true }; assert.match((await blocked())[0][1], /Authorize Access/);
+  saved = { stored: true, readable: true, required: true }; assert.deepEqual(await blocked(), []);
+});

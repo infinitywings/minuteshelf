@@ -2,8 +2,8 @@
 // content and network scope before invoking this module. No tools are exposed.
 const fs = require('node:fs/promises');
 const path = require('node:path');
-const { generateCodex } = require('./codex-analysis');
-const { generateClaude } = require('./claude-analysis');
+const { generateCodex, checkCodex } = require('./codex-analysis');
+const { generateClaude, locateClaude } = require('./claude-analysis');
 
 const MAX_RESPONSE = 2 * 1024 * 1024;
 const MAX_IMAGE = 10 * 1024 * 1024;
@@ -208,4 +208,4 @@ async function transcribeAPI({ config, audio, runDirectory, signal, dataDirector
   segments.sort((a, b) => a.startMs - b.startMs || a.source.localeCompare(b.source));
   return { segments, raw, uncertainties, model, revision: model };
 }
-module.exports = { generate, transcribeAPI, endpointURL, isLoopbackHost, readImages, cleanUsage };
+module.exports = { generate, checkCodex, locateClaude, transcribeAPI, endpointURL, isLoopbackHost, readImages, cleanUsage };

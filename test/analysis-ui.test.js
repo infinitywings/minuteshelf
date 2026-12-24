@@ -386,3 +386,48 @@ test('the review names a context pack that cannot be used and what that means', 
   await ui.open('A'); await ui.get('analysis-start').click(); await tick();
   assert.match(ui.get('analysis-review-details').textContent, /^Meeting context cannot be used: glossary\[1\]\.term repeats an earlier term\. MinuteShelf uses none of the pack\./);
 });
+
+// The operator can stop at the transcript, and a run that cannot finish is refused in the review.
+const missingCodex = { tasks: ['vision', 'summary'], provider: 'chatgpt-plan', message: 'Codex is not connected. Connect it in Settings → Analysis.' };
+const dualPreview = (overrides = {}) => reviewedPreview({ scope: 'full', transcriptImportRequired: false, blocked: [],
+  transcriptOnly: preview({ scope: 'transcript', reviewRevision: 'rev-t', uploads: [], transcriptImportRequired: false, blocked: [] }), ...overrides });
+test('a missing connection is named in the review; only the transcript-only run can start', async () => {
+  const done = job({ id: 'run-t', scope: 'transcript', completedStages: ['prepare-media', 'transcript'], warnings: ['Synthetic speech note.'] });
+  let jobs = [];
+  const ui = harness(({ method, url }) => {
+    if (method === 'GET') return url.endsWith('/run-t') ? { job: done, summary: null, evidence: [], transcript: [{ id: 't000001', text: 'We ship on Friday.', source: 'system', startMs: 0, endMs: 2000 }] } : state({ jobs });
+    if (url.endsWith('/analysis-preview')) return dualPreview({ blocked: [missingCodex] });
+    jobs = [done]; return done;
+  });
+  await ui.open('A'); await ui.get('analysis-start').click();
+  const details = ui.get('analysis-review-details').textContent;
+  assert.match(details, /^The full analysis cannot start yet:\n- Screen and Summary: Codex is not connected\. Connect it in Settings → Analysis\./);
+  assert.match(details, /Transcript only\nTranscribes the recording and stops\..*sends no images, notes, brief or documents\.\nNothing is sent to a cloud model\./);
+  assert.equal(ui.get('analysis-review-confirm').disabled, true); assert.equal(ui.get('analysis-review-transcript').hidden, false); assert.equal(ui.get('analysis-review-transcript').disabled, false);
+  await ui.get('analysis-review-transcript').click();
+  const starts = ui.requests.filter(r => r.method === 'POST' && r.url.endsWith('/analysis'));
+  assert.deepEqual(starts.map(r => r.body), [{ scope: 'transcript', transcript: '', reviewRevision: 'rev-t' }]);
+  assert.equal(ui.get('analysis-review').open, false);
+  assert.equal(ui.get('analysis-result-heading').textContent, 'Transcript');
+  assert.match(ui.get('analysis-result-label').textContent, /· Ready\. Transcript only, as you chose: no notes were written/);
+  assert.doesNotMatch(ui.get('analysis-result-label').textContent, /Failed|incomplete/);
+  assert.equal(ui.get('analysis-download').hidden, true); assert.match(ui.get('analysis-evidence').textContent, /We ship on Friday/);
+  assert.equal(ui.get('analysis-evidence-section').open, true); assert.match(ui.get('analysis-summary').textContent, /Synthetic speech note/);
+});
+test('with every connection in place both runs can start, and a retry offers only its own', async () => {
+  const failed = job({ status: 'failed', error: 'Quota exhausted.' });
+  const ui = harness(({ method, url, body }) => method === 'GET' ? url.endsWith('/run-A') ? emptyResult(failed) : state({ jobs: [failed] }) : dualPreview(body.retryRunId ? { transcriptOnly: null } : {}));
+  await ui.open('A'); await ui.get('analysis-start').click();
+  assert.equal(ui.get('analysis-review-confirm').disabled, false); assert.equal(ui.get('analysis-review-transcript').disabled, false);
+  assert.doesNotMatch(ui.get('analysis-review-details').textContent, /cannot start/i);
+  await ui.get('analysis-review-cancel').click();
+  await ui.all(ui.get('analysis-jobs')).find(node => node.textContent === 'Retry').click();
+  assert.equal(ui.get('analysis-review-transcript').hidden, true);
+});
+test('a connection lost after the review reopens it with the reason and keeps the full run disabled', async () => {
+  let previews = 0;
+  const ui = harness(({ method, url }) => { if (method === 'GET') return state(); if (url.endsWith('/analysis-preview')) return dualPreview(previews++ ? { blocked: [missingCodex] } : {}); throw Object.assign(new Error('Nothing was started. Codex is not connected.'), { status: 409 }); });
+  await ui.open('A'); await ui.get('analysis-start').click(); await ui.get('analysis-review-confirm').click();
+  assert.equal(ui.get('analysis-review').open, true); assert.match(ui.get('analysis-review-error').textContent, /Nothing was started/);
+  assert.equal(ui.get('analysis-review-confirm').disabled, true); assert.equal(ui.get('analysis-review-cancel').disabled, false);
+});

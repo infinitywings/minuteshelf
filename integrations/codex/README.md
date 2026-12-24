@@ -46,6 +46,8 @@ Start a new Codex session. Type `$meeting-prep`, `$meeting-recall` or `$meeting-
 
 These skills are the same files as the Claude Code plugin's skills in `../claude-code/plugins/minuteshelf/skills/`. A repository test keeps the copies identical.
 
+A meeting needs a transcript for `meeting-recall` and `meeting-summary` to use what was said: in MinuteShelf, choose **Review & analyze**, then **Transcript only** or the full analysis. A transcript stays readable when a later step of the analysis fails.
+
 ## Limits
 
 - The server can add a prepared meeting and a meeting's context pack, nothing else. It cannot change recordings, notes or summaries. MinuteShelf checks each proposal and applies or rejects it; you can see, edit and remove a context pack on the meeting's Files tab.
