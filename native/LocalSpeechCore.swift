@@ -385,6 +385,19 @@ struct SpeechWindowPlanner {
     }
 }
 
+/// Whether nobody could have said `text` in `speechMs` of sound: the model sometimes writes a fluent sentence for a noise
+/// burst. Fast speech reaches about 6 English words or 8 Chinese characters a second; the ceilings are 7 and 10, and a
+/// mixed line needs the sum of both. The half second of allowance covers quiet syllables outside the audible range and
+/// keeps short utterances. A word joined by apostrophes, periods or hyphens counts once.
+func speechImplausible(text: String, speechMs: Double) -> Bool {
+    let wordsPerSecond = 7.0, charactersPerSecond = 10.0, allowanceSeconds = 0.5
+    func count(_ pattern: String) -> Double { Double(text.matches(of: try! Regex(pattern)).count) }
+    let characters = count(#"[[\p{Han}\p{Hiragana}\p{Katakana}]&&\p{L}]"#) // \p{Han} alone also matches 。 and 、
+    let letter = #"[[\p{L}\p{N}]--[\p{Han}\p{Hiragana}\p{Katakana}]]"#
+    let words = count("\(letter)+(?:['’.-]\(letter)+)*")
+    return words / wordsPerSecond + characters / charactersPerSecond > max(0, speechMs) / 1000 + allowanceSeconds
+}
+
 /// Milliseconds rounded to a microsecond, as the helper writes them.
 func round3(_ value: Double) -> Double { (value * 1000).rounded() / 1000 }
 

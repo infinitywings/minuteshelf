@@ -386,7 +386,7 @@ private func transcribe(requestFile: URL) throws {
         uncertainties.append("English speech was transcribed with \(glossary.used) glossary term(s) from the meeting's context pack; its spelling may lean toward them.")
     }
     if glossary.used < terms.count { uncertainties.append("\(terms.count - glossary.used) lower-ranked glossary term(s) did not fit the speech model's prompt and were not used.") }
-    var stats: [String: Int] = ["windows": 0, "silentWindows": 0, "emptyWindows": 0, "tokenLimitHits": 0, "headerCorrections": 0, "failedWindows": 0, "reviewSegments": 0]
+    var stats: [String: Int] = ["windows": 0, "silentWindows": 0, "emptyWindows": 0, "implausibleWindows": 0, "tokenLimitHits": 0, "headerCorrections": 0, "failedWindows": 0, "reviewSegments": 0]
     var audioSeconds = 0.0, completed = 0, consecutiveFailures = 0, lastProgress = 0.0, chunksRead = 0
     let progressFile = root.appendingPathComponent("asr-progress.json")
     func decode(_ window: SpeechWindow) throws {
@@ -414,7 +414,10 @@ private func transcribe(requestFile: URL) throws {
             }
             if result.headerCorrected { stats["headerCorrections", default: 0] += 1 }
             if result.text.isEmpty { stats["emptyWindows", default: 0] += 1 }
-            else {
+            else if speechImplausible(text: result.text, speechMs: window.speechEndMs - window.speechStartMs) {
+                // The text stays in this record's rawText, so the drop can be audited.
+                stats["implausibleWindows", default: 0] += 1; record["implausibleSpeechRate"] = true
+            } else {
                 let reason = speechReviewReason(hitTokenLimit: result.hitTokenLimit, headerCorrected: result.headerCorrected, language: result.language, text: result.text)
                 if reason != nil { stats["reviewSegments", default: 0] += 1 }
                 segments.append(speechLine(index: segments.count, source: chunk.source, window: window, text: result.text, language: result.language,
@@ -449,6 +452,9 @@ private func transcribe(requestFile: URL) throws {
         for window in planners[source, default: SpeechWindowPlanner()].finish() { try decode(window) }
     }
     try throwIfStopped()
+    if let dropped = stats["implausibleWindows"], dropped > 0 {
+        uncertainties.append("\(dropped) window(s) were left out of the transcript: the recognized text was too long for the sound it came from, as happens on noise.")
+    }
     if let failed = stats["glossaryFailed"] { uncertainties.append("The glossary decode failed on \(failed) English window(s); those windows use the decode without the glossary.") }
     let wall = nowSeconds() - wall0, cpu = cpuSeconds() - cpu0
     var engineInfo: [String: Any] = ["helper": "local-speech", "computeUnits": "cpuAndNeuralEngine", "loadSeconds": round3(loaded - wall0),

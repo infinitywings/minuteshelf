@@ -155,6 +155,25 @@ import Foundation
     }
 
     /// The helper's transcript line: speech times, and `glossaryApplied` only when a kept glossary decode wrote the text.
+    static func speechRates() throws {
+        func drops(_ text: String, _ ms: Double) -> Bool { speechImplausible(text: text, speechMs: ms) }
+        func words(_ n: Int) -> String { Array(repeating: "word", count: n).joined(separator: " ") }
+        func characters(_ n: Int) -> String { String(repeating: "好", count: n) }
+        try check(drops("Hello there, Sam. Which kind of soup would you like? I like the tomato.", 840), "a 14-word sentence on an 840 ms noise burst is dropped")
+        try check(drops("今天下午三点我们在会议室讨论下个季度的计划", 840), "a 21-character sentence on an 840 ms burst is dropped")
+        for text in ["Yes.", "Okay, thanks.", "No, I don't.", "好的", "好的，没问题。", "OK 好的"] {
+            try check(!drops(text, 20), "\(text) is kept even when one 20 ms block is audible")
+        }
+        for seconds in [1, 2, 5, 16] {
+            try check(!drops(words(6 * seconds), Double(seconds) * 1000), "very fast English (6 words/s) is kept over \(seconds) s")
+            try check(!drops(characters(8 * seconds), Double(seconds) * 1000), "fast Mandarin (8 characters/s) is kept over \(seconds) s")
+            try check(drops(words(12 * seconds), Double(seconds) * 1000) && drops(characters(16 * seconds), Double(seconds) * 1000), "twice the fastest speech is dropped over \(seconds) s")
+        }
+        try check(!drops("我们用 PyTorch 训练这个 model", 1000) && drops(words(6) + characters(8), 1000), "a mixed line needs the time of its words and its characters")
+        try check(!drops("It's state-of-the-art, isn't it?", 100), "joined words count once")
+        try check(!drops("", 0) && !drops("...", 0), "text without words is not a rate")
+    }
+
     static func transcriptLines() throws {
         let window = SpeechWindow(chunkIndex: 0, startFrame: 0, endChunkIndex: 0, endFrame: 16000, startMs: 1000, endMs: 2000,
                                   speechStartMs: 1200.0004, speechEndMs: 1800, tokenLimit: 24, samples: [])
@@ -298,6 +317,7 @@ import Foundation
         try crossChunkWindows()
         try speechTimes()
         try transcriptLines()
+        try speechRates()
 
         // WAVE reading.
         func wave(rate: Int, channels: Int, samples: [Int16], extra: Bool) -> Data {
