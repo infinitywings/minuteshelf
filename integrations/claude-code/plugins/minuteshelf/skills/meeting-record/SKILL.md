@@ -15,7 +15,7 @@ The operator opens the meeting and arranges screen sharing. You start and stop t
 4. Choose the target:
    - The operator named a window: use that one.
    - Otherwise use the Zoom meeting window: bundle ID `us.zoom.xos`, titled "Zoom Meeting" or with the meeting's name.
-   - Zoom is sharing from this Mac when its meeting window is not listed but its sharing toolbar windows are. Then record the window being shared, if the operator said which. If not, ask one question: which window are you sharing?
+   - Zoom hides its meeting window while it shares from this Mac: if no window of `us.zoom.xos` looks like the meeting window but the operator says the meeting is running, assume they are sharing. Then record the window being shared, if the operator said which. If not, ask one question: which window are you sharing?
    - Record a display (`target_kind` `display`) only when the operator asks for the whole screen. It includes every visible app and notification.
    - If two windows fit, or none does, ask which one. Do not guess.
 5. Call `start_recording`. Leave `microphone` and `system_audio` on, their default, unless the operator says otherwise: a meeting needs both sides.
