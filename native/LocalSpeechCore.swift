@@ -93,8 +93,8 @@ func speechPauseWindows(_ samples: [Int16], capSeconds: Double? = 16) -> [Range<
 }
 
 /// The audible part of a window: from the first to the end of the last 20 ms block at or above the pause rule's
-/// threshold, or nil when every block is quiet.
-func speechAudibleRange(_ samples: ArraySlice<Int16>) -> Range<Int>? {
+/// threshold, and the milliseconds of such blocks inside it. Nil when every block is quiet.
+func speechAudible(_ samples: ArraySlice<Int16>) -> (range: Range<Int>, ms: Double)? {
     let width = Speech.sampleRate / 50, base = samples.startIndex
     func loud(_ block: Int) -> Bool {
         let lower = base + block * width, upper = min(samples.endIndex, lower + width)
@@ -103,8 +103,9 @@ func speechAudibleRange(_ samples: ArraySlice<Int16>) -> Range<Int>? {
         return Double(sum) >= Double(Speech.quietLevel * Speech.quietLevel * (upper - lower))
     }
     let count = (samples.count + width - 1) / width
-    guard let first = (0..<count).first(where: loud), let last = (0..<count).last(where: loud) else { return nil }
-    return first * width..<min(samples.count, (last + 1) * width)
+    let audible = (0..<count).filter(loud)
+    guard let first = audible.first, let last = audible.last else { return nil }
+    return (first * width..<min(samples.count, (last + 1) * width), Double(audible.count * 20))
 }
 
 /// Qwen2 byte-level BPE from the model's vocab.json alone (the model folder has no merges.txt). In this vocabulary every
@@ -329,10 +330,12 @@ struct SpeechWindow: Equatable {
     let endFrame: Int
     let startMs: Double
     let endMs: Double
-    /// The audible sound inside the window (`speechAudibleRange`), on the session clock: a line's time. The window
+    /// The audible sound inside the window (`speechAudible`), on the session clock: a line's time. The window
     /// bounds when nothing in it is above the pause threshold.
     let speechStartMs: Double
     let speechEndMs: Double
+    /// Milliseconds of that span at or above the pause threshold; 0 when nothing is.
+    let audibleMs: Double
     let tokenLimit: Int
     let samples: [Int16]
 }
@@ -377,25 +380,32 @@ struct SpeechWindowPlanner {
     }
     private func window(_ range: Range<Int>) -> SpeechWindow {
         let first = part(range.lowerBound), last = part(range.upperBound, end: true)
-        let audible = speechAudibleRange(pending[range]).map { (range.lowerBound + $0.lowerBound)..<(range.lowerBound + $0.upperBound) } ?? range
+        let sound = speechAudible(pending[range])
+        let audible = sound.map { (range.lowerBound + $0.range.lowerBound)..<(range.lowerBound + $0.range.upperBound) } ?? range
         return SpeechWindow(chunkIndex: first.index, startFrame: range.lowerBound - first.start, endChunkIndex: last.index, endFrame: range.upperBound - last.start,
                             startMs: sessionMs(range.lowerBound), endMs: sessionMs(range.upperBound, end: true),
-                            speechStartMs: sessionMs(audible.lowerBound), speechEndMs: sessionMs(audible.upperBound, end: true),
+                            speechStartMs: sessionMs(audible.lowerBound), speechEndMs: sessionMs(audible.upperBound, end: true), audibleMs: sound?.ms ?? 0,
                             tokenLimit: speechTokenLimit(samples: range.count), samples: Array(pending[range]))
     }
 }
 
-/// Whether nobody could have said `text` in `speechMs` of sound: the model sometimes writes a fluent sentence for a noise
-/// burst. Fast speech reaches about 6 English words or 8 Chinese characters a second; the ceilings are 7 and 10, and a
+/// Whether nobody could have said `text` in `speechMs` of sound, `audibleMs` of it above the pause threshold: the model
+/// sometimes writes a fluent sentence for a noise burst. The line is marked for review, never removed.
+/// The span says nothing about the text when quiet speech lies around it, below the threshold: a click or a loud syllable
+/// then gives a span of a block or two, and a few such peaks give a longer span that is mostly quiet. So a span is
+/// evidence only from 400 ms on and when at least a quarter of it is audible. On synthesized speech whose
+/// peaks just crossed the threshold, 14-33 % of the longer spans was audible; in noise bursts it was over 85 %.
+/// Fast speech reaches about 6 English words or 8 Chinese characters a second; the ceilings are 7 and 10, and a
 /// mixed line needs the sum of both. The half second of allowance covers quiet syllables outside the audible range and
 /// keeps short utterances. A word joined by apostrophes, periods or hyphens counts once.
-func speechImplausible(text: String, speechMs: Double) -> Bool {
+func speechImplausible(text: String, speechMs: Double, audibleMs: Double) -> Bool {
+    guard speechMs >= 400, audibleMs >= speechMs / 4 else { return false }
     let wordsPerSecond = 7.0, charactersPerSecond = 10.0, allowanceSeconds = 0.5
     func count(_ pattern: String) -> Double { Double(text.matches(of: try! Regex(pattern)).count) }
     let characters = count(#"[[\p{Han}\p{Hiragana}\p{Katakana}]&&\p{L}]"#) // \p{Han} alone also matches 。 and 、
     let letter = #"[[\p{L}\p{N}]--[\p{Han}\p{Hiragana}\p{Katakana}]]"#
     let words = count("\(letter)+(?:['’.-]\(letter)+)*")
-    return words / wordsPerSecond + characters / charactersPerSecond > max(0, speechMs) / 1000 + allowanceSeconds
+    return words / wordsPerSecond + characters / charactersPerSecond > speechMs / 1000 + allowanceSeconds
 }
 
 /// Milliseconds rounded to a microsecond, as the helper writes them.
@@ -415,11 +425,13 @@ func speechLine(index: Int, source: String, window: SpeechWindow, text: String, 
 }
 
 /// Review reason for a decoded window, or nil when its text can be used as is.
-func speechReviewReason(hitTokenLimit: Bool, headerCorrected: Bool, language: String?, text: String) -> String? {
-    if hitTokenLimit { return "Recognition reached its length limit; the text may be truncated or repeated. Check the original audio." }
-    if headerCorrected { return "The model first identified a language other than Chinese or English; the language was restricted. Check the original audio." }
-    if !text.isEmpty && (language == nil || language == "None") { return "The model produced text without identifying speech. Check the original audio." }
-    return nil
+func speechReviewReason(hitTokenLimit: Bool, headerCorrected: Bool, implausible: Bool, language: String?, text: String) -> String? {
+    var reasons: [String] = []
+    if implausible { reasons.append("The text is too long for the short sound it came from; the model may have made it up from noise.") }
+    if hitTokenLimit { reasons.append("Recognition reached its length limit; the text may be truncated or repeated.") }
+    else if headerCorrected { reasons.append("The model first identified a language other than Chinese or English; the language was restricted.") }
+    else if !text.isEmpty && (language == nil || language == "None") { reasons.append("The model produced text without identifying speech.") }
+    return reasons.isEmpty ? nil : (reasons + ["Check the original audio."]).joined(separator: " ")
 }
 
 /// 16-bit mono 16 kHz PCM samples of a RIFF/WAVE file. Other chunks (LIST, FLLR, ...) are skipped.

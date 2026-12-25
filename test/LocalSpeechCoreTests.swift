@@ -154,29 +154,57 @@ import Foundation
         try check(hush.allSatisfy { $0.speechStartMs == $0.startMs && $0.speechEndMs == $0.endMs }, "a window without audible sound keeps its bounds")
     }
 
-    /// The helper's transcript line: speech times, and `glossaryApplied` only when a kept glossary decode wrote the text.
+    /// The rate rule only marks a line, and only when the sound it is judged by is trustworthy.
     static func speechRates() throws {
-        func drops(_ text: String, _ ms: Double) -> Bool { speechImplausible(text: text, speechMs: ms) }
+        func marks(_ text: String, _ ms: Double, audible: Double? = nil) -> Bool { speechImplausible(text: text, speechMs: ms, audibleMs: audible ?? ms) }
         func words(_ n: Int) -> String { Array(repeating: "word", count: n).joined(separator: " ") }
         func characters(_ n: Int) -> String { String(repeating: "好", count: n) }
-        try check(drops("Hello there, Sam. Which kind of soup would you like? I like the tomato.", 840), "a 14-word sentence on an 840 ms noise burst is dropped")
-        try check(drops("今天下午三点我们在会议室讨论下个季度的计划", 840), "a 21-character sentence on an 840 ms burst is dropped")
+        let sentence = "Hello there, Sam. Which kind of soup would you like? I like the tomato.", chinese = "今天下午三点我们在会议室讨论下个季度的计划"
+        try check(marks(sentence, 840) && marks(chinese, 840), "a full sentence on an 840 ms noise burst is marked")
         for text in ["Yes.", "Okay, thanks.", "No, I don't.", "好的", "好的，没问题。", "OK 好的"] {
-            try check(!drops(text, 20), "\(text) is kept even when one 20 ms block is audible")
+            try check(!marks(text, 400), "\(text) is not marked on a short sound")
+        }
+        for text in [sentence, chinese] {
+            try check(!marks(text, 20) && !marks(text, 320), "a span of a few blocks says nothing about the text")
+            try check(!marks(text, 900, audible: 40) && marks(text, 900, audible: 300), "a span that is mostly quiet says nothing about the text")
         }
         for seconds in [1, 2, 5, 16] {
-            try check(!drops(words(6 * seconds), Double(seconds) * 1000), "very fast English (6 words/s) is kept over \(seconds) s")
-            try check(!drops(characters(8 * seconds), Double(seconds) * 1000), "fast Mandarin (8 characters/s) is kept over \(seconds) s")
-            try check(drops(words(12 * seconds), Double(seconds) * 1000) && drops(characters(16 * seconds), Double(seconds) * 1000), "twice the fastest speech is dropped over \(seconds) s")
+            try check(!marks(words(6 * seconds), Double(seconds) * 1000), "very fast English (6 words/s) is not marked over \(seconds) s")
+            try check(!marks(characters(8 * seconds), Double(seconds) * 1000), "fast Mandarin (8 characters/s) is not marked over \(seconds) s")
+            try check(marks(words(12 * seconds), Double(seconds) * 1000) && marks(characters(16 * seconds), Double(seconds) * 1000), "twice the fastest speech is marked over \(seconds) s")
         }
-        try check(!drops("我们用 PyTorch 训练这个 model", 1000) && drops(words(6) + characters(8), 1000), "a mixed line needs the time of its words and its characters")
-        try check(!drops("It's state-of-the-art, isn't it?", 100), "joined words count once")
-        try check(!drops("", 0) && !drops("...", 0), "text without words is not a rate")
+        try check(!marks("我们用 PyTorch 训练这个 model", 1000) && marks(words(6) + characters(8), 1000), "a mixed line needs the time of its words and its characters")
+        try check(!marks("It's state-of-the-art, isn't it?", 400), "joined words count once")
+        try check(!marks("...", 400), "text without words is not a rate")
+
+        // The same rule on planned audio: quiet speech stays below the pause threshold except where stated.
+        func quiet(_ seconds: Double) -> [Int16] { signal([(seconds, 300)]) }
+        func marked(_ audio: [Int16]) throws -> Bool {
+            let windows = plan(audio, startMs: 0)
+            try check(windows.count == 1, "the fixture is one window")
+            return marks(sentence, windows[0].speechEndMs - windows[0].speechStartMs, audible: windows[0].audibleMs)
+        }
+        let loud = [Int16](repeating: 3000, count: 320)
+        try check(try !marked(quiet(2.4) + loud + quiet(0.9)), "one click over quiet speech does not mark its line")
+        try check(try !marked(quiet(1.4) + loud + quiet(0.38) + loud + quiet(0.38) + loud + quiet(0.9)), "clicks 0.4 s apart over quiet speech do not mark its line")
+        try check(try !marked(quiet(3.4)), "quiet speech without any audible block does not mark its line")
+        try check(try marked(quiet(0.5735) + speech(0.84) + quiet(0.9)), "an 840 ms burst marks a 14-word line")
     }
 
+    static func reviewReasons() throws {
+        func reason(limit: Bool = false, implausible: Bool = false, language: String? = "English") -> String? {
+            speechReviewReason(hitTokenLimit: limit, headerCorrected: false, implausible: implausible, language: language, text: "Some text.")
+        }
+        try check(reason() == nil, "a sound line needs no review")
+        try check(reason(implausible: true)?.contains("too long for the short sound") == true, "an implausible line says why it is doubtful")
+        let both = reason(limit: true, implausible: true) ?? ""
+        try check(both.contains("too long for the short sound") && both.contains("length limit") && both.components(separatedBy: "Check the original audio.").count == 2, "a second reason does not hide the first")
+    }
+
+    /// The helper's transcript line: speech times, and `glossaryApplied` only when a kept glossary decode wrote the text.
     static func transcriptLines() throws {
         let window = SpeechWindow(chunkIndex: 0, startFrame: 0, endChunkIndex: 0, endFrame: 16000, startMs: 1000, endMs: 2000,
-                                  speechStartMs: 1200.0004, speechEndMs: 1800, tokenLimit: 24, samples: [])
+                                  speechStartMs: 1200.0004, speechEndMs: 1800, audibleMs: 600, tokenLimit: 24, samples: [])
         func line(_ outcome: SpeechGlossaryOutcome?, review: String? = nil) -> [String: Any] {
             speechLine(index: 7, source: "system", window: window, text: "SINDy fits the model.", language: "English", model: "m", revision: nil,
                        audioPath: "audio/system-000000.wav", glossary: outcome, reviewReason: review)
@@ -297,11 +325,11 @@ import Foundation
         try check(SpeechHeaderRule.split(" plain ") == (nil, "plain"), "output without a header keeps its text")
 
         // Review reasons.
-        try check(speechReviewReason(hitTokenLimit: false, headerCorrected: false, language: "Chinese", text: "好") == nil, "normal text needs no review")
-        try check(speechReviewReason(hitTokenLimit: true, headerCorrected: false, language: "English", text: "yeah yeah")?.contains("length limit") == true, "token-limit hits are flagged")
-        try check(speechReviewReason(hitTokenLimit: false, headerCorrected: true, language: "English", text: "x")?.contains("other than Chinese or English") == true, "header corrections are flagged")
-        try check(speechReviewReason(hitTokenLimit: false, headerCorrected: false, language: "None", text: "words") != nil, "text with a no-speech header is flagged")
-        try check(speechReviewReason(hitTokenLimit: false, headerCorrected: false, language: "None", text: "") == nil, "silence needs no review")
+        try check(speechReviewReason(hitTokenLimit: false, headerCorrected: false, implausible: false, language: "Chinese", text: "好") == nil, "normal text needs no review")
+        try check(speechReviewReason(hitTokenLimit: true, headerCorrected: false, implausible: false, language: "English", text: "yeah yeah")?.contains("length limit") == true, "token-limit hits are flagged")
+        try check(speechReviewReason(hitTokenLimit: false, headerCorrected: true, implausible: false, language: "English", text: "x")?.contains("other than Chinese or English") == true, "header corrections are flagged")
+        try check(speechReviewReason(hitTokenLimit: false, headerCorrected: false, implausible: false, language: "None", text: "words") != nil, "text with a no-speech header is flagged")
+        try check(speechReviewReason(hitTokenLimit: false, headerCorrected: false, implausible: false, language: "None", text: "") == nil, "silence needs no review")
 
         // Session clock: the chunk's time map wins, and times stay inside the chunk.
         let mapped = SpeechChunk(path: "a.wav", source: "system", startMs: 1000, endMs: 21000.5,
@@ -317,7 +345,7 @@ import Foundation
         try crossChunkWindows()
         try speechTimes()
         try transcriptLines()
-        try speechRates()
+        try speechRates(); try reviewReasons()
 
         // WAVE reading.
         func wave(rate: Int, channels: Int, samples: [Int16], extra: Bool) -> Data {
