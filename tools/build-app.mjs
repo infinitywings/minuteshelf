@@ -17,7 +17,7 @@ const vendorNode = path.join(vendor, 'bin', 'node');
 const codexVendor = path.join(build, 'vendor', 'codex');
 const vendorCodex = path.join(codexVendor, 'bin', 'codex');
 if (process.platform !== 'darwin' || process.arch !== 'arm64') throw new Error('Build on an Apple Silicon Mac.');
-const signing = resolveSigning(), developerID = signing.kind === 'developer-id';
+const signing = resolveSigning();
 const version = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8')).version;
 if (!/^\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?$/.test(version)) throw new Error('package.json has an unsupported version.');
 
@@ -67,7 +67,9 @@ function setPlistString(plist, key, value) {
   if (!pattern.test(plist)) throw new Error(`Info.plist is missing ${key}`);
   return plist.replace(pattern, (_, before, after) => before + xml(value) + after);
 }
-function sign(target, entitlements, hardened = developerID) {
+function sign(target, entitlements, hardened = signing.hardened) {
+  // Another build may have locked the shared keychain since the last signature.
+  signing.unlock();
   const args = ['--force', ...signing.arguments];
   if (hardened) args.push('--options', 'runtime');
   if (entitlements) args.push('--entitlements', entitlements);
@@ -182,23 +184,25 @@ try {
   validateBundlePlist(JSON.parse(run('/usr/bin/plutil', ['-convert', 'json', '-o', '-', path.join(contents, 'Info.plist')], true)), information);
   // Only the V8 runtime needs JIT. The native app/recorders get no JIT or
   // library-validation exceptions. Do not sign nested code using --deep.
-  // The compile above can outlast the keychain's unlocked state.
-  signing.unlock();
-  const nodeEntitlements = path.join(root, 'native', 'Node.entitlements');
-  assertRegular(nodeEntitlements);
-  sign(bundledNode, nodeEntitlements, true); verify(bundledNode);
-  // Exercise V8 after signing, before publishing the bundle.
-  run(bundledNode, ['-e', 'let value=0; for(let i=0;i<100000;i++) value+=Math.sqrt(i); if(!Number.isFinite(value)) process.exit(1); console.log(process.version,process.arch);']);
-  sign(bundledCodex, undefined, true); verify(bundledCodex);
-  if (isolatedCodexVersion(bundledCodex) !== codexVersion) throw new Error('The signed bundled Codex runtime did not execute correctly.');
-  const captureEntitlements = path.join(root, 'native', 'ArchiveCapture.entitlements');
-  assertRegular(captureEntitlements);
-  for (const name of ['archivecap', 'archive-export', 'analysis-media', 'local-speech']) {
-    const binary = path.join(runtime, '.build', name);
-    sign(binary, name === 'archivecap' ? captureEntitlements : undefined); verify(binary);
-  }
-  sign(credentialsHelper); verify(credentialsHelper);
-  sign(stagedApp); verify(stagedApp);
+  try {
+    const nodeEntitlements = path.join(root, 'native', 'Node.entitlements');
+    assertRegular(nodeEntitlements);
+    sign(bundledNode, nodeEntitlements, true); verify(bundledNode);
+    // Exercise V8 after signing, before publishing the bundle.
+    run(bundledNode, ['-e', 'let value=0; for(let i=0;i<100000;i++) value+=Math.sqrt(i); if(!Number.isFinite(value)) process.exit(1); console.log(process.version,process.arch);']);
+    sign(bundledCodex, undefined, true); verify(bundledCodex);
+    if (isolatedCodexVersion(bundledCodex) !== codexVersion) throw new Error('The signed bundled Codex runtime did not execute correctly.');
+    // The recorder opens the microphone, and macOS holds the app responsible for it:
+    // under the hardened runtime both need the audio-input entitlement.
+    const captureEntitlements = path.join(root, 'native', 'ArchiveCapture.entitlements');
+    assertRegular(captureEntitlements);
+    for (const name of ['archivecap', 'archive-export', 'analysis-media', 'local-speech']) {
+      const binary = path.join(runtime, '.build', name);
+      sign(binary, name === 'archivecap' ? captureEntitlements : undefined); verify(binary);
+    }
+    sign(credentialsHelper); verify(credentialsHelper);
+    sign(stagedApp, captureEntitlements); verify(stagedApp);
+  } finally { signing.lock(); }
   // All payload writes precede signing. The checks below only read the bundle;
   // renaming the already-signed directory does not alter its signed contents.
   validateBundleContents(stagedApp, { expectedVersion: version });

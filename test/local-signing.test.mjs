@@ -21,6 +21,12 @@ function temporary(t) {
   return directory;
 }
 const searchList = env => run('/usr/bin/security', ['list-keychains', '-d', 'user'], { env });
+// Reads the state only. The security tool has no such command: asking it about a
+// locked keychain opens a password dialog.
+const isUnlocked = keychain => run('/usr/bin/osascript', ['-l', 'JavaScript', '-e', `ObjC.import('Security');
+  function run([file]) { const keychain = Ref(), status = Ref();
+    if ($.SecKeychainOpen(file, keychain) || $.SecKeychainGetStatus(keychain[0], status)) throw new Error('No keychain status');
+    return Boolean(status[0] & 1); }`, keychain]).trim() === 'true';
 const requirement = file => /designated => (.+)/.exec(signatureOutput(file, '-r-'))[1];
 const cdhash = file => /^CDHash=(.+)$/m.exec(signatureOutput(file, '--verbose=4'))[1];
 
@@ -47,14 +53,20 @@ test('setup creates one lasting identity that gives different builds the same re
   const password = fs.readFileSync(layout.password, 'utf8'), certificate = fs.readFileSync(layout.certificate, 'utf8');
   assert(!first.includes(password), 'The password must not be printed');
 
+  assert.equal(isUnlocked(layout.keychain), false, 'Setup must lock the keychain');
   const signing = resolveSigning({}, layout);
-  assert.deepEqual([signing.kind, signing.identity], ['local-identity', localIdentityName]);
+  assert.deepEqual([signing.kind, signing.identity, signing.hardened], ['local-identity', localIdentityName, true]);
+  assert.equal(isUnlocked(layout.keychain), false, 'Finding the identity must lock the keychain again');
   const second = run(process.execPath, [setup, '--directory', directory]);
   assert.match(second, /Already set up/);
   assert.equal(fs.readFileSync(layout.password, 'utf8'), password);
   assert.equal(fs.readFileSync(layout.certificate, 'utf8'), certificate);
   assert.equal(resolveSigning({}, layout).certificateSHA1, signing.certificateSHA1);
 
+  signing.unlock();
+  assert.equal(isUnlocked(layout.keychain), true);
+  const settings = spawnSync('/usr/bin/security', ['show-keychain-info', layout.keychain], { encoding: 'utf8', timeout: 60000 });
+  assert.match(settings.stderr, /lock-on-sleep timeout=300s/);
   const builds = ['/bin/echo', '/bin/cat'].map((source, index) => {
     const binary = path.join(root, `build-${index}`, 'helper');
     fs.mkdirSync(path.dirname(binary)); fs.copyFileSync(source, binary);
@@ -62,23 +74,25 @@ test('setup creates one lasting identity that gives different builds the same re
     run('/usr/bin/codesign', ['--verify', '--strict', binary]);
     return binary;
   });
+  signing.lock();
+  assert.equal(isUnlocked(layout.keychain), false);
   assert.notEqual(cdhash(builds[0]), cdhash(builds[1]));
   assert.equal(requirement(builds[0]), requirement(builds[1]));
   assert.equal(requirement(builds[0]), `identifier helper and certificate leaf = H"${signing.certificateSHA1}"`);
   assert.equal(searchList(), before, 'An explicit directory must leave the keychain search list alone');
 });
 
-test('setup adds its keychain to the search list once and keeps the others', macOnly, t => {
+test('setup leaves the keychain search list alone and says when an older version changed it', macOnly, t => {
   const home = temporary(t), env = { ...process.env, HOME: home, CFFIXED_USER_HOME: home }, real = searchList();
-  if (searchList(env) === real) return t.skip('this macOS does not keep a separate search list per HOME');
   fs.mkdirSync(path.join(home, 'Library', 'Preferences'), { recursive: true });
-  const other = path.join(home, 'other.keychain-db');
-  run('/usr/bin/security', ['create-keychain', '-p', 'test', other], { env });
-  run('/usr/bin/security', ['list-keychains', '-d', 'user', '-s', other], { env });
+  const isolated = searchList(env), first = run(process.execPath, [setup], { env });
+  assert.match(first, /Created in/);
+  assert.doesNotMatch(first, /search list/);
+  assert.equal(searchList(env), isolated);
+  assert.equal(searchList(), real);
+  if (isolated === real) return t.diagnostic('this macOS keeps one search list for every HOME: the older entry was not tested');
   const keychain = path.join(home, 'Library', 'Application Support', 'MinuteShelf Signing', 'signing.keychain-db');
-  for (let attempt = 0; attempt < 2; attempt++) {
-    run(process.execPath, [setup], { env });
-    assert.deepEqual(searchList(env).match(/"[^"]+"/g), [`"${other}"`, `"${keychain}"`]);
-  }
+  run('/usr/bin/security', ['list-keychains', '-d', 'user', '-s', keychain], { env });
+  assert.match(run(process.execPath, [setup], { env }), /To remove it/);
   assert.equal(searchList(), real, 'The real search list must not change');
 });

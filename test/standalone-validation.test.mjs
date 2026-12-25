@@ -361,7 +361,8 @@ test('local-identity builds must bind the app and every helper to the recorded c
   const information = { ...base, signing: { kind: 'local-identity', certificateSHA1: leaf, notarization: 'not-submitted' } };
   validateBuildInformation(information);
   assert.throws(() => validateBuildInformation({ ...information, signing: { ...information.signing, certificateSHA1: undefined } }), /certificate/);
-  const display = `Identifier=local.meetingarchive.app\nAuthority=Example\nCDHash=${'a'.repeat(40)}\n`;
+  const flags = value => `CodeDirectory v=20500 size=2993 flags=${value} hashes=87+3 location=embedded\n`;
+  const display = `Identifier=local.meetingarchive.app\n${flags('0x10000(runtime)')}Authority=Example\nCDHash=${'a'.repeat(40)}\n`;
   const bound = (identifier, hash = leaf) => `# designated => identifier "${identifier}" and certificate leaf = H"${hash}"\n`;
   assert.equal(validateAppSignature(display, bound('local.meetingarchive.app'), information).kind, 'local-identity');
   for (const requirement of [`designated => cdhash H"${'a'.repeat(40)}"`, 'designated => identifier "local.meetingarchive.app"',
@@ -371,9 +372,28 @@ test('local-identity builds must bind the app and every helper to the recorded c
   }
   assert.throws(() => validateAppSignature(display.replace('Authority=Example', 'Signature=adhoc'), bound('local.meetingarchive.app'), information), /signing type/);
 
-  const recorder = 'Contents/Resources/runtime/.build/archivecap', node = 'Contents/Helpers/node';
-  validateBinarySignature(recorder, bound('local.meetingarchive.recorder'), information);
-  validateBinarySignature(node, `designated => identifier node and certificate leaf = H"${leaf}"`, information);
-  assert.throws(() => validateBinarySignature(recorder, bound('archivecap'), information), /bound to its identifier/);
-  assert.throws(() => validateBinarySignature(node, `designated => cdhash H"${'a'.repeat(40)}"`, information), /bound to its identifier/);
+  const recorder = 'Contents/Resources/runtime/.build/archivecap', node = 'Contents/Helpers/node', exporter = 'Contents/Resources/runtime/.build/archive-export';
+  const granted = (...names) => `<plist version="1.0"><dict>${names.map(name => `<key>${name}</key><true/>`).join('')}</dict></plist>`;
+  const microphone = 'com.apple.security.device.audio-input', jit = 'com.apple.security.cs.allow-jit';
+  const check = (relative, requirements, entitlements, shown = display, signing = information) => validateBinarySignature(relative, { display: shown, requirements, entitlements }, signing);
+  const nodeBound = `designated => identifier node and certificate leaf = H"${leaf}"`;
+  check(recorder, bound('local.meetingarchive.recorder'), granted(microphone));
+  check(node, nodeBound, granted(jit));
+  check(exporter, bound('archive-export'), '');
+  assert.throws(() => check(recorder, bound('archivecap'), granted(microphone)), /bound to its identifier/);
+  assert.throws(() => check(node, `designated => cdhash H"${'a'.repeat(40)}"`, granted(jit)), /bound to its identifier/);
+
+  // Without the hardened runtime, or with an exception to it, code injected into
+  // any build with this certificate would inherit the recording grants.
+  for (const value of ['0x0(none)', '0x2(adhoc)']) {
+    const soft = display.replace('0x10000(runtime)', value);
+    assert.throws(() => validateAppSignature(soft, bound('local.meetingarchive.app'), information), /hardened runtime/);
+    assert.throws(() => check(exporter, bound('archive-export'), '', soft), /hardened runtime/);
+    assert.throws(() => check(exporter, bound('archive-export'), '', soft, { ...information, signing: { kind: 'developer-id' } }), /hardened runtime/);
+  }
+  assert.throws(() => check(node, nodeBound, granted(jit, 'com.apple.security.cs.disable-library-validation')), /unexpected entitlements/);
+  assert.throws(() => check(exporter, bound('archive-export'), granted('com.apple.security.get-task-allow')), /unexpected entitlements/);
+  for (const [relative, identifier] of [[recorder, 'local.meetingarchive.recorder'], ['Contents/MacOS/MeetingArchive', 'local.meetingarchive.app']]) {
+    assert.throws(() => check(relative, bound(identifier), ''), /unexpected entitlements/, 'macOS refuses the microphone without this entitlement');
+  }
 });

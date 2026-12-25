@@ -284,6 +284,25 @@ struct ArchiveMessageLine {
 enum MicrophoneControl {
     static func title(recording: Bool) -> String { recording ? "Stop Recording Microphone" : "Record Microphone" }
 }
+// What the build's signature means for macOS access. The build writes the kind
+// into Info.plist; a missing one gets the ad hoc wording, which promises least.
+enum DistributionSigning {
+    static var kind: String { Bundle.main.object(forInfoDictionaryKey: "MeetingArchiveDistribution") as? String ?? "adhoc" }
+    static func summary(_ kind: String) -> String {
+        switch kind {
+        case "developer-id": return "Standalone app, signed with Developer ID."
+        case "local-identity": return "Standalone app, signed with a local identity. Access is kept across updates built with the same identity. Not notarized for distribution."
+        default: return "Standalone app, ad hoc signed. Not notarized for distribution."
+        }
+    }
+    static func accessAfterUpdate(_ kind: String) -> String {
+        switch kind {
+        case "developer-id": return "Access is kept across updates signed with the same Developer ID. macOS may retain the old Meeting Archive name."
+        case "local-identity": return "This build is signed with a local identity: access is kept across updates built with the same identity. macOS may retain the old Meeting Archive name."
+        default: return "After an update, check access again: macOS may retain the old Meeting Archive name or require renewed consent for this ad hoc signed build."
+        }
+    }
+}
 enum RecordingBarStyle {
     static let fill = NSColor.controlBackgroundColor
     // System orange is about 2.2:1 on the light bar; a darker orange keeps the
@@ -1173,7 +1192,7 @@ private final class ArchiveProjectDisclosure: NSButton { var projectId = "" }
         grid.rowAlignment = .firstBaseline
         for field in [settingsScreen, settingsMic, settingsAccessibility] { field.font = .systemFont(ofSize: 12); field.textColor = .secondaryLabelColor }
         settingsRefresh.bezelStyle = .rounded; settingsRefresh.target = self; settingsRefresh.action = #selector(checkPermissions)
-        let hint = NSTextField(wrappingLabelWithString: "Choose Request Access to show the macOS prompt, or Open Settings to enable MinuteShelf. After an update, check access again: macOS may retain the old Meeting Archive name or require renewed consent for this ad hoc signed build. An enabled switch alone does not confirm access. Restart if macOS asks, then check again. Microphone recording is separate from your meeting app’s mute control. Accessibility access is not needed.")
+        let hint = NSTextField(wrappingLabelWithString: "Choose Request Access to show the macOS prompt, or Open Settings to enable MinuteShelf. \(DistributionSigning.accessAfterUpdate(DistributionSigning.kind)) An enabled switch alone does not confirm access. Restart if macOS asks, then check again. Microphone recording is separate from your meeting app’s mute control. Accessibility access is not needed.")
         hint.font = .systemFont(ofSize: 11); hint.textColor = .secondaryLabelColor
         settingsError.font = .systemFont(ofSize: 11); settingsError.textColor = .systemRed; settingsError.isSelectable = true
         for item in [storageTitle, settingsPath, settingsSpace, revealFolder, permissionTitle, grid, settingsRefresh, hint, settingsError] { body.addArrangedSubview(item) }

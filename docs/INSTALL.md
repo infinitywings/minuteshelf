@@ -36,10 +36,11 @@ macOS ties Screen Recording and Microphone access to the app's signature. An ad-
 npm run setup:signing
 ```
 
-The command creates a self-signed code-signing certificate, valid for 10 years, in its own keychain in `~/Library/Application Support/MinuteShelf Signing`, and adds that keychain to your keychain search list. It does not change your login keychain or any trust setting. If the identity exists, it replaces nothing. `npm run build:app` then signs the app and its helpers with it, and stops if the identity exists but cannot be used.
+The command creates a self-signed code-signing certificate, valid for 10 years, in its own keychain in `~/Library/Application Support/MinuteShelf Signing`. It does not change your login keychain, your keychain search list or any trust setting. If the identity exists, it replaces nothing. `npm run build:app` then signs the app and its helpers with it, and stops if the identity exists but cannot be used. These builds use the hardened runtime, so other code cannot load itself into the app and use its access. The keychain is unlocked only while a build signs.
 
 - Install the first build signed this way and authorize it once more. If the old switch is on but the app reports no access, follow [Screen access still fails after an update](#screen-access-still-fails-after-an-update).
 - Keep the folder and do not share it. A new certificate needs new authorization, and anyone who can read the folder can sign an app that macOS takes for MinuteShelf.
+- If you ran an earlier version of the command, run it again: it makes the keychain lock itself, and tells you if the keychain is still in your search list and how to remove it.
 - Keychain access to a saved API key or token is separate. macOS may still ask for it after an update.
 - To use another identity, set `MINUTESHELF_SIGN_IDENTITY` and `MINUTESHELF_SIGN_KEYCHAIN`, with the keychain's password in a file named `keychain-password` beside it. To make an ad-hoc build, set only `MINUTESHELF_SIGN_IDENTITY=-`.
 

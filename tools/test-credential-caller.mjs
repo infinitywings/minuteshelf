@@ -53,7 +53,9 @@ try {
   const identity = name => {
     const directory = path.join(temporary, name);
     run(process.execPath, [path.join(root, 'tools/setup-local-signing.mjs'), '--directory', directory]);
-    return resolveSigning({}, signingLayout(directory)).arguments;
+    const signing = resolveSigning({}, signingLayout(directory));
+    signing.unlock();
+    return [...signing.arguments, '--options', 'runtime'];
   };
   const adhoc = ['--sign', '-'], local = identity('identity'), foreign = identity('foreign-identity');
 

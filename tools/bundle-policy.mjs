@@ -59,6 +59,15 @@ const signingIdentifiers = {
   'Contents/Resources/runtime/.build/archivecap': 'local.meetingarchive.recorder',
   'Contents/Resources/runtime/.build/local-speech': 'local.meetingarchive.local-speech'
 };
+// Everything a hardened build may do beyond the default. macOS checks the
+// microphone entitlement on the recorder and on the app responsible for it.
+// Never add disable-library-validation, allow-dyld-environment-variables or
+// get-task-allow: each lets other code run with the app's recording grants.
+const signingEntitlements = {
+  'Contents/MacOS/MeetingArchive': ['com.apple.security.device.audio-input'],
+  'Contents/Resources/runtime/.build/archivecap': ['com.apple.security.device.audio-input'],
+  'Contents/Helpers/node': ['com.apple.security.cs.allow-jit']
+};
 
 export function shippedFiles({ signed = true } = {}) {
   return [
@@ -109,17 +118,24 @@ function assertCertificateRequirement(requirements, identifier, information) {
   assert([`identifier "${identifier}"${suffix}`, `identifier ${identifier}${suffix}`].includes(designated),
     `${identifier} must be bound to its identifier and the signing certificate, not to: ${designated}`);
 }
-// Only a local identity adds a promise here: every helper keeps the same
-// requirement in the next build.
-export function validateBinarySignature(relative, requirements, information) {
-  if (information.signing.kind !== 'local-identity') return;
-  assertCertificateRequirement(requirements, signingIdentifiers[relative] || relative.split('/').at(-1), information);
+// A certificate requirement outlives the build, so without the hardened runtime
+// a library injected into any later copy would inherit its grants.
+function assertHardened(name, display) {
+  assert.match(display, /^CodeDirectory .*\bflags=0x[0-9a-f]+\([^)]*\bruntime\b[^)]*\)/m, `${name} must be signed with the hardened runtime`);
+}
+export function validateBinarySignature(relative, { display, requirements, entitlements }, information) {
+  if (information.signing.kind === 'adhoc') return;
+  assertHardened(relative, display);
+  assert.deepEqual([...entitlements.matchAll(/<key>([^<]+)<\/key>/g)].map(match => match[1]), signingEntitlements[relative] || [], `${relative} has unexpected entitlements`);
+  // Every helper keeps the same requirement in the next build.
+  if (information.signing.kind === 'local-identity') assertCertificateRequirement(requirements, signingIdentifiers[relative] || relative.split('/').at(-1), information);
 }
 
 export function validateAppSignature(display, requirements, information) {
   assert.match(display, /^Identifier=local\.meetingarchive\.app$/m, 'Signature must use the existing bundle identity');
   const cdhash = /^CDHash=([a-f0-9]{40})$/m.exec(display)?.[1];
   assert(cdhash, 'The final app signature must report a CDHash');
+  if (information.signing.kind !== 'adhoc') assertHardened('The app', display);
   if (information.signing.kind === 'adhoc') {
     assert.match(display, /^Signature=adhoc$/m, 'Build metadata and actual signing type differ');
     // Ad-hoc grants are tied to this build. Do not replace the requirement with
