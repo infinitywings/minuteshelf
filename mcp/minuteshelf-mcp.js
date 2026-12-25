@@ -325,7 +325,7 @@ function partialAnalysis(run) {
   if (!run?.missing) return null;
   const { scope, status, stoppedAt, missing, reason } = run, without = missing.filter(name => name !== 'transcript').map(name => name === 'screens' ? 'screen descriptions' : name).join(' or ');
   const transcript = { complete: 'Its transcript is complete', empty: 'Its transcript has no lines (no speech was recognized, or speech recognition was off)', unreadable: 'Its transcript file cannot be used (missing, damaged or too large)' }[run.transcript];
-  const message = scope ? `The operator made a transcript only. The transcript is complete; it has no ${without}, by choice.`
+  const message = scope ? `This run made a transcript only. The transcript is complete; it has no ${without}, by choice.`
     : IN_PROGRESS.includes(status) ? `This analysis is not finished (${status}, stage ${stoppedAt || 'unknown'}). ${transcript}${without && `; it has no ${without} yet`}.`
       : `This analysis did not finish: it stopped at its ${stoppedAt || 'next'} stage (${status}). ${transcript}${without && `, ${run.transcript === 'complete' ? 'but' : 'and'} it has no ${without} until it is retried in MinuteShelf`}.`;
   return { ...(scope ? { scope } : {}), status, ...(scope ? {} : { stoppedAt }), missing, ...(reason ? { reason } : {}), message };
