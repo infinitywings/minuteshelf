@@ -7,7 +7,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { parseArguments, isWithin, parseLibraries, parseRpaths, resolveLibrary, parseSmokeResult, validateSmokeResult, validateCodexVersion, validateCodexProtocol } from '../tools/test-standalone.mjs';
 import { createRequire } from 'node:module';
-import { appIdentity, integrationFiles, runtimeModules, shippedFiles, validateBundleContents, validateBuildInformation, validateBundlePlist, validateAppSignature } from '../tools/bundle-policy.mjs';
+import { appIdentity, integrationFiles, runtimeModules, shippedFiles, validateBundleContents, validateBuildInformation, validateBundlePlist, validateAppSignature, validateBinarySignature } from '../tools/bundle-policy.mjs';
 
 function fixture(t) {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'meeting-standalone-unit-')));
@@ -354,4 +354,26 @@ test('ad-hoc releases keep build-specific identity instead of broadening a requi
   assert.throws(() => validateAppSignature(display, requirement.replace(cdhash, 'b'.repeat(40)), information), /build-specific/);
   assert.throws(() => validateAppSignature(display, `designated => cdhash H"${cdhash}" or identifier "local.meetingarchive.app"`, information), /build-specific/);
   assert.throws(() => validateAppSignature(display.replace('Signature=adhoc', 'Signature=other'), requirement, information), /signing type/);
+});
+
+test('local-identity builds must bind the app and every helper to the recorded certificate', t => {
+  const { information: base } = shippingFixture(t), leaf = 'c'.repeat(40);
+  const information = { ...base, signing: { kind: 'local-identity', certificateSHA1: leaf, notarization: 'not-submitted' } };
+  validateBuildInformation(information);
+  assert.throws(() => validateBuildInformation({ ...information, signing: { ...information.signing, certificateSHA1: undefined } }), /certificate/);
+  const display = `Identifier=local.meetingarchive.app\nAuthority=Example\nCDHash=${'a'.repeat(40)}\n`;
+  const bound = (identifier, hash = leaf) => `# designated => identifier "${identifier}" and certificate leaf = H"${hash}"\n`;
+  assert.equal(validateAppSignature(display, bound('local.meetingarchive.app'), information).kind, 'local-identity');
+  for (const requirement of [`designated => cdhash H"${'a'.repeat(40)}"`, 'designated => identifier "local.meetingarchive.app"',
+    bound('local.meetingarchive.app', 'd'.repeat(40)), bound('local.meetingarchive.other'),
+    `${bound('local.meetingarchive.app').trim()} or identifier "x"`]) {
+    assert.throws(() => validateAppSignature(display, requirement, information), /bound to its identifier/);
+  }
+  assert.throws(() => validateAppSignature(display.replace('Authority=Example', 'Signature=adhoc'), bound('local.meetingarchive.app'), information), /signing type/);
+
+  const recorder = 'Contents/Resources/runtime/.build/archivecap', node = 'Contents/Helpers/node';
+  validateBinarySignature(recorder, bound('local.meetingarchive.recorder'), information);
+  validateBinarySignature(node, `designated => identifier node and certificate leaf = H"${leaf}"`, information);
+  assert.throws(() => validateBinarySignature(recorder, bound('archivecap'), information), /bound to its identifier/);
+  assert.throws(() => validateBinarySignature(node, `designated => cdhash H"${'a'.repeat(40)}"`, information), /bound to its identifier/);
 });

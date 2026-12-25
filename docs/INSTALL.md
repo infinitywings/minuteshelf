@@ -28,6 +28,23 @@ shasum -a 256 -c MinuteShelf-0.4.1-macOS-arm64.sha256
 
 The checksum file lists both the DMG and ZIP; a missing-file message means the corresponding asset has not been downloaded.
 
+## Keep permissions across updates
+
+macOS ties Screen Recording and Microphone access to the app's signature. An ad-hoc signature is different in every build, so each update needs new authorization. If you build MinuteShelf from source, run this once:
+
+```sh
+npm run setup:signing
+```
+
+The command creates a self-signed code-signing certificate, valid for 10 years, in its own keychain in `~/Library/Application Support/MinuteShelf Signing`, and adds that keychain to your keychain search list. It does not change your login keychain or any trust setting. If the identity exists, it replaces nothing. `npm run build:app` then signs the app and its helpers with it, and stops if the identity exists but cannot be used.
+
+- Install the first build signed this way and authorize it once more. If the old switch is on but the app reports no access, follow [Screen access still fails after an update](#screen-access-still-fails-after-an-update).
+- Keep the folder and do not share it. A new certificate needs new authorization, and anyone who can read the folder can sign an app that macOS takes for MinuteShelf.
+- Keychain access to a saved API key or token is separate. macOS may still ask for it after an update.
+- To use another identity, set `MINUTESHELF_SIGN_IDENTITY` and `MINUTESHELF_SIGN_KEYCHAIN`, with the keychain's password in a file named `keychain-password` beside it. To make an ad-hoc build, set only `MINUTESHELF_SIGN_IDENTITY=-`.
+
+The certificate is not a Developer ID, so the first-launch steps above still apply on other Macs.
+
 ## Upgrade from Meeting Archive
 
 1. Stop and save any recordings and analysis/export work, then quit **Meeting Archive** normally.
@@ -106,7 +123,7 @@ The server reads the app's default data folder. To read another folder, add `--e
 
 ## Screen access still fails after an update
 
-Ad-hoc rebuilds change the code hash used by macOS to identify the app. A stale grant can remain switched on in System Settings while the updated app reports no access. Renaming or signing the app again does not transfer that grant.
+Ad-hoc rebuilds change the code hash used by macOS to identify the app. The first build signed with a new certificate also counts as a new app. A stale grant can remain switched on in System Settings while the updated app reports no access. Renaming or signing the app again does not transfer that grant.
 
 First quit/reopen the installed app and use its **Check Permissions**, **Request Access**, and **Open Settings…** controls. Check the **Screen & System Audio Recording** section, not only the separate **System Audio Recording Only** section. The entry may temporarily retain the old Meeting Archive name. See [Apple's screen and audio permission guide](https://support.apple.com/guide/mac-help/control-access-screen-system-audio-recording-mchld6aa7d23/mac).
 

@@ -108,7 +108,17 @@ To create a local DMG and ZIP:
 npm run package:app
 ```
 
-Open the resulting DMG in `dist/` and drag **MinuteShelf** to **Applications**. Current builds use ad-hoc signing and are **not Apple-notarized**. After rebuilding or replacing the app, recheck recording access inside the installed app; macOS may require renewed permission.
+Open the resulting DMG in `dist/` and drag **MinuteShelf** to **Applications**. Local builds are **not Apple-notarized**. After rebuilding or replacing the app, recheck recording access inside the installed app.
+
+#### Keep permissions across updates
+
+By default a build is ad-hoc signed, and macOS asks for Screen Recording and Microphone access again after every update. To keep the access, create a local signing identity once, before you build:
+
+```sh
+npm run setup:signing
+```
+
+Every later `npm run build:app` signs with it. Authorize the first such build once more. The [installation guide](docs/INSTALL.md#keep-permissions-across-updates) describes what the command creates and how to protect it.
 
 The app requests screen/system-audio access and, when enabled, microphone access. When a recording starts while the app is open, it also asks for notification permission, which it uses to tell you when the meeting picture stops being recorded. Accessibility permission is not required by the current recorder. Inform participants before recording and follow the meeting's policy.
 
