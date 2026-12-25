@@ -17,6 +17,7 @@ const { MeetingLifecycle } = require('./meeting-lifecycle');
 const { AgentAccess } = require('./agent-access');
 const { UpcomingStore } = require('./upcoming');
 const { AgentInbox } = require('./agent-inbox');
+const { AgentControl, attribution } = require('./agent-control');
 const packs = require('./context-pack');
 const { readJSON, atomicWrite } = require('./archive-store');
 
@@ -64,7 +65,7 @@ function createRecorderServer(options = {}) {
   const dataDir = options.dataDir || process.env.MEETING_DATA || path.join(__dirname, '..', 'data');
   const config = options.config || load(dataDir);
   const store = options.store || new ArchiveStore(dataDir);
-  const sessions = options.sessions || new SessionManager(store, config);
+  const sessions = options.sessions || new SessionManager(store, config, options.recorderBinary);
   const projects = options.projects || new ProjectStore(dataDir, store);
   const artifacts = options.artifacts || new MeetingArtifacts(store, projects);
   const exports = options.exports || new MediaExports(store, artifacts);
@@ -102,10 +103,32 @@ function createRecorderServer(options = {}) {
     return value?.schemaVersion === 1 ? { upcomingId: value.upcomingId, attached: value.attached === true, ...(value.contextPack !== undefined ? { contextPack: value.contextPack } : {}),
       ...(typeof value.error === 'string' ? { error: value.error } : {}), at: value.at } : null;
   };
+  const badRequest = message => Object.assign(new Error(message), { statusCode: 400 });
+  // Starts a recording for the page or, with confirmedBy, for an agent (agent-control.js).
+  const startRecording = async (input, { confirmedBy } = {}) => {
+    // projectId is the final choice: a project, null for none, or absent to take the prepared meeting's.
+    const chooses = Object.hasOwn(input, 'projectId');
+    if (chooses && input.projectId !== null && !(typeof input.projectId === 'string' && /^[a-f0-9-]{36}$/.test(input.projectId))) throw badRequest('Invalid project.');
+    if (input.agentRead !== undefined && typeof input.agentRead !== 'boolean') throw badRequest('Send agentRead as true or false.');
+    const prepared = input.upcomingId === undefined || input.upcomingId === null ? null : input.upcomingId;
+    let attachment = null;
+    const meeting = await sessions.start(input, { whileStarting: id => { if (prepared !== null) attachment = attachUpcoming(prepared, id); }, confirmedBy });
+    if (prepared !== null) attachment ||= attachUpcoming(prepared, meeting.id); // A session manager without the startup hook.
+    const projectId = chooses ? input.projectId : attachment?.projectId || null;
+    let projectError;
+    if (projectId) try { projects.assign(meeting.id, projectId); } catch (error) { projectError = `The project could not be assigned: ${error.message}`; }
+    let assigned = null; try { assigned = projects.assignment(meeting.id); } catch {}
+    return { ...meeting, projectId: assigned, ...(projectError ? { projectError } : {}), agentAccess: agentAccess.read(meeting.id),
+      ...(attachment ? { upcoming: finishAttachment(attachment, meeting.id) } : {}) };
+  };
+  const control = new AgentControl({ dataDir, store, sessions, lifecycle, analysis, exports, agentAccess, upcoming, projects, startRecording,
+    fps: config.recording?.fps, shuttingDown: () => Boolean(server.shuttingDown) });
   sessions.beforeStart = async () => { exports.cancelForRecording(); await analysis.cancelForRecording(); };
   const token = options.token || crypto.randomBytes(32).toString('hex');
   const cookie = crypto.randomBytes(32).toString('hex');
   const staticFiles = { '/': ['recorder.html', 'text/html'], '/recorder.js': ['recorder.js', 'text/javascript'], '/recorder.css': ['recorder.css', 'text/css'], '/analysis.js': ['analysis.js', 'text/javascript'],
+    // The page and the MCP server judge a recording by the same rules, so the file lives with the MCP server.
+    '/recording-health.js': ['../mcp/recording-health.js', 'text/javascript'],
     '/brand/meeting-archive-mark.png': ['brand/meeting-archive-mark.png', 'image/png'] };
   const server = http.createServer(async (req, res) => {
     let releaseMeeting;
@@ -131,7 +154,7 @@ function createRecorderServer(options = {}) {
         if (!safeEqual(bearer, token) && !safeEqual(sessionCookie, cookie)) return json(res, 401, { error: 'Connect using the local access link shown at startup.' });
         if (url.pathname === '/api/status' && req.method === 'GET') {
           const disk = fs.statfsSync(dataDir);
-          return json(res, 200, { active: store.active(), archivePath: store.root,
+          return json(res, 200, { active: store.active().map(m => ({ ...m, startedBy: attribution(m).startedBy })), archivePath: store.root,
             freeBytes: disk.bavail * disk.bsize, nativeBuilt: fs.existsSync(sessions.binary),
             liveInference: false, processingAvailable: true, mcpEnabled: false });
         }
@@ -156,20 +179,7 @@ function createRecorderServer(options = {}) {
           // Recheck after reading the body: a desktop quit can begin while a
           // slow request is arriving. Never spawn a recorder after shutdown.
           if (server.shuttingDown) return json(res, 503, { error: 'The app is quitting. Reopen it before starting a recording.' });
-          // projectId is the final choice: a project, null for none, or absent to take the prepared meeting's.
-          const chooses = Object.hasOwn(input, 'projectId');
-          if (chooses && input.projectId !== null && !(typeof input.projectId === 'string' && /^[a-f0-9-]{36}$/.test(input.projectId))) return json(res, 400, { error: 'Invalid project.' });
-          if (input.agentRead !== undefined && typeof input.agentRead !== 'boolean') return json(res, 400, { error: 'Send agentRead as true or false.' });
-          const prepared = input.upcomingId === undefined || input.upcomingId === null ? null : input.upcomingId;
-          let attachment = null;
-          const meeting = await sessions.start(input, { whileStarting: id => { if (prepared !== null) attachment = attachUpcoming(prepared, id); } });
-          if (prepared !== null) attachment ||= attachUpcoming(prepared, meeting.id); // A session manager without the startup hook.
-          const projectId = chooses ? input.projectId : attachment?.projectId || null;
-          let projectError;
-          if (projectId) try { projects.assign(meeting.id, projectId); } catch (error) { projectError = `The project could not be assigned: ${error.message}`; }
-          let assigned = null; try { assigned = projects.assignment(meeting.id); } catch {}
-          return json(res, 201, { ...meeting, projectId: assigned, ...(projectError ? { projectError } : {}), agentAccess: agentAccess.read(meeting.id),
-            ...(attachment ? { upcoming: finishAttachment(attachment, meeting.id) } : {}) });
+          return json(res, 201, await startRecording(input));
         }
         if (url.pathname === '/api/meetings' && req.method === 'GET') return json(res, 200, store.list().map(m => {
           if (!m.archiveError) {
@@ -182,6 +192,8 @@ function createRecorderServer(options = {}) {
         if (url.pathname === '/api/upcoming' && req.method === 'GET') return json(res, 200, upcoming.list());
         if (url.pathname === '/api/settings/agent-access-default' && req.method === 'GET') return json(res, 200, agentAccess.readDefault());
         if (url.pathname === '/api/settings/agent-access-default' && req.method === 'PUT') return json(res, 200, agentAccess.writeDefault((await body(req)).read));
+        if (url.pathname === '/api/settings/agent-control' && req.method === 'GET') return json(res, 200, control.readSetting());
+        if (url.pathname === '/api/settings/agent-control' && req.method === 'PUT') return json(res, 200, control.writeSetting((await body(req)).recording));
         const upcomingMatch = /^\/api\/upcoming\/(u-[a-f0-9]{32})\/dismiss$/.exec(url.pathname);
         if (upcomingMatch && req.method === 'POST') { await body(req); return json(res, 200, upcoming.dismiss(upcomingMatch[1])); }
         const restoreMatch = /^\/api\/trash\/([a-z0-9-]{1,100})\/restore$/.exec(url.pathname);
@@ -219,7 +231,7 @@ function createRecorderServer(options = {}) {
           }
           if (action === 'rename' && req.method === 'POST') return json(res, 200, lifecycle.rename(id, (await body(req)).title));
           if (action === 'trash' && req.method === 'POST') { await body(req); return json(res, 200, lifecycle.trash(id)); }
-          if (!action && req.method === 'GET') return json(res, 200, { ...store.meeting(id), projectId: projects.assignment(id), upcomingAttachment: storedAttachment(id) });
+          if (!action && req.method === 'GET') { const meeting = store.meeting(id); return json(res, 200, { ...meeting, ...attribution(meeting.manifest), projectId: projects.assignment(id), upcomingAttachment: storedAttachment(id) }); }
           if (action === 'agent-access' && req.method === 'GET') return json(res, 200, agentAccess.read(id));
           if (action === 'agent-access' && req.method === 'PUT') return json(res, 200, agentAccess.write(id, (await body(req)).read));
           if (action === 'context-pack') {
@@ -307,7 +319,7 @@ function createRecorderServer(options = {}) {
     } catch (error) { if (!res.headersSent) json(res, error.statusCode || 400, { error: error.message }); else res.destroy(); }
     finally { releaseMeeting?.(); }
   });
-  return { server, store, sessions, projects, artifacts, exports, analysis, lifecycle, upcoming, inbox, token, config };
+  return { server, store, sessions, projects, artifacts, exports, analysis, lifecycle, upcoming, inbox, control, token, config };
 }
 if (require.main === module) {
   const runtime = createRecorderServer();

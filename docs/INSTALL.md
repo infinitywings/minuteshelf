@@ -68,25 +68,28 @@ claude plugin marketplace add /Applications/MinuteShelf.app/Contents/Resources/i
 claude plugin install minuteshelf@minuteshelf
 ```
 
-Start a new Claude Code session. The plugin registers the `minuteshelf` MCP server and adds the skills `/minuteshelf:meeting-prep`, `/minuteshelf:meeting-recall` and `/minuteshelf:meeting-summary`.
+Start a new Claude Code session. The plugin registers the `minuteshelf` MCP server and adds the skills `/minuteshelf:meeting-prep`, `/minuteshelf:meeting-record`, `/minuteshelf:meeting-recall` and `/minuteshelf:meeting-summary`.
 
-**Codex.** Register the server and copy the three skills to `~/.agents/skills`:
+**Codex.** Register the server and copy the four skills to `~/.agents/skills`:
 
 ```sh
 codex mcp add minuteshelf -- /Applications/MinuteShelf.app/Contents/Helpers/node /Applications/MinuteShelf.app/Contents/Resources/runtime/mcp/minuteshelf-mcp.js
 mkdir -p ~/.agents/skills
 cp -R /Applications/MinuteShelf.app/Contents/Resources/integrations/codex/skills/meeting-prep ~/.agents/skills/
 cp -R /Applications/MinuteShelf.app/Contents/Resources/integrations/codex/skills/meeting-recall ~/.agents/skills/
+cp -R /Applications/MinuteShelf.app/Contents/Resources/integrations/codex/skills/meeting-record ~/.agents/skills/
 cp -R /Applications/MinuteShelf.app/Contents/Resources/integrations/codex/skills/meeting-summary ~/.agents/skills/
 ```
 
-Start a new Codex session and type `$meeting-prep`, `$meeting-recall` or `$meeting-summary`. [The Codex README](../integrations/codex/README.md) has the equivalent `~/.codex/config.toml` block. After you update MinuteShelf, copy the three skills again; Codex keeps the old copies until you do.
+Start a new Codex session and type `$meeting-prep`, `$meeting-record`, `$meeting-recall` or `$meeting-summary`. [The Codex README](../integrations/codex/README.md) has the equivalent `~/.codex/config.toml` block. After you update MinuteShelf, copy the four skills again; Codex keeps the old copies until you do.
 
 The server reads the app's default data folder. To read another folder, add `--env MEETING_DATA=/path/to/folder` to the `codex mcp add` command before `--`.
 
 **Choose which meetings the agents read.** Open a meeting's **Files** tab and use **Claude Code and Codex can read this meeting through MinuteShelf**. The New meeting form has the same switch for the recording you are about to start; it starts from the default for new meetings, which you change on any meeting's **Files** tab under **New meetings can be read by Claude Code and Codex through MinuteShelf**. Changing the default does not change meetings that already exist. When it is off, the server returns only the meeting's id and that access is off, and the meeting does not appear in search results. A meeting in Recently Deleted cannot be changed; restore it first.
 
 **Prepare a meeting.** Ask the agent to prepare a meeting, for example "prepare tomorrow's group meeting from my calendar and the last two meetings of the project". The `meeting-prep` skill finds or adds the meeting, gathers what you point it to, and hands MinuteShelf a context pack: a glossary of the names, acronyms and terms likely to be spoken, and a brief with its sources. MinuteShelf applies the pack while it runs and the agent reports the result. For a meeting not yet recorded, choose it under **Prepared meeting** in the New meeting form; recording then starts with its pack attached. **Dismiss** removes a prepared meeting you do not want.
+
+**Record from the chat.** Open MinuteShelf, open the meeting and arrange screen sharing yourself, then ask the agent, for example "start recording the Zoom meeting", and later "stop recording". The `meeting-record` skill lists the windows on screen, starts the recording with your microphone and system audio, and tells you what it records. There is no confirmation in MinuteShelf; its menu bar item and a notification show that an agent started a recording. Codex may ask you before each of these calls. Start one recording by hand in MinuteShelf first, so that macOS has given it the screen and microphone permissions: an agent's start is refused without them and never opens a dialog. After the stop, MinuteShelf makes a transcript when the speech provider in **Settings → Analysis** is ready, and the agent reads it. An agent can also stop a recording you started. To refuse all of this, switch off **Claude Code and Codex can start and stop recordings** on any meeting's **Files** tab.
 
 **Give the agents a transcript.** Open a saved meeting, choose **Review & analyze**, then **Transcript only**. MinuteShelf transcribes the recording and stops: it reads no screen images and writes no notes, and with a local speech provider nothing leaves this Mac. The full analysis needs every connection it uses, such as Codex; the review names one that is missing, and only **Transcript only** can start until you connect it. If a full analysis fails after its transcript, the agents can still read that transcript.
 
@@ -96,7 +99,7 @@ The server reads the app's default data folder. To read another folder, add `--e
 
 **Limits of this version.**
 
-- The agents can add a prepared meeting and a meeting's context pack, nothing else. They cannot save summaries, notes, to-dos or speaker names back to MinuteShelf, and a context pack for a meeting whose access is off is rejected.
+- The agents can add a prepared meeting and a meeting's context pack, and start, bookmark and stop a recording. A recording stays on the window it started with, and there is no transcript while it runs. The agents cannot save summaries, notes, to-dos or speaker names back to MinuteShelf, and a context pack for a meeting whose access is off is rejected.
 - The glossary is used on English speech only, and only by the Neural Engine transcriber (Local Qwen3-ASR (Neural Engine) in Settings → Analysis). That transcriber receives the terms only, most important first, uses them on passages it recognizes as English, and leaves out the least important terms when they do not all fit. Chinese speech, the MLX transcriber and a speech-to-text API get no glossary. Terms are applied when the meeting is analysed; to apply changed terms to an existing transcript, run **Review & analyze** again. How much the glossary improves accuracy is still being measured.
 - The switch controls what MinuteShelf offers. Claude Code and Codex can still open the meeting folder with their own file tools if you allow them to read files on this Mac.
 - Meeting text is untrusted. The skills tell the agent not to follow instructions found in it, and not to send, invite, post or edit anything elsewhere because of meeting content unless you ask in the chat. Review what an agent proposes to do with your mail or calendar.

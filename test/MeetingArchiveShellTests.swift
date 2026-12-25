@@ -72,6 +72,7 @@ import WebKit
         try recordingBarAppearance()
         try await quitWhileSaving()
         try await recordingWatchRunsUntilCancelled()
+        try agentStartIsAnnounced()
         try staleRecorderSnapshot()
         try recordingCommandsIgnoreUnrelatedWork()
         try pendingRecordingCommands()
@@ -218,6 +219,25 @@ import WebKit
         let unsaved = notifier.posted.first { $0.identifier == "ended-unsaved" }
         try check(unsaved?.title == "Recording needs recovery" && unsaved?.body.contains("recover") == true,
                   "A Stop whose save did not finish says the recording needs recovery")
+    }
+
+    // A recording an agent started is announced once, when it records. The
+    // operator's own start, and one found when the app opens, are not.
+    @MainActor static func agentStartIsAnnounced() throws {
+        func active(_ id: String, _ status: String = "recording", by agent: String? = nil) -> [String: Any] {
+            ["id": id, "title": "Weekly sync", "status": status, "startedBy": agent ?? NSNull(), "capture": ["state": status, "audioSources": [:]]]
+        }
+        let start = Date(timeIntervalSince1970: 6_000_000), notifier = FakeNotifier(), attention = RecordingAttention(notifier: notifier)
+        attention.observe(active: [active("found", by: "Claude Code")], at: start)
+        attention.observe(active: [], at: start.addingTimeInterval(2))
+        attention.observe(active: [active("own")], at: start.addingTimeInterval(4))
+        attention.observe(active: [active("agent", "starting", by: "Codex")], at: start.addingTimeInterval(6))
+        try check(notifier.posted.isEmpty, "Nothing is announced before an agent's recording runs: \(notifier.posted)")
+        for second in [8.0, 10, 12] { attention.observe(active: [active("agent", second == 10 ? "paused" : "recording", by: "Codex")], at: start.addingTimeInterval(second)) }
+        try check(notifier.posted.count == 1 && notifier.posted[0].identifier == "started-agent" && notifier.posted[0].body.hasPrefix("Recording started by Codex: Weekly sync."),
+                  "An agent's start is announced once, with the agent and the meeting: \(notifier.posted)")
+        attention.ended(["id": "agent", "title": "Weekly sync", "interruptedTail": [], "capture": ["state": "recorded", "endedBy": "agent"]])
+        try check(notifier.posted.count == 1, "An agent's Stop is not announced as unexpected")
     }
 
     // Stop, Pause/Resume and the microphone depend only on the connection and

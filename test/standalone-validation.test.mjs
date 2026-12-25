@@ -49,7 +49,7 @@ test('the Claude Code marketplace installs the minuteshelf plugin, which launche
 test('Claude Code and Codex receive identical skills with matching names and descriptions', () => {
   const claude = path.join(integrations, 'claude-code/plugins/minuteshelf/skills'), codex = path.join(integrations, 'codex/skills');
   const names = fs.readdirSync(claude).sort();
-  assert.deepEqual(names, ['meeting-prep', 'meeting-recall', 'meeting-summary']);
+  assert.deepEqual(names, ['meeting-prep', 'meeting-recall', 'meeting-record', 'meeting-summary']);
   assert.deepEqual(listFiles(codex), listFiles(claude), 'Copy integrations/claude-code/plugins/minuteshelf/skills/* to integrations/codex/skills/.');
   for (const file of listFiles(claude)) assert.equal(fs.readFileSync(path.join(codex, file), 'utf8'), fs.readFileSync(path.join(claude, file), 'utf8'), `integrations/codex/skills/${file} differs from the Claude Code copy.`);
   for (const name of names) {
@@ -86,13 +86,14 @@ test('the skills follow the paged and bounded MCP results', () => {
   assert.match(skill('meeting-recall'), /marked for review/);
 });
 
-// Batch 3: MCP reads the latest analysis with a finished transcript, which
+// Batch 3: MCP reads the run that finished last with usable results, which
 // can be a run that stopped before its summary, and flags unsure lines with
 // reviewRequired. The glossary is used on English speech only.
 test('the skills read a stopped analysis and reviewRequired lines, and the docs keep the glossary to English speech', () => {
   const skill = name => fs.readFileSync(path.join(integrations, 'claude-code/plugins/minuteshelf/skills', name, 'SKILL.md'), 'utf8');
   for (const name of ['meeting-recall', 'meeting-summary']) {
-    assert.match(skill(name), /latest analysis with a finished transcript/, `${name} names the run MCP reads`);
+    assert.match(skill(name), /run (?:that )?finished last with usable results/, `${name} names the run MCP reads`);
+    assert.match(skill(name), /"otherRuns"/, `${name} uses what MCP says about another run`);
     assert.match(skill(name), /"reviewRequired"[^\n]*"reviewReason"/, `${name} names the flag on transcript lines and search hits`);
   }
   assert.match(skill('meeting-summary'), /failed, paused or was interrupted after its transcript[^\n]*no summary/);
@@ -164,7 +165,7 @@ function schemaNames(schema, names = new Set()) {
 test('every tool and argument a skill names exists in the MCP server, and its example calls are valid', () => {
   const tools = new Set(TOOLS.map(tool => tool.name)), names = new Set(TOOLS.flatMap(tool => [...schemaNames(tool.inputSchema)]));
   const examples = {};
-  for (const name of ['meeting-prep', 'meeting-recall', 'meeting-summary']) {
+  for (const name of ['meeting-prep', 'meeting-recall', 'meeting-record', 'meeting-summary']) {
     const text = fs.readFileSync(path.join(integrations, 'claude-code/plugins/minuteshelf/skills', name, 'SKILL.md'), 'utf8');
     for (const [, token] of text.matchAll(/`([A-Za-z_][A-Za-z0-9_]*)`/g)) {
       if (token === 'minuteshelf') continue; // The server's name.
@@ -180,6 +181,7 @@ test('every tool and argument a skill names exists in the MCP server, and its ex
     }
   }
   assert.deepEqual(examples['meeting-prep'], ['propose_upcoming_meeting', 'propose_context', 'get_proposal'], 'meeting-prep shows one valid call for each inbox tool it uses');
+  assert.deepEqual(examples['meeting-record'], ['start_recording']);
 });
 
 test('standalone CLI supports paths with spaces and explicit output without ambiguous sources', () => {

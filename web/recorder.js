@@ -259,43 +259,9 @@ function renderCaptureTargets() {
   $('window').value = ''; resetPreview();
 }
 // The recorder reports per-source liveness; a level alone cannot tell
-// silence from a stream that stopped delivering audio.
-const audioStateText = { waiting:'waiting for audio', restarting:'reconnecting', unavailable:'unavailable', paused:'paused', off:'Off' };
-// The shared recording-health contract. A media snapshot 5 s or older
-// confirms nothing. A source waiting, stalled, reconnecting or unavailable
-// for 10 s of recording time is a failure. troubleSeconds counts that time
-// across changes between those states; a recorder without it reports only
-// stateSeconds, and one without either keeps the earlier rule, where only
-// waiting is not one.
-const staleMedia = capture => Number(capture?.mediaQueueAgeSeconds) >= 5;
-const troubleStates = ['waiting','stalled','restarting','unavailable'];
-// A recorder from before troubleSeconds, still running during an update,
-// reports only stateSeconds, which restarts at each change between trouble
-// states. For it the page adds up, per recording and source, the time of the
-// trouble states it saw, in recorder clock order; delivering audio or the
-// source turned off ends the run, a pause holds it.
-const troubleRuns = new Map();
-function troubleSeconds(manifest, source) {
-  const capture = manifest.capture, state = capture?.audioSources?.[source];
-  if (Number.isFinite(state?.troubleSeconds)) return state.troubleSeconds;
-  const key = `${manifest.id}/${source}`, run = troubleRuns.get(key), clock = capture?.clockPTS?.seconds;
-  if (run && clock < run.clock) return state?.stateSeconds;
-  if (!troubleStates.includes(state?.state) || !Number.isFinite(state.stateSeconds)) {
-    if (state?.state !== 'paused') troubleRuns.delete(key);
-    return state?.stateSeconds;
-  }
-  const earlier = !run ? 0 : run.state === state.state && state.stateSeconds >= run.stateSeconds ? run.earlier : run.earlier + run.stateSeconds;
-  troubleRuns.set(key, { state:state.state, stateSeconds:state.stateSeconds, earlier, clock });
-  return earlier + state.stateSeconds;
-}
-function audioSourceFault(manifest, source) {
-  const state = manifest.capture?.audioSources?.[source], trouble = troubleSeconds(manifest, source);
-  if (!troubleStates.includes(state?.state)) return '';
-  if (Number.isFinite(trouble) ? trouble < 10 : state.state === 'waiting') return '';
-  if (state.state === 'stalled') return `no audio for ${Math.floor(state.lastWriteAgeSeconds)} s`;
-  if (state.state === 'waiting') return `no audio for ${Math.floor(trouble)} s`;
-  return audioStateText[state.state];
-}
+// silence from a stream that stopped delivering audio. The rules
+// (staleMedia, audioSourceFault, recordingHealthWarning) are in
+// recording-health.js, which the MCP server uses as well.
 function audioMeterText(manifest, source, label, enabled) {
   const capture = manifest.capture;
   if (!enabled) return `${label} Off`;
@@ -305,26 +271,6 @@ function audioMeterText(manifest, source, label, enabled) {
   if (state?.state === 'stalled') return `${label} no audio for ${Math.floor(state.lastWriteAgeSeconds)} s`;
   if (state && state.state !== 'live') return `${label} ${audioStateText[state.state] || state.state}`;
   return `${label} ${(capture?.levels?.[source] || 0).toFixed(2)}`;
-}
-// One line naming each failing source of a running recording. Paused sources
-// and sources the user turned off are choices, not faults.
-// The recorder stops by itself below 100 MB free and warns below 2 GB.
-const lowStorageBytes = 2e9;
-function recordingHealthWarning(manifest) {
-  if (!['recording','paused'].includes(manifest?.status)) return '';
-  const capture = manifest.capture || {}, issues = [];
-  const storage = Number(capture.freeBytes) < lowStorageBytes ? `Low storage: ${(Math.max(0, capture.freeBytes) / 1e9).toFixed(1)} GB free. Recording stops on its own when less than 100 MB is free.` : '';
-  if (staleMedia(capture)) return [`Cannot confirm that the meeting is still being recorded: no update from the recorder for ${Math.floor(capture.mediaQueueAgeSeconds)} s`, storage].filter(Boolean).join(' · ');
-  if (manifest.status !== 'recording') return storage;
-  if (storage) issues.push(storage);
-  const audio = [['Microphone', 'microphone', manifest.selection?.microphone && capture.micEnabled], ['System audio', 'system', manifest.selection?.systemAudio]].filter(([, , enabled]) => enabled);
-  if (capture.videoAvailable === false) issues.push('Picture missing');
-  for (const [label, source] of audio) {
-    const fault = audioSourceFault(manifest, source);
-    if (fault) issues.push(`${label}: ${fault}`);
-  }
-  if (capture.videoAvailable === false && !audio.length) issues.push('No audio source is recording');
-  return issues.join(' · ');
 }
 function setStart() {
   const kind = captureKind();
@@ -690,7 +636,7 @@ async function openMeeting(id) {
     renderMeeting(value, true); setMeetingLoading(false); focusHeading(); window.scrollTo(0, 0);
     window.meetingAnalysis?.open(id);
     contextLoaded = false; renderContextPack(null);
-    void loadAccessDefault();
+    void loadAccessDefault(); void loadAgentControl();
     await Promise.all([loadArtifacts(id, revision), loadContextPack(id, revision)].map(task => task.catch(error => { if (revision === meetingLoadRevision) showMessage(error.message); })));
   } catch (error) {
     if (revision === meetingLoadRevision) throw error;
@@ -860,7 +806,8 @@ function renderMeeting(value, initial) {
     : 'Recording gaps detected. See playback for details.';
   $('capture-warning').hidden = !health && !low.length && !gapsDetected;
   const sourceLabel = m.selection.display ? `Entire display · ${m.selection.display.name || 'Display'}` : `${m.selection.window?.app || 'Window'} · ${m.selection.window?.title || 'Untitled window'}`;
-  $('target').textContent = `${sourceLabel} · ${m.preset.fps} fps · ${m.audioScope === 'all-system' ? 'System audio: on' : 'System audio: off'}`;
+  const agents = [value.startedBy && `Started by ${value.startedBy}`, value.stoppedBy && `Stopped by ${value.stoppedBy}`].filter(Boolean);
+  $('target').textContent = [sourceLabel, `${m.preset.fps} fps`, m.audioScope === 'all-system' ? 'System audio: on' : 'System audio: off', ...agents].join(' · ');
   $('stop').hidden = !active; $('pause').hidden = !active; $('pause').textContent = m.status === 'paused' ? 'Resume' : 'Pause';
   $('mic-toggle').hidden = !active || !m.capture?.micAuthorized; $('mic-toggle').textContent = m.capture?.micEnabled ? 'Stop Recording Microphone' : 'Record Microphone';
   renderRecordingCommand(); renderEndedNotice(m); renderAttachmentNotice(m.id, value.upcomingAttachment);
@@ -927,11 +874,11 @@ function dismissible(notice, storageKey) {
     if (show) $(`${notice}-text`).textContent = text;
   };
 }
-// A recording that ended without the operator's Stop says why.
+// A recording that nobody stopped, neither the operator nor an agent, says why.
 const showEndedNotice = dismissible('ended', 'endedDismissed');
 function renderEndedNotice(m) {
   const by = m.capture?.endedBy;
-  if (!by || by === 'operator' || ['starting','recording','paused','finalizing'].includes(m.status)) return showEndedNotice(m.id, '');
+  if (!by || ['operator','agent'].includes(by) || ['starting','recording','paused','finalizing'].includes(m.status)) return showEndedNotice(m.id, '');
   const detail = String(m.capture.endDetail || '').trim();
   const reason = detail ? (/[.!?]$/.test(detail) ? detail : `${detail}.`) : by === 'signal' ? 'macOS asked the recorder to quit.' : 'The recorder ended without saving its final status.';
   const saved = hasPlayableMedia(m) ? '' : ' Nothing playable was saved.';
@@ -1399,6 +1346,29 @@ $('agent-access-default').onchange = run(async () => {
     if (revision === accessDefaultRevision) { accessDefault = saved; accessDefaultError = ''; }
     showMessage(saved.read ? 'New meetings can be read by Claude Code and Codex through MinuteShelf.' : 'New meetings will not be readable by Claude Code and Codex. Meetings that already exist keep their own setting.', 'info');
   } finally { accessDefaultSaving = false; renderAccessDefault(); }
+});
+// Whether agents may start and stop recordings, for the whole data folder. Unknown
+// is never shown as on.
+let agentControl = null, agentControlError = '', agentControlRevision = 0, agentControlSaving = false;
+const agentControlHint = $('agent-control-state').textContent;
+function renderAgentControl() {
+  const box = $('agent-control');
+  box.checked = agentControl?.recording === true; box.indeterminate = !agentControl; box.disabled = !agentControl || agentControlSaving;
+  $('agent-control-state').textContent = agentControlError ? `Could not check this setting: ${agentControlError}` : agentControl ? agentControlHint : 'Checking whether agents can start and stop recordings…';
+}
+async function loadAgentControl() {
+  const revision = ++agentControlRevision;
+  try { const value = await api('/api/settings/agent-control'); if (revision === agentControlRevision) { agentControl = value; agentControlError = ''; } }
+  catch (error) { if (revision === agentControlRevision) { agentControl = null; agentControlError = error.message; } }
+  renderAgentControl();
+}
+$('agent-control').onchange = run(async () => {
+  const recording = $('agent-control').checked, revision = ++agentControlRevision; agentControlSaving = true; renderAgentControl();
+  try {
+    const saved = await api('/api/settings/agent-control', { method:'PUT', body:JSON.stringify({ recording }) });
+    if (revision === agentControlRevision) { agentControl = saved; agentControlError = ''; }
+    showMessage(saved.recording ? 'Claude Code and Codex can start and stop recordings.' : 'Claude Code and Codex can no longer start or stop recordings. A recording that is running continues.', 'info');
+  } finally { agentControlSaving = false; renderAgentControl(); }
 });
 // The meeting context pack: a glossary of terms for the local transcriber and
 // a brief with sources. Everything in it may come from an agent, so it is

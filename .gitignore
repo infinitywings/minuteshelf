@@ -22,11 +22,13 @@
 !/integrations/claude-code/plugins/minuteshelf/skills/
 !/integrations/claude-code/plugins/minuteshelf/skills/meeting-prep/
 !/integrations/claude-code/plugins/minuteshelf/skills/meeting-recall/
+!/integrations/claude-code/plugins/minuteshelf/skills/meeting-record/
 !/integrations/claude-code/plugins/minuteshelf/skills/meeting-summary/
 !/integrations/codex/
 !/integrations/codex/skills/
 !/integrations/codex/skills/meeting-prep/
 !/integrations/codex/skills/meeting-recall/
+!/integrations/codex/skills/meeting-record/
 !/integrations/codex/skills/meeting-summary/
 !/web/brand/
 !/.gitattributes
@@ -53,12 +55,15 @@
 !/integrations/claude-code/plugins/minuteshelf/.mcp.json
 !/integrations/claude-code/plugins/minuteshelf/skills/meeting-prep/SKILL.md
 !/integrations/claude-code/plugins/minuteshelf/skills/meeting-recall/SKILL.md
+!/integrations/claude-code/plugins/minuteshelf/skills/meeting-record/SKILL.md
 !/integrations/claude-code/plugins/minuteshelf/skills/meeting-summary/SKILL.md
 !/integrations/codex/README.md
 !/integrations/codex/skills/meeting-prep/SKILL.md
 !/integrations/codex/skills/meeting-recall/SKILL.md
+!/integrations/codex/skills/meeting-record/SKILL.md
 !/integrations/codex/skills/meeting-summary/SKILL.md
 !/mcp/minuteshelf-mcp.js
+!/mcp/recording-health.js
 !/native/AnalysisCredentials.swift
 !/native/AnalysisCredentialsCLI.swift
 !/native/AnalysisMedia.swift
@@ -80,6 +85,7 @@
 !/package.json
 !/public-files.json
 !/server/agent-access.js
+!/server/agent-control.js
 !/server/agent-inbox.js
 !/server/analysis-manager.js
 !/server/analysis-media.js
@@ -108,6 +114,7 @@
 !/test/MeetingArchiveShellTests.swift
 !/test/ModelCatalogTests.swift
 !/test/PlaybackWebKit.swift
+!/test/agent-control.test.js
 !/test/agent-inbox.test.js
 !/test/analysis-media.test.js
 !/test/analysis-providers.test.js
@@ -147,6 +154,7 @@
 !/tools/readme-demo-media.swift
 !/tools/render-readme-diagram.mjs
 !/tools/seed-readme-demo.mjs
+!/tools/test-agent-control.mjs
 !/tools/test-analysis-e2e.mjs
 !/tools/test-analysis-media-native.mjs
 !/tools/test-analysis-protocols.mjs

@@ -2,7 +2,7 @@
   "name": "minuteshelf",
   "displayName": "MinuteShelf",
   "version": "0.4.1",
-  "description": "Prepare MinuteShelf meetings with a glossary and brief, and answer questions or write summaries from meeting records with cited evidence.",
+  "description": "Prepare MinuteShelf meetings with a glossary and brief, start and stop recordings, and answer questions or write summaries from meeting records with cited evidence.",
   "author": {
     "name": "MinuteShelf"
   },

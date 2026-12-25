@@ -72,11 +72,11 @@ class SessionManager {
     if (!['screen', 'microphone'].includes(permission)) throw new Error('Invalid permission setting.');
     return this.native(['open-settings', '--permission', permission]);
   }
-  async ensurePermissions(microphone) {
+  async ensurePermissions(microphone, { request = true } = {}) {
     let state = await this.permissions();
     const screenNeeded = state.screenRecording !== 'granted';
     const microphoneNeeded = microphone && state.microphone !== 'granted';
-    if (screenNeeded || microphoneNeeded) state = await this.requestPermissions({ screen: screenNeeded, microphone: microphoneNeeded });
+    if (request && (screenNeeded || microphoneNeeded)) state = await this.requestPermissions({ screen: screenNeeded, microphone: microphoneNeeded });
     if (state.screenRecording !== 'granted') throw Object.assign(new Error('Allow Screen & System Audio Recording in System Settings, then check again. Restart the app if macOS asks you to.'), { statusCode: 403 });
     if (microphone && state.microphone !== 'granted') throw Object.assign(new Error('Allow microphone access in System Settings, or turn off Save microphone.'), { statusCode: 403 });
   }
@@ -89,7 +89,9 @@ class SessionManager {
     return { ...response, target, previewID };
   }
   // whileStarting(meetingId) runs once the recorder is launched, while it starts: work that must not delay the start.
-  async start(body, { whileStarting } = {}) {
+  // confirmedBy: the agent that started this recording ({ kind, name, version, at }), instead of the operator. Then no
+  // macOS permission dialog is opened. It never comes from `body`.
+  async start(body, { whileStarting, confirmedBy } = {}) {
     if (this.starting || this.store.active().length) throw Object.assign(new Error('A recording is already running.'), { statusCode: 409 });
     const target = captureTarget(body);
     const p = this.previews.get(body.previewID);
@@ -100,7 +102,7 @@ class SessionManager {
     this.starting = true;
     let meeting;
     try {
-      await this.ensurePermissions(body.microphone);
+      await this.ensurePermissions(body.microphone, { request: !confirmedBy });
       const available = await this.sources();
       const source = (target.kind === 'display' ? available.displays || [] : available.windows || []).find(value => value.id === target.id);
       if (!source) throw new Error(`The selected ${target.kind} is no longer available. Select another ${target.kind}.`);
@@ -108,7 +110,7 @@ class SessionManager {
       if (this.previews.get(body.previewID) !== p || p.expires < Date.now()) throw new Error('The preview expired during permission or device checks. Review and confirm the target again.');
       await this.beforeStart?.();
       const selection = { target, [target.kind]: source, microphone: body.microphone, microphoneID: body.microphone ? body.microphoneID : null,
-        systemAudio: body.systemAudio, userConfirmedAt: new Date().toISOString() };
+        systemAudio: body.systemAudio, ...(confirmedBy ? { confirmedBy } : { userConfirmedAt: new Date().toISOString() }) };
       const preset = { ...this.config.recording, fps: body.fps };
       meeting = this.store.create(selection, preset, body.title, { agentRead: body.agentRead });
       const args = ['record', '--dir', this.store.raw(meeting.id), `--${target.kind}`, String(target.id),
@@ -161,7 +163,7 @@ class SessionManager {
     if (!isLive(status)) throw Object.assign(new Error('The recording host is not running.'), { statusCode: 409 });
     const name = `${Date.now()}-${crypto.randomUUID()}.json`;
     const root = path.join(this.store.raw(id), 'control');
-    atomicWrite(path.join(root, 'inbox', name), JSON.stringify({ command, ...values }));
+    atomicWrite(path.join(root, 'inbox', name), JSON.stringify({ ...values, command }));
     const result = path.join(root, 'results', name);
     const until = Date.now() + 6000;
     while (Date.now() < until) {
@@ -175,8 +177,9 @@ class SessionManager {
     }
     throw new Error('The recording command has not been confirmed. Check the menu bar status.');
   }
-  async stop(id) {
-    await this.command(id, 'stop');
+  // by: the agent that asked ({ kind: 'agent', name }); the operator when absent.
+  async stop(id, { by } = {}) {
+    await this.command(id, 'stop', by ? { by } : {});
     const until = Date.now() + 20000;
     while (Date.now() < until) {
       const m = this.store.refresh(id);

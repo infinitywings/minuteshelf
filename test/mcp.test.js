@@ -22,8 +22,10 @@ const ID = { planning: '2026-11-01t10-00-00-000z-aaaaaaaa', standup: '2026-11-02
   wrongShape: '2026-11-08t12-00-00-000z-11111111', linkedAccess: '2026-11-09t12-00-00-000z-22222222' };
 const ACCESS_OFF = [ID.hidden, ID.damagedAccess, ID.wrongShape, ID.linkedAccess];
 const UPCOMING = 'u-0123456789abcdef0123456789abcdef';
-const READ_TOOLS = ['status', 'list_meetings', 'get_meeting', 'get_transcript', 'get_screens', 'search', 'list_upcoming', 'get_proposal'];
+const READ_TOOLS = ['status', 'list_meetings', 'get_meeting', 'get_transcript', 'get_screens', 'search', 'list_upcoming', 'get_proposal', 'recording_status'];
 const WRITE_TOOLS = ['propose_upcoming_meeting', 'propose_context'];
+// They send the app a command. Starting, bookmarking and stopping act once per call; listing can be repeated.
+const CONTROL_TOOLS = ['list_recordable', 'start_recording', 'stop_recording', 'add_bookmark'];
 const LINES = 450;
 
 function write(file, value) { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, typeof value === 'string' ? value : JSON.stringify(value)); }
@@ -158,7 +160,7 @@ function snapshot(...roots) {
   return entries;
 }
 
-test('lists the eight read tools and two proposal tools with object input schemas, over the legacy handshake', async t => {
+test('lists the read tools, the proposal tools and the recording tools with object input schemas, over the legacy handshake', async t => {
   const server = start(t, fixture(t).link);
   const init = await server.request('initialize', { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'test', version: '1' } });
   assert.equal(init.result.protocolVersion, '2025-11-25');
@@ -166,12 +168,12 @@ test('lists the eight read tools and two proposal tools with object input schema
   assert.deepEqual(init.result.capabilities, { tools: { listChanged: false } });
   server.notify('notifications/initialized');
   const tools = (await server.request('tools/list')).result.tools;
-  assert.deepEqual(tools.map(tool => tool.name).sort(), [...READ_TOOLS, ...WRITE_TOOLS].sort());
+  assert.deepEqual(tools.map(tool => tool.name).sort(), [...READ_TOOLS, ...WRITE_TOOLS, ...CONTROL_TOOLS].sort());
   for (const tool of tools) {
-    // A proposal tool adds one inbox file and never changes or removes data.
+    // A proposal or recording tool adds one file and never changes or removes data.
     assert.equal(tool.annotations.readOnlyHint, READ_TOOLS.includes(tool.name), tool.name);
     assert.equal(tool.annotations.destructiveHint, false, tool.name);
-    assert.equal(tool.annotations.idempotentHint, true, tool.name);
+    assert.equal(tool.annotations.idempotentHint, !CONTROL_TOOLS.slice(1).includes(tool.name), tool.name);
     assert.equal(tool.inputSchema.type, 'object', tool.name);
     assert.equal(tool.inputSchema.additionalProperties, false, tool.name);
     for (const schema of Object.values(tool.inputSchema.properties)) assert.doesNotMatch(JSON.stringify(schema), /path|file/i, `${tool.name} takes no path`);
@@ -191,7 +193,7 @@ test('serves modern per-request metadata, discovery and version errors', async t
     assert.ok(Number.isInteger(result.ttlMs) && result.ttlMs >= 0);
     assert.equal(result.cacheScope, 'private');
   }
-  assert.equal(listed.result.tools.length, READ_TOOLS.length + WRITE_TOOLS.length);
+  assert.equal(listed.result.tools.length, READ_TOOLS.length + WRITE_TOOLS.length + CONTROL_TOOLS.length);
   const status = await server.request('tools/call', { name: 'status', arguments: {} }, MODERN);
   assert.equal(status.result.resultType, 'complete');
   assert.equal(status.result.isError, false);
@@ -874,7 +876,8 @@ test('the desktop service writes the agent contract atomically, only when it cha
   fs.mkdirSync(real); fs.symlinkSync(real, link);
   writeAgentContract(link);
   const written = JSON.parse(fs.readFileSync(file, 'utf8'));
-  assert.deepEqual(written, { schemaVersion: 1, appVersion: require('../package.json').version, dataDirectory: real });
+  assert.deepEqual(written, { schemaVersion: 1, appVersion: require('../package.json').version, dataDirectory: real,
+    control: { schemaVersion: 1, directory: 'agent-control', kinds: ['sources', 'start', 'stop', 'bookmark'], ttlSeconds: 60, maxRequestBytes: 65536, maxWaiting: 20 } });
   const past = new Date('2020-01-01T00:00:00Z'); fs.utimesSync(file, past, past);
   const inode = fs.statSync(file).ino;
   writeAgentContract(link);
@@ -886,19 +889,19 @@ test('the desktop service writes the agent contract atomically, only when it cha
   assert.deepEqual(fs.readdirSync(real), ['agent-contract.json'], 'no temporary file is left behind');
 });
 
-test('the app bundle ships the MCP server at the fixed launch path, with Node built-ins only', async () => {
+test('the app bundle ships the MCP server at the fixed launch path, with only Node built-ins and shipped MCP files', async () => {
   const { shippedFiles, mcpFiles } = await import('../tools/bundle-policy.mjs');
   assert.ok(shippedFiles().includes('Contents/Resources/runtime/mcp/minuteshelf-mcp.js'));
   const { builtinModules } = require('node:module');
   for (const file of mcpFiles) {
     const source = fs.readFileSync(path.join(__dirname, '..', file), 'utf8');
     for (const [, specifier] of source.matchAll(/\brequire\(\s*['"]([^'"]+)['"]\s*\)/g)) {
-      assert.ok(builtinModules.includes(specifier.replace(/^node:/, '')), `${file} requires ${specifier}`);
+      assert.ok(builtinModules.includes(specifier.replace(/^node:/, '')) || mcpFiles.includes(path.posix.join('mcp', specifier)), `${file} requires ${specifier}`);
     }
   }
 });
 
-// ---------- Proposals: the server's only write ----------
+// ---------- Proposals ----------
 
 const pendingFiles = root => fs.readdirSync(path.join(root, 'agent-inbox', 'pending')).sort();
 const contextArgs = (extra = {}) => ({ meeting_id: ID.planning, glossary: [{ term: 'SINDy', aliases: ['cindy'], kind: 'term', weight: 5 }], brief_markdown: 'Agenda', client_request_id: 'req-1', ...extra });

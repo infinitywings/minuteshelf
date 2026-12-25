@@ -253,7 +253,7 @@ try {
     const stopped = await fixture('normal', 2);
     assert.equal(stopped.final.state, 'recorded');
     assert.equal(stopped.final.endedBy, 'operator', 'a Stop command is recorded as the operator ending the recording');
-    assert.equal(stopped.final.endDetail, undefined);
+    assert.equal(stopped.final.endDetail, undefined); assert.equal(stopped.final.endedByAgent, undefined);
     assert(stopped.statuses.every(status => status.state !== 'recording' || Number.isFinite(status.freeBytes)), 'status reports free space');
     // Free space falls below the recorder's 100 MB limit 3 s after the start.
     const full = await fixture('low-disk', 10);

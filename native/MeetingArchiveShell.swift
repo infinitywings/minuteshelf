@@ -70,6 +70,8 @@ protocol RecordingNotifier: AnyObject {
     // Recording ID, then "picture", "microphone" or "system".
     private var watches: [String: [String: Watch]] = [:]
     private var known: Set<String>?
+    // Recordings whose start needs no notice, or had one.
+    private var announced: Set<String> = []
     private var authorizationRequested = false
     // Recordings seen recording or paused, so their end can be checked.
     private var ongoing: Set<String> = []
@@ -91,6 +93,17 @@ protocol RecordingNotifier: AnyObject {
         if let known, !ids.subtracting(known).isEmpty, !authorizationRequested {
             authorizationRequested = true
             notifier.requestAuthorization()
+        }
+        // An agent started it, not the operator: say so once it records. A
+        // recording found when the app opens is not news.
+        if known == nil { announced = ids }
+        announced.formIntersection(ids)
+        for recording in active where recording["status"] as? String == "recording" {
+            guard let id = recording["id"] as? String, !announced.contains(id) else { continue }
+            announced.insert(id)
+            guard let agent = recording["startedBy"] as? String, !agent.isEmpty else { continue }
+            notifier.post(identifier: "started-" + id, title: "Recording started",
+                body: "Recording started by \(agent): \(recording["title"] as? String ?? "Meeting"). To stop it, use MinuteShelf or its menu bar item.")
         }
         known = ids
         watches = watches.filter { ids.contains($0.key) }
@@ -157,14 +170,15 @@ protocol RecordingNotifier: AnyObject {
         (manifest["capture"] as? [String: Any])?["state"] as? String == "needs-recovery"
             || !((manifest["interruptedTail"] as? [Any])?.isEmpty ?? true)
     }
-    // A recording the operator did not stop is announced. A Stop is announced
+    // A recording that nobody stopped, neither the operator nor an agent, is
+    // announced. A Stop is announced
     // only when its save left media that needs recovery.
     func ended(_ manifest: [String: Any]) {
         guard let id = manifest["id"] as? String else { return }
         let title = manifest["title"] as? String ?? "Meeting"
         let capture = manifest["capture"] as? [String: Any] ?? [:]
         let recovery = Self.needsRecovery(manifest)
-        guard capture["endedBy"] as? String != "operator" else {
+        guard !["operator", "agent"].contains(capture["endedBy"] as? String ?? "") else {
             if recovery {
                 notifier.post(identifier: "ended-" + id, title: "Recording needs recovery",
                     body: "“\(title)” was stopped, but saving did not finish. Unfinished media was kept: open the meeting in MinuteShelf to recover it.")

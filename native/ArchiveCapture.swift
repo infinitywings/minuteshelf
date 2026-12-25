@@ -285,7 +285,7 @@ final class ArchiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     let directory: URL
     let queue = DispatchQueue(label: "meeting.archive.media")
     let controlQueue = DispatchQueue(label: "meeting.archive.control")
-    // Guards the six fields below, shared by the media and control queues.
+    // Guards the fields below, to endDetail, shared by the media and control queues.
     let controlLock = NSLock()
     var latestStatus: [String: Any] = [:]
     var statusRefreshedAt: CMTime?
@@ -294,9 +294,11 @@ final class ArchiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     var stopWatchdogArmed = false
     var finalStatusWritten = false
     // Why the recording ended, for its final status: who asked it to stop
-    // ("operator" or "signal"; nil when the recorder ended it), and the first
+    // ("operator", "agent" or "signal"; nil when the recorder ended it), the
+    // agent's name when one did, and the first
     // error that ended it. Guarded by controlLock.
     var stopRequestedBy: String?
+    var stopAgentName: String?
     var endDetail: String?
     var commandsInFlight: Set<String> = [] // controlQueue only
     var stopTimeout: Double { fixtureMode ? 5 : 15 }
@@ -667,7 +669,10 @@ final class ArchiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
             let object = try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any] ?? [:]
             let result = directory.appendingPathComponent("control/results/" + name)
             if object["command"] as? String == "stop" {
-                requestStop()
+                // An agent's stop names the agent; anything else is the operator's.
+                let by = object["by"] as? [String: Any]
+                if by?["kind"] as? String == "agent", let name = by?["name"] as? String, !name.isEmpty { requestStop(by: "agent", name: String(name.prefix(100))) }
+                else { requestStop() }
                 try atomicJSON(["ok": true], at: result)
                 try FileManager.default.removeItem(at: url)
                 continue
@@ -687,14 +692,15 @@ final class ArchiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
             }
         }
     }
-    func requestStop(by requester: String = "operator") {
-        controlLock.lock(); if stopRequestedBy == nil && !stopping { stopRequestedBy = requester }; controlLock.unlock()
+    func requestStop(by requester: String = "operator", name: String? = nil) {
+        controlLock.lock(); if stopRequestedBy == nil && !stopping { stopRequestedBy = requester; stopAgentName = name }; controlLock.unlock()
         armStopWatchdog(); queue.async { self.stop() }
     }
     // Any queue, under controlLock: how the recording ended, for its final status.
     func endFields() -> [String: Any] {
         var fields: [String: Any] = ["endedBy": stopRequestedBy ?? "recorder"]
         if let endDetail = endDetail { fields["endDetail"] = endDetail }
+        if let stopAgentName = stopAgentName { fields["endedByAgent"] = stopAgentName }
         return fields
     }
     // Any queue. Once armed, the recorder exits within stopTimeout even if
@@ -1457,6 +1463,7 @@ func microphones() -> [AVCaptureDevice] {
             case "list":
                 try requireScreenPermission()
                 let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
+                let defaultMicrophone = AVCaptureDevice.default(for: .audio)?.uniqueID
                 emit(["windows": content.windows.filter { $0.frame.width > 100 && $0.frame.height > 100 }.map {
                     ["id": $0.windowID, "title": $0.title ?? "", "app": $0.owningApplication?.applicationName ?? "",
                      "bundleID": $0.owningApplication?.bundleIdentifier ?? "", "widthPoints": $0.frame.width, "heightPoints": $0.frame.height] as [String: Any]
@@ -1464,7 +1471,7 @@ func microphones() -> [AVCaptureDevice] {
                     let screen = NSScreen.screens.first { ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == display.displayID }
                     return ["id": display.displayID, "name": screen?.localizedName ?? "Display \(display.displayID)",
                         "widthPixels": display.width, "heightPixels": display.height] as [String: Any]
-                }, "microphones": microphones().map { ["id": $0.uniqueID, "name": $0.localizedName] }])
+                }, "microphones": microphones().map { ["id": $0.uniqueID, "name": $0.localizedName, "default": $0.uniqueID == defaultMicrophone] as [String: Any] }])
             case "preview":
                 try requireScreenPermission()
                 let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: false)

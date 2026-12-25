@@ -8,6 +8,7 @@ const readline = require('node:readline');
 const { spawnSync } = require('node:child_process');
 const { createRecorderServer } = require('../server/index');
 const { atomicWrite } = require('../server/archive-store');
+const { CONTRACT: controlContract } = require('../server/agent-control');
 
 function appVersion() {
   // Development: package.json. App bundle: Resources/build-info.json above runtime/.
@@ -20,7 +21,7 @@ function appVersion() {
 // only when its content differs, so an unchanged start leaves the file alone.
 function writeAgentContract(dataDir) {
   const file = path.join(dataDir, 'agent-contract.json');
-  const content = JSON.stringify({ schemaVersion: 1, appVersion: appVersion(), dataDirectory: fs.realpathSync(dataDir) }, null, 2) + '\n';
+  const content = JSON.stringify({ schemaVersion: 1, appVersion: appVersion(), dataDirectory: fs.realpathSync(dataDir), control: controlContract }, null, 2) + '\n';
   let current = null;
   try { current = fs.readFileSync(file, 'utf8'); } catch (error) { if (error.code !== 'ENOENT') throw error; }
   if (current !== content) atomicWrite(file, content);
@@ -76,6 +77,7 @@ function startDesktopServer(options = {}) {
     closing = true;
     runtime.server.shuttingDown = true;
     runtime.inbox.stop();
+    runtime.control.stop();
     try { await runtime.analysis.shutdown(); } catch (error) { console.error(`Analysis shutdown: ${error.message}`); }
     // Finish in-flight writes. A stuck media download must not hang app exit.
     const timer = setTimeout(() => runtime.server.closeAllConnections(), graceMs);
@@ -123,7 +125,8 @@ function startDesktopServer(options = {}) {
       nodeVersion: process.version, nodeExecPath: process.execPath });
     // Agent proposals: only once the app has its address, then every few seconds,
     // a few small files at a time, never while recording. Failures are logged.
-    if (!closing) runtime.inbox.start(options.inboxIntervalMs);
+    // Agents' recording requests: also while recording.
+    if (!closing) { runtime.inbox.start(options.inboxIntervalMs); runtime.control.start(); }
   });
   return { ...runtime, shutdown };
 }

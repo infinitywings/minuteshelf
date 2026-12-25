@@ -143,9 +143,10 @@ Screen analysis currently samples a bounded set of images from the saved video. 
 
 ## Use with Claude Code and Codex
 
-MinuteShelf includes an MCP server, a Claude Code plugin and Codex skills, so you can prepare meetings with Claude Code or Codex and ask about them afterwards. Three skills come with it:
+MinuteShelf includes an MCP server, a Claude Code plugin and Codex skills, so you can prepare meetings with Claude Code or Codex, start and stop recordings from the chat, and ask about meetings afterwards. Four skills come with it:
 
 - **meeting-prep** prepares a meeting. The agent gathers background from the calendar, mail, documents and earlier meetings you point it to, then gives MinuteShelf a context pack: a glossary of names, acronyms and terms, spelled as they should appear in the transcript, and a brief with its sources.
+- **meeting-record** records. Open the meeting, then ask the agent to start: it records the window you name, or your Zoom meeting, tells you what is being recorded, reports problems when it checks, and stops when you say so. MinuteShelf then makes a transcript if its speech provider is ready, and the agent reads it.
 - **meeting-recall** finds meetings and answers questions from the transcript, screen events and your notes. Every answer cites evidence ids, such as `t000123` for a transcript line and `v000004` for a screen event.
 - **meeting-summary** writes or checks a summary of one meeting in the chat, with the same evidence rules as the app's own analysis.
 
@@ -157,7 +158,9 @@ Each meeting's **Files** tab has a switch, **Claude Code and Codex can read this
 
 **What a glossary can get wrong.** A term can replace a word or a name that sounds like it. In a test recording with the term SINDy in the glossary, the spoken name Cindy was written as SINDy. Leave out terms that sound like ordinary words or like names that will also be spoken. In the analysis, transcript lines decoded with the glossary carry a **Glossary** mark: check names and terms in them against the audio.
 
-The agents can add a prepared meeting and a context pack, and MinuteShelf checks each one before applying it. They cannot change recordings or save a summary, notes or to-dos back to MinuteShelf. Content from meetings is treated as data, and the skills tell the agent never to send, invite, post or edit anything elsewhere because of it unless you ask in the chat. See [setup steps](docs/INSTALL.md#use-with-claude-code-and-codex).
+**Recording from an agent.** MinuteShelf must be open. An agent's start needs no confirmation in the app; MinuteShelf shows its menu bar item, a notification and, on the meeting, which agent started it. It refuses when a recording already runs, a macOS permission is missing or less than 5 GB is free, and it never opens a permission dialog for an agent. To list what can be recorded, the agent sees the titles of the windows on your screen. To turn all of this off, switch off **Claude Code and Codex can start and stop recordings** on any meeting's **Files** tab.
+
+The agents can also add a prepared meeting and a context pack, and MinuteShelf checks each one before applying it. They cannot change or delete a saved recording or save a summary, notes or to-dos back to MinuteShelf. Content from meetings is treated as data, and the skills tell the agent never to send, invite, post or edit anything elsewhere because of it unless you ask in the chat. See [setup steps](docs/INSTALL.md#use-with-claude-code-and-codex).
 
 ## Your archive, on disk
 

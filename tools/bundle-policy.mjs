@@ -13,7 +13,7 @@ export const appIdentity = Object.freeze({
 });
 
 export const runtimeModules = Object.freeze([
-  'server/agent-access.js', 'server/agent-inbox.js',
+  'server/agent-access.js', 'server/agent-control.js', 'server/agent-inbox.js',
   'server/analysis-manager.js', 'server/analysis-media.js',
   'server/analysis-providers.js', 'server/analysis-settings.js',
   'server/archive-config.js', 'server/archive-session.js',
@@ -25,8 +25,8 @@ export const runtimeModules = Object.freeze([
   'server/meeting-lifecycle.js', 'server/project-store.js', 'server/upcoming.js',
   'tools/desktop-server.js'
 ]);
-// The read-only MCP server agents start with the bundled Node. Node built-ins only.
-export const mcpFiles = Object.freeze(['mcp/minuteshelf-mcp.js']);
+// The MCP server agents start with the bundled Node. Node built-ins only. The page also loads recording-health.js.
+export const mcpFiles = Object.freeze(['mcp/minuteshelf-mcp.js', 'mcp/recording-health.js']);
 // What connects Claude Code and Codex to the MCP server: a local Claude Code
 // marketplace with the plugin, and the Codex instructions and skills.
 export const integrationFiles = Object.freeze([
@@ -35,10 +35,12 @@ export const integrationFiles = Object.freeze([
   'integrations/claude-code/plugins/minuteshelf/.mcp.json',
   'integrations/claude-code/plugins/minuteshelf/skills/meeting-prep/SKILL.md',
   'integrations/claude-code/plugins/minuteshelf/skills/meeting-recall/SKILL.md',
+  'integrations/claude-code/plugins/minuteshelf/skills/meeting-record/SKILL.md',
   'integrations/claude-code/plugins/minuteshelf/skills/meeting-summary/SKILL.md',
   'integrations/codex/README.md',
   'integrations/codex/skills/meeting-prep/SKILL.md',
   'integrations/codex/skills/meeting-recall/SKILL.md',
+  'integrations/codex/skills/meeting-record/SKILL.md',
   'integrations/codex/skills/meeting-summary/SKILL.md'
 ]);
 export const webFiles = Object.freeze([

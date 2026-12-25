@@ -60,7 +60,7 @@ function meeting(id, notes = `Notes ${id}`, title = id) {
     selection:{ window:{ app:'Test', title:'Test' }, systemAudio:false }, preset:{ fps:15 }, capture:{}, timeline:{ originPTS:{ seconds:0 } },
     segments:[], recovered:[], gaps:[], interruptedTail:[], bookmarks:[] } };
 }
-function harness(handler = () => { throw new Error('Unexpected request'); }, { native = false, trash = () => [], playback = () => ({ status:'ready',path:'exports/prepared/recording.m4a' }), agentAccess = () => ({ read:true, updatedAt:null }), agentDefault = () => ({ read:true, updatedAt:null }), artifacts = () => ({ folder:'/test', documents:[], entries:[], exports:[], generatedContentAvailable:false }), contextPack = () => null, upcoming = () => [] } = {}) {
+function harness(handler = () => { throw new Error('Unexpected request'); }, { native = false, trash = () => [], playback = () => ({ status:'ready',path:'exports/prepared/recording.m4a' }), agentAccess = () => ({ read:true, updatedAt:null }), agentControl = () => ({ recording:true }), agentDefault = () => ({ read:true, updatedAt:null }), artifacts = () => ({ folder:'/test', documents:[], entries:[], exports:[], generatedContentAvailable:false }), contextPack = () => null, upcoming = () => [] } = {}) {
   const elements = new Map(), timers = new Map(), listeners = new Map(); let timerId = 0, clock = 0;
   const document = {};
   document.body = new Element('body', document); document.activeElement = document.body;
@@ -81,6 +81,7 @@ function harness(handler = () => { throw new Error('Unexpected request'); }, { n
       else if (url.endsWith('/playback')) data = await playback(url, options);
       else if (url.endsWith('/agent-access') && !options.method) data = await agentAccess(url);
       else if (url === '/api/settings/agent-access-default' && !options.method) data = await agentDefault(url);
+      else if (url === '/api/settings/agent-control' && !options.method) data = await agentControl(url);
       else if (url.endsWith('/context-pack') && !options.method) data = await contextPack(url);
       else if (url === '/api/upcoming') data = await upcoming();
       else data = await handler(url, options);
@@ -90,6 +91,7 @@ function harness(handler = () => { throw new Error('Unexpected request'); }, { n
     }
   });
   const source = fs.readFileSync(path.join(__dirname, '../web/recorder.js'), 'utf8');
+  vm.runInContext(fs.readFileSync(path.join(__dirname, '../mcp/recording-health.js'), 'utf8'), context); // Loaded first, as in recorder.html.
   // Run the actual controller and event handlers, excluding its network bootstrap.
   vm.runInContext(source.slice(0, source.lastIndexOf('(async () =>')), context);
   const run = code => vm.runInContext(code, context);
@@ -2401,6 +2403,27 @@ test('the default for new meetings is changed on the Files card', async () => {
   assert.equal(box.checked, true); box.checked = false; await box.onchange();
   assert.deepEqual(saves, [{ read:false }]);
   assert.match(ui.get('message').textContent, /New meetings will not be readable by Claude Code and Codex/);
+});
+
+test('agents\' recording control is one switch for the data folder, unknown until the server answers', async () => {
+  const html = fs.readFileSync(path.join(__dirname, '../web/recorder.html'), 'utf8'), saves = [];
+  assert.match(/<section class="card agent-access-card">[\s\S]*?<\/section>/.exec(html)[0], /<input id="agent-control" type="checkbox" disabled> Claude Code and Codex can start and stop recordings<\/label>/);
+  assert.ok(html.indexOf('/recording-health.js') < html.indexOf('/recorder.js'), 'the shared rules load before the page that uses them');
+  const answers = [{ httpStatus:500, error:'Disk error' }, { recording:true }];
+  const ui = harness((url, options) => { if (url === '/api/settings/agent-control' && options.method === 'PUT') { saves.push(JSON.parse(options.body)); return saves.at(-1); } throw new Error(url); }, { agentControl:() => answers.shift() });
+  const box = ui.get('agent-control');
+  await ui.run('loadAgentControl()');
+  assert.equal(box.indeterminate, true); assert.equal(box.checked, false); assert.equal(box.disabled, true); assert.match(ui.get('agent-control-state').textContent, /Disk error/);
+  await ui.run('loadAgentControl()'); assert.equal(box.checked, true); assert.equal(box.disabled, false);
+  box.checked = false; await box.onchange();
+  assert.deepEqual(saves, [{ recording:false }]); assert.equal(box.checked, false); assert.match(ui.get('message').textContent, /can no longer start or stop recordings/);
+});
+
+test('a meeting says which agent started and stopped it, and an agent\'s Stop is not an unexpected end', () => {
+  const ui = harness(), value = meeting('A'); value.startedBy = 'Claude Code'; value.stoppedBy = 'Codex'; value.manifest.capture = { endedBy:'agent', endedByAgent:'codex' };
+  ui.load(value);
+  assert.match(ui.get('target').textContent, / · Started by Claude Code · Stopped by Codex$/); assert.equal(ui.get('ended-notice').hidden, true);
+  ui.load(meeting('B')); assert.doesNotMatch(ui.get('target').textContent, /by/);
 });
 
 test('agent access loads on its own: a failed file list does not hide it, and it is unknown until confirmed', async () => {
