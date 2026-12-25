@@ -35,6 +35,8 @@ export function unlockKeychain(keychain, passwordFile = path.join(path.dirname(k
   security('unlock-keychain', '-p', fs.readFileSync(passwordFile, 'utf8').trim(), keychain);
 }
 
+export function lockKeychain(keychain) { security('lock-keychain', keychain); }
+
 // A self-signed certificate is never "valid" to find-identity -v, so list all.
 export function findIdentity(keychain, name) {
   const matches = new Map([...security('find-identity', '-p', 'codesigning', keychain).matchAll(/^\s*\d+\) ([0-9A-F]{40}) "(.+)"/gm)]
@@ -46,22 +48,26 @@ export function findIdentity(keychain, name) {
 
 // An identity that exists but cannot be used is an error. Falling back to
 // ad-hoc signing there would silently drop the grants it was made to keep.
+// The keychain is left locked: call unlock() to sign and lock() afterwards.
 export function resolveSigning(env = process.env, layout = signingLayout()) {
   const developer = env.MEETING_SIGN_IDENTITY?.trim(), named = env.MINUTESHELF_SIGN_IDENTITY?.trim(), namedKeychain = env.MINUTESHELF_SIGN_KEYCHAIN?.trim();
   if (developer && developer !== '-') {
     if (named || namedKeychain) throw new Error('Set MEETING_SIGN_IDENTITY or MINUTESHELF_SIGN_IDENTITY, not both.');
     if (!developer.startsWith('Developer ID Application:')) throw new Error('MEETING_SIGN_IDENTITY must name a Developer ID Application certificate.');
-    return { kind: 'developer-id', identity: developer, arguments: ['--sign', developer, '--timestamp'], unlock() {} };
+    return { kind: 'developer-id', identity: developer, hardened: true, arguments: ['--sign', developer, '--timestamp'], unlock() {}, lock() {} };
   }
-  const adhoc = { kind: 'adhoc', identity: '-', arguments: ['--sign', '-'], unlock() {} };
+  const adhoc = { kind: 'adhoc', identity: '-', hardened: false, arguments: ['--sign', '-'], unlock() {}, lock() {} };
   if (developer === '-' || (named === '-' && !namedKeychain)) return adhoc;
   if (Boolean(named) !== Boolean(namedKeychain)) throw new Error('Set MINUTESHELF_SIGN_IDENTITY and MINUTESHELF_SIGN_KEYCHAIN together.');
   if (!named && !fs.existsSync(layout.keychain)) return adhoc;
   const keychain = namedKeychain ? path.resolve(namedKeychain) : layout.keychain, identity = named || localIdentityName;
-  const unlock = () => unlockKeychain(keychain);
+  const unlock = () => unlockKeychain(keychain), lock = () => lockKeychain(keychain);
+  let certificateSHA1;
   unlock();
-  const certificateSHA1 = findIdentity(keychain, identity);
-  return { kind: 'local-identity', identity, certificateSHA1, unlock,
+  try { certificateSHA1 = findIdentity(keychain, identity); } finally { lock(); }
+  // --keychain is enough for codesign to find the identity, and checking a
+  // signature reads the certificate inside it: no search list entry is needed.
+  return { kind: 'local-identity', identity, hardened: true, certificateSHA1, unlock, lock,
     arguments: ['--sign', certificateSHA1, '--keychain', keychain, '--timestamp=none'] };
 }
 
@@ -80,7 +86,9 @@ export function checkBundleSignature(app, information) {
   };
   for (const relative of binaryFiles) {
     const binary = path.join(app, relative);
-    verify(binary); validateBinarySignature(relative, signatureOutput(binary, '-r-'), information);
+    verify(binary);
+    validateBinarySignature(relative, { display: signatureOutput(binary, '--verbose=4'), requirements: signatureOutput(binary, '-r-'),
+      entitlements: signatureOutput(binary, '--entitlements', '-', '--xml') }, information);
   }
   verify('--deep', app);
   return validateAppSignature(signatureOutput(app, '--verbose=4'), signatureOutput(app, '-r-'), information);
