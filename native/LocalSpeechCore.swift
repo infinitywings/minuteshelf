@@ -391,15 +391,15 @@ struct SpeechWindowPlanner {
 
 /// Whether nobody could have said `text` in `speechMs` of sound, `audibleMs` of it above the pause threshold: the model
 /// sometimes writes a fluent sentence for a noise burst. The line is marked for review, never removed.
-/// The span says nothing about the text when quiet speech lies around it, below the threshold: a click or a loud syllable
-/// then gives a span of a block or two, and a few such peaks give a longer span that is mostly quiet. So a span is
-/// evidence only from 400 ms on and when at least a quarter of it is audible. On synthesized speech whose
-/// peaks just crossed the threshold, 14-33 % of the longer spans was audible; in noise bursts it was over 85 %.
+/// The span says nothing about the text when it is a block or two long: a click or one loud syllable over quiet
+/// speech gives that. So a span is evidence only from 400 ms on. How much of the span is audible does not decide it:
+/// the real noise burst that prompted this rule was 19 % audible (840 ms span, 160 ms above the threshold), and
+/// quiet real speech measured 8-33 %. A wrong mark on quiet speech costs a review flag; a missed one hides a made-up line.
 /// Fast speech reaches about 6 English words or 8 Chinese characters a second; the ceilings are 7 and 10, and a
 /// mixed line needs the sum of both. The half second of allowance covers quiet syllables outside the audible range and
 /// keeps short utterances. A word joined by apostrophes, periods or hyphens counts once.
 func speechImplausible(text: String, speechMs: Double, audibleMs: Double) -> Bool {
-    guard speechMs >= 400, audibleMs >= speechMs / 4 else { return false }
+    guard speechMs >= 400 else { return false }
     let wordsPerSecond = 7.0, charactersPerSecond = 10.0, allowanceSeconds = 0.5
     func count(_ pattern: String) -> Double { Double(text.matches(of: try! Regex(pattern)).count) }
     let characters = count(#"[[\p{Han}\p{Hiragana}\p{Katakana}]&&\p{L}]"#) // \p{Han} alone also matches 。 and 、

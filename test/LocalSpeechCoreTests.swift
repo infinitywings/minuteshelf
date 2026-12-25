@@ -166,7 +166,7 @@ import Foundation
         }
         for text in [sentence, chinese] {
             try check(!marks(text, 20) && !marks(text, 320), "a span of a few blocks says nothing about the text")
-            try check(!marks(text, 900, audible: 40) && marks(text, 900, audible: 300), "a span that is mostly quiet says nothing about the text")
+            try check(marks(text, 840, audible: 160) && marks(text, 900, audible: 300), "a burst that is mostly quiet inside its span is still marked (the real case: 160 of 840 ms audible)")
         }
         for seconds in [1, 2, 5, 16] {
             try check(!marks(words(6 * seconds), Double(seconds) * 1000), "very fast English (6 words/s) is not marked over \(seconds) s")
@@ -186,7 +186,8 @@ import Foundation
         }
         let loud = [Int16](repeating: 3000, count: 320)
         try check(try !marked(quiet(2.4) + loud + quiet(0.9)), "one click over quiet speech does not mark its line")
-        try check(try !marked(quiet(1.4) + loud + quiet(0.38) + loud + quiet(0.38) + loud + quiet(0.9)), "clicks 0.4 s apart over quiet speech do not mark its line")
+        try check(try marked(quiet(1.4) + loud + quiet(0.38) + loud + quiet(0.38) + loud + quiet(0.9)), "peaks that span 0.8 s mark a 14-word line: the line is kept, only flagged")
+        try check(try marked(quiet(0.5735) + speech(0.12) + quiet(0.68) + speech(0.04) + quiet(0.9)), "the real burst pattern (loud start, quiet middle, loud end over 840 ms) marks a 14-word line")
         try check(try !marked(quiet(3.4)), "quiet speech without any audible block does not mark its line")
         try check(try marked(quiet(0.5735) + speech(0.84) + quiet(0.9)), "an 840 ms burst marks a 14-word line")
     }
