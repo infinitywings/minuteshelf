@@ -51,6 +51,13 @@ export const binaryFiles = Object.freeze([
   ...['archivecap', 'archive-export', 'analysis-media', 'local-speech'].map(name => `Contents/Resources/runtime/.build/${name}`)
 ]);
 
+// Changing one of these makes macOS treat the signed file as a new program.
+const signingIdentifiers = {
+  'Contents/MacOS/MeetingArchive': appIdentity.identifier,
+  'Contents/Resources/runtime/.build/archivecap': 'local.meetingarchive.recorder',
+  'Contents/Resources/runtime/.build/local-speech': 'local.meetingarchive.local-speech'
+};
+
 export function shippedFiles({ signed = true } = {}) {
   return [
     'Contents/Info.plist', 'Contents/Resources/LICENSE',
@@ -72,7 +79,8 @@ export function validateBuildInformation(information, expectedVersion) {
   if (expectedVersion !== undefined) assert.equal(information.version, expectedVersion, 'Bundle and package.json versions differ; rebuild before packaging');
   assert.equal(information.architecture, 'arm64');
   assert.equal(information.minimumMacOS, '15.0');
-  assert(['adhoc', 'developer-id'].includes(information.signing?.kind), 'Unknown signing state');
+  assert(['adhoc', 'local-identity', 'developer-id'].includes(information.signing?.kind), 'Unknown signing state');
+  if (information.signing.kind === 'local-identity') assert.match(information.signing.certificateSHA1, /^[a-f0-9]{40}$/, 'A local identity must be recorded by its certificate');
   assert.equal(information.signing.notarization, 'not-submitted', 'This packager does not submit or claim notarization');
   assert.deepEqual([...information.runtimeModules].sort(), [...runtimeModules].sort(), 'Runtime modules differ from the explicit shipping policy');
   return information;
@@ -89,6 +97,23 @@ export function validateBundlePlist(plist, information) {
   assert.equal(plist.MeetingArchiveDistribution, information.signing.kind);
 }
 
+function designatedRequirement(output) {
+  return /^#?\s*designated => (.+)$/m.exec(output)?.[1]?.trim();
+}
+// codesign prints an identifier without quotes when it is a single plain word.
+function assertCertificateRequirement(requirements, identifier, information) {
+  const suffix = ` and certificate leaf = H"${information.signing.certificateSHA1}"`;
+  const designated = designatedRequirement(requirements);
+  assert([`identifier "${identifier}"${suffix}`, `identifier ${identifier}${suffix}`].includes(designated),
+    `${identifier} must be bound to its identifier and the signing certificate, not to: ${designated}`);
+}
+// Only a local identity adds a promise here: every helper keeps the same
+// requirement in the next build.
+export function validateBinarySignature(relative, requirements, information) {
+  if (information.signing.kind !== 'local-identity') return;
+  assertCertificateRequirement(requirements, signingIdentifiers[relative] || relative.split('/').at(-1), information);
+}
+
 export function validateAppSignature(display, requirements, information) {
   assert.match(display, /^Identifier=local\.meetingarchive\.app$/m, 'Signature must use the existing bundle identity');
   const cdhash = /^CDHash=([a-f0-9]{40})$/m.exec(display)?.[1];
@@ -97,8 +122,10 @@ export function validateAppSignature(display, requirements, information) {
     assert.match(display, /^Signature=adhoc$/m, 'Build metadata and actual signing type differ');
     // Ad-hoc grants are tied to this build. Do not replace the requirement with
     // a broad identifier-only rule to try to keep TCC/Keychain permissions.
-    const designated = /^#?\s*designated => (.+)$/m.exec(requirements)?.[1]?.trim();
-    assert.equal(designated, `cdhash H"${cdhash}"`, 'Ad-hoc signing must keep its build-specific designated requirement');
+    assert.equal(designatedRequirement(requirements), `cdhash H"${cdhash}"`, 'Ad-hoc signing must keep its build-specific designated requirement');
+  } else if (information.signing.kind === 'local-identity') {
+    assert.doesNotMatch(display, /^Signature=adhoc$/m, 'Build metadata and actual signing type differ');
+    assertCertificateRequirement(requirements, appIdentity.identifier, information);
   } else {
     assert.match(display, /^Authority=Developer ID Application:/m, 'Developer ID metadata requires a real Developer ID signature');
   }

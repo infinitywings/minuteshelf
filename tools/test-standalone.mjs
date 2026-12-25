@@ -7,7 +7,8 @@ import crypto from 'node:crypto';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { validateBundleContents, validateBundlePlist, validateAppSignature } from './bundle-policy.mjs';
+import { validateBundleContents, validateBundlePlist } from './bundle-policy.mjs';
+import { checkBundleSignature, signatureOutput } from './signing-identity.mjs';
 
 const repository = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const systemPath = '/usr/bin:/bin';
@@ -159,20 +160,16 @@ function inspectMachO(bundle) {
   });
 }
 function signatureDetails(bundle, information) {
-  runTool('/usr/bin/codesign', ['--verify','--deep','--strict',bundle]);
-  const output = runTool('/usr/bin/codesign', ['--display','--verbose=4',bundle]);
-  const display = output.stdout + output.stderr;
-  const requirements = runTool('/usr/bin/codesign', ['--display','-r-',bundle]);
-  const identity = validateAppSignature(display, requirements.stdout + requirements.stderr, information);
+  const identity = checkBundleSignature(bundle, information);
+  const display = signatureOutput(bundle, '--verbose=4');
   const authorities = [...display.matchAll(/^Authority=(.+)$/gm)].map(match => match[1]);
-  const adhoc = /^Signature=adhoc$/m.test(display), developerID = authorities.some(authority => authority.startsWith('Developer ID Application:'));
   const stapler = runTool('/usr/bin/xcrun', ['--find','stapler'], { allowFailure:true });
   const ticket = stapler.status === 0 ? runTool(stapler.stdout.trim(), ['validate',bundle], { allowFailure:true }) : null;
-  return { valid:true, cdhash:identity.cdhash, designatedRequirementVerified:true, kind:adhoc ? 'ad-hoc' : developerID ? 'developer-id' : 'other', developerID, authorities,
+  return { valid:true, cdhash:identity.cdhash, designatedRequirementVerified:true, kind:identity.kind, developerID:identity.kind === 'developer-id', authorities,
     teamIdentifier:/^TeamIdentifier=(.+)$/m.exec(display)?.[1] || null,
     stapledTicket:ticket ? ticket.status === 0 : null,
-    notarized:adhoc ? false : ticket?.status === 0 ? true : null,
-    notarizationEvidence:adhoc ? 'Ad-hoc signed, not a Developer ID notarized distribution.' : ticket?.status === 0 ? 'Stapled ticket validated.' : 'Notarization not verified; absence of a stapled ticket alone does not establish online status.',
+    notarized:identity.kind !== 'developer-id' ? false : ticket?.status === 0 ? true : null,
+    notarizationEvidence:identity.kind !== 'developer-id' ? 'Not a Developer ID signature, so not a notarized distribution.' : ticket?.status === 0 ? 'Stapled ticket validated.' : 'Notarization not verified; absence of a stapled ticket alone does not establish online status.',
     staplerStatus:ticket?.status ?? null, staplerOutput:ticket ? (ticket.stdout + ticket.stderr).trim().slice(-2000) : 'stapler unavailable' };
 }
 function cleanEnvironment(data, tempDirectory) {

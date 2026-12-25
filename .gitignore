@@ -127,6 +127,7 @@
 !/test/mcp.test.js
 !/test/meeting-lifecycle.test.js
 !/test/permissions.test.js
+!/test/local-signing.test.mjs
 !/test/standalone-validation.test.mjs
 !/test/ui.test.js
 !/tools/bench-archive.mjs
@@ -147,6 +148,8 @@
 !/tools/readme-demo-media.swift
 !/tools/render-readme-diagram.mjs
 !/tools/seed-readme-demo.mjs
+!/tools/setup-local-signing.mjs
+!/tools/signing-identity.mjs
 !/tools/test-analysis-e2e.mjs
 !/tools/test-analysis-media-native.mjs
 !/tools/test-analysis-protocols.mjs

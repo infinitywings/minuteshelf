@@ -5,7 +5,8 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { appIdentity, binaryFiles, validateBundleContents, validateBundlePlist, validateAppSignature } from './bundle-policy.mjs';
+import { appIdentity, validateBundleContents, validateBundlePlist } from './bundle-policy.mjs';
+import { checkBundleSignature } from './signing-identity.mjs';
 
 const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const build = path.join(root, '.build'), dist = path.join(root, 'dist');
@@ -24,16 +25,6 @@ async function sha256(file) {
   for await (const chunk of fs.createReadStream(file)) hash.update(chunk);
   return hash.digest('hex');
 }
-function signatureOutput(target, arguments_) {
-  const result = spawnSync('/usr/bin/codesign', ['--display', ...arguments_, target], { encoding: 'utf8' });
-  if (result.error) throw result.error;
-  if (result.status !== 0) throw new Error('Could not inspect the signed application');
-  return `${result.stdout}\n${result.stderr}`;
-}
-function checkSignature(target, information) {
-  run('/usr/bin/codesign', ['--verify', '--deep', '--strict', target]);
-  return validateAppSignature(signatureOutput(target, ['--verbose=4']), signatureOutput(target, ['-r-']), information);
-}
 if (process.platform !== 'darwin') throw new Error('DMG packaging requires macOS.');
 assertNoBuild();
 const infoFile = path.join(app, 'Contents', 'Resources', 'build-info.json');
@@ -43,11 +34,7 @@ const inventory = validateBundleContents(app, { expectedVersion: packageVersion 
 const information = inventory.information;
 const { version } = information;
 validateBundlePlist(JSON.parse(run('/usr/bin/plutil', ['-convert', 'json', '-o', '-', path.join(app, 'Contents', 'Info.plist')], true)), information);
-for (const relative of binaryFiles) {
-  if (!fs.lstatSync(path.join(app, relative)).isFile()) throw new Error(`Missing bundled runtime: ${relative}`);
-  run('/usr/bin/codesign', ['--verify', '--strict', path.join(app, relative)]);
-}
-const sourceSignature = checkSignature(app, information);
+const sourceSignature = checkBundleSignature(app, information);
 const sourceHashes = await Promise.all(inventory.files.map(async file => [file, await sha256(path.join(app, file))]));
 fs.mkdirSync(dist, { recursive: true });
 const lockPath = path.join(build, 'app-package.lock');
@@ -71,11 +58,19 @@ try {
   if (JSON.stringify(copiedInventory.information) !== JSON.stringify(information) || JSON.stringify(copiedHashes) !== JSON.stringify(sourceHashes)) {
     throw new Error('The app changed while packaging. Retry after the build finishes; no release files were replaced.');
   }
-  if (checkSignature(packageApp, information).cdhash !== sourceSignature.cdhash) throw new Error('The packaged signature differs from the source app');
+  if (checkBundleSignature(packageApp, information).cdhash !== sourceSignature.cdhash) throw new Error('The packaged signature differs from the source app');
   fs.symlinkSync('/Applications', path.join(imageRoot, 'Applications'));
-  const signatureNote = information.signing.kind === 'adhoc'
-    ? 'This preview is ad-hoc signed. It is not Developer ID signed and has not been notarized by Apple.'
-    : 'This build is signed with a Developer ID Application certificate. Apple notarization has not been submitted.';
+  const signatureNote = {
+    adhoc: 'This preview is ad-hoc signed. It is not Developer ID signed and has not been notarized by Apple.',
+    'local-identity': 'This build is signed with a self-signed certificate. It is not Developer ID signed and has not been notarized by Apple.',
+    'developer-id': 'This build is signed with a Developer ID Application certificate. Apple notarization has not been submitted.'
+  }[information.signing.kind];
+  const continuityNote = information.signing.kind === 'adhoc'
+    ? `Ad-hoc signatures change between builds. An existing privacy toggle can remain enabled
+while the updated app has no working grant.`
+    : `macOS keeps recording access while each update is signed with the same certificate.
+After a build with another signature, an existing privacy toggle can remain enabled
+while the updated app has no working grant.`;
   const instructions = `MINUTESHELF ${version}
 
 REQUIREMENTS
@@ -101,8 +96,8 @@ The bundle identifier, archive path, preferences and credential scopes are prese
 SIGNING AND PERMISSIONS
 ${signatureNote}
 If macOS blocks this copy, review the warning and use System Settings > Privacy & Security > Open Anyway only if you trust this release. Do not disable Gatekeeper.
-Ad-hoc signatures change between builds. An existing privacy toggle can remain enabled
-while the updated app has no working grant. Install the final copy in Applications first,
+${continuityNote}
+Install the final copy in Applications first,
 then use Settings > General > Request Access and check the permission status in the app.
 If macOS requests a restart, quit and reopen this installed copy before checking again.
 If it still says Not allowed, consult the release installation guide for a targeted reset.

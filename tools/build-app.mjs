@@ -6,7 +6,8 @@ import crypto from 'node:crypto';
 import { builtinModules } from 'node:module';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { appIdentity, integrationFiles, mcpFiles, webFiles, validateBundleContents, validateBundlePlist, validateAppSignature } from './bundle-policy.mjs';
+import { appIdentity, integrationFiles, mcpFiles, webFiles, validateBundleContents, validateBundlePlist } from './bundle-policy.mjs';
+import { checkBundleSignature, resolveSigning } from './signing-identity.mjs';
 
 const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const build = path.join(root, '.build');
@@ -15,10 +16,8 @@ const vendor = path.join(build, 'vendor', 'node');
 const vendorNode = path.join(vendor, 'bin', 'node');
 const codexVendor = path.join(build, 'vendor', 'codex');
 const vendorCodex = path.join(codexVendor, 'bin', 'codex');
-const identity = process.env.MEETING_SIGN_IDENTITY?.trim() || '-';
-const developerID = identity !== '-';
 if (process.platform !== 'darwin' || process.arch !== 'arm64') throw new Error('Build on an Apple Silicon Mac.');
-if (developerID && !identity.startsWith('Developer ID Application:')) throw new Error('MEETING_SIGN_IDENTITY must name a Developer ID Application certificate.');
+const signing = resolveSigning(), developerID = signing.kind === 'developer-id';
 const version = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8')).version;
 if (!/^\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?$/.test(version)) throw new Error('package.json has an unsupported version.');
 
@@ -69,19 +68,12 @@ function setPlistString(plist, key, value) {
   return plist.replace(pattern, (_, before, after) => before + xml(value) + after);
 }
 function sign(target, entitlements, hardened = developerID) {
-  const args = ['--force', '--sign', identity];
+  const args = ['--force', ...signing.arguments];
   if (hardened) args.push('--options', 'runtime');
-  if (developerID) args.push('--timestamp');
   if (entitlements) args.push('--entitlements', entitlements);
   args.push(target); run('/usr/bin/codesign', args);
 }
 function verify(target) { run('/usr/bin/codesign', ['--verify', '--strict', '--verbose=2', target]); }
-function signatureOutput(target, arguments_) {
-  const result = spawnSync('/usr/bin/codesign', ['--display', ...arguments_, target], { encoding: 'utf8' });
-  if (result.error) throw result.error;
-  if (result.status !== 0) throw new Error('Could not inspect the signed application');
-  return `${result.stdout}\n${result.stderr}`;
-}
 function isolatedCodexVersion(binary) {
   const temporary = fs.mkdtempSync(path.join(build, 'codex-version-'));
   try {
@@ -160,7 +152,7 @@ try {
   plist = setPlistString(plist, 'CFBundleDisplayName', appIdentity.name);
   plist = setPlistString(plist, 'CFBundleVersion', version.split('-')[0]);
   plist = setPlistString(plist, 'CFBundleShortVersionString', version);
-  plist = setPlistString(plist, 'MeetingArchiveDistribution', developerID ? 'developer-id' : 'adhoc');
+  plist = setPlistString(plist, 'MeetingArchiveDistribution', signing.kind);
   if (/__NODE_EXECUTABLE__|MeetingArchiveNodePath/.test(plist)) throw new Error('Info.plist still embeds a developer-local Node path.');
   const icon = path.join(root, 'native', 'MeetingArchive.icns');
   copyFile(icon, path.join(resources, 'MeetingArchive.icns'));
@@ -170,10 +162,10 @@ try {
     version, architecture: 'arm64', minimumMacOS: '15.0', builtAt: new Date().toISOString(),
     node: { version: nodeVersion, sourceSHA256: runtimeLock.binarySha256, archiveSHA256: runtimeLock.sha256, systemDependencies: dependencies },
     codex: { version: codexLock.version, sourceSHA256: codexLock.binarySha256, archiveSHA256: codexLock.sha256, systemDependencies: codexDependencies, scope:'managed-account-and-post-meeting-analysis' },
-    signing: { kind: developerID ? 'developer-id' : 'adhoc', identity, notarization: 'not-submitted' },
+    signing: { kind: signing.kind, identity: signing.identity, certificateSHA1: signing.certificateSHA1, notarization: 'not-submitted' },
     runtimeModules: modules.map(file => path.relative(root, file)) };
   fs.writeFileSync(path.join(resources, 'build-info.json'), JSON.stringify(information, null, 2) + '\n');
-  fs.writeFileSync(path.join(resources, 'DISTRIBUTION.txt'), `MinuteShelf ${version}\nApple Silicon · macOS 15 or later\nBundled Node.js ${nodeVersion} and Codex ${codexLock.version}; no Node, Codex CLI, or Homebrew installation is required.\nCodex is included for the optional managed account connection; post-meeting image and text analysis use the selected provider. Local speech recognition requires an explicit model download (Install Local STT).\nDefault recordings: ~/Library/Application Support/Meeting Archive (kept for compatibility)\n${developerID ? 'Developer ID signed; Apple notarization has NOT been submitted.' : 'Ad-hoc signed build; NOT Developer ID signed or Apple notarized.'}\n`);
+  fs.writeFileSync(path.join(resources, 'DISTRIBUTION.txt'), `MinuteShelf ${version}\nApple Silicon · macOS 15 or later\nBundled Node.js ${nodeVersion} and Codex ${codexLock.version}; no Node, Codex CLI, or Homebrew installation is required.\nCodex is included for the optional managed account connection; post-meeting image and text analysis use the selected provider. Local speech recognition requires an explicit model download (Install Local STT).\nDefault recordings: ~/Library/Application Support/Meeting Archive (kept for compatibility)\n${{ 'developer-id': 'Developer ID signed; Apple notarization has NOT been submitted.', 'local-identity': 'Signed with a self-signed local certificate; NOT Developer ID signed or Apple notarized.', adhoc: 'Ad-hoc signed build; NOT Developer ID signed or Apple notarized.' }[signing.kind]}\n`);
   const developer = run('/usr/bin/xcode-select', ['-p'], true);
   const swiftInclude = path.join(developer, 'usr', 'include', 'swift');
   const args = ['swiftc', '-parse-as-library', '-swift-version', '5', '-target', 'arm64-apple-macos15.0', '-O',
@@ -190,6 +182,8 @@ try {
   validateBundlePlist(JSON.parse(run('/usr/bin/plutil', ['-convert', 'json', '-o', '-', path.join(contents, 'Info.plist')], true)), information);
   // Only the V8 runtime needs JIT. The native app/recorders get no JIT or
   // library-validation exceptions. Do not sign nested code using --deep.
+  // The compile above can outlast the keychain's unlocked state.
+  signing.unlock();
   const nodeEntitlements = path.join(root, 'native', 'Node.entitlements');
   assertRegular(nodeEntitlements);
   sign(bundledNode, nodeEntitlements, true); verify(bundledNode);
@@ -205,18 +199,18 @@ try {
   }
   sign(credentialsHelper); verify(credentialsHelper);
   sign(stagedApp); verify(stagedApp);
-  // Verification may recurse; signing above is deliberately inside-out.
-  run('/usr/bin/codesign', ['--verify', '--deep', '--strict', stagedApp]);
   // All payload writes precede signing. The checks below only read the bundle;
   // renaming the already-signed directory does not alter its signed contents.
   validateBundleContents(stagedApp, { expectedVersion: version });
-  validateAppSignature(signatureOutput(stagedApp, ['--verbose=4']), signatureOutput(stagedApp, ['-r-']), information);
+  // Verification may recurse; signing above is deliberately inside-out.
+  checkBundleSignature(stagedApp, information);
   assertNotRunning();
   const previous = path.join(staging, 'Previous MinuteShelf.app');
   if (fs.existsSync(app)) fs.renameSync(app, previous);
   try { fs.renameSync(stagedApp, app); }
   catch (error) { if (fs.existsSync(previous)) fs.renameSync(previous, app); throw error; }
   console.log(`Self-contained app: ${app}\nNode: ${nodeVersion} (bundled)\nCodex: ${codexLock.version} (bundled, managed account connection)\nSigning: ${information.signing.kind}; notarization NOT submitted.`);
+  if (signing.kind === 'adhoc') console.log('Screen Recording and Microphone access will not survive the next update of this ad-hoc signed app. To keep it, run npm run setup:signing once and build again.');
 } finally {
   fs.rmSync(staging, { recursive: true, force: true });
   fs.closeSync(lock); fs.unlinkSync(lockPath);

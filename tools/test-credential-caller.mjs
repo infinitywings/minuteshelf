@@ -6,6 +6,7 @@ import path from 'node:path';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { resolveSigning, signingLayout } from './signing-identity.mjs';
 
 const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const args = process.argv.slice(2);
@@ -47,13 +48,14 @@ try {
   compile.push(path.join(root, 'native/AnalysisCredentials.swift'), path.join(root, 'test/AnalysisCredentialCallerTests.swift'), '-o', main);
   run('/usr/bin/xcrun', compile);
   fs.copyFileSync(path.join(build, 'vendor/node/bin/node'), node); fs.chmodSync(node, 0o755);
-  run('/usr/bin/codesign', ['--force', '--sign', '-', '--options', 'runtime', '--entitlements', path.join(root, 'native/Node.entitlements'), node]);
-  run('/usr/bin/codesign', ['--force', '--sign', '-', app]);
-  run('/usr/bin/codesign', ['--verify', '--deep', '--strict', app]);
-
-  expectError(main, ['--direct'], 'credential_scope', { host: true });
-  expectError(main, ['--node'], 'credential_scope', { host: true });
-  expectError(main, ['--credential-helper'], 'credential_helper_trust');
+  // Throwaway identities with the same name: the installed app's identity is
+  // never used here, and the name alone must not make a caller trusted.
+  const identity = name => {
+    const directory = path.join(temporary, name);
+    run(process.execPath, [path.join(root, 'tools/setup-local-signing.mjs'), '--directory', directory]);
+    return resolveSigning({}, signingLayout(directory)).arguments;
+  };
+  const adhoc = ['--sign', '-'], local = identity('identity'), foreign = identity('foreign-identity');
 
   // A copy of this parent process's signed executable supplies the fake trust
   // anchor used by the original argv[0] bug. It is never executed or authorized.
@@ -61,11 +63,34 @@ try {
   fs.mkdirSync(path.dirname(forgedMain), { recursive: true });
   fs.copyFileSync(process.execPath, forgedMain);
   run('/usr/bin/codesign', ['--verify', '--strict', forgedMain]);
-  expectError(main, ['--credential-helper'], 'credential_helper_trust', { argv0: forgedMain });
-  expectError(main, ['--node-spoof', forgedMain], 'credential_helper_trust', { host: true });
-  expectError(main, ['--credential-helper'], 'credential_helper_trust', { argv0: 'MeetingArchive' });
   const script = "const r=require('node:child_process').spawnSync(process.argv[1],['--credential-helper'],{input:require('node:fs').readFileSync(0),env:{PATH:'/usr/bin:/bin'},timeout:5000});if(r.error)process.exit(2);process.stdout.write(r.stdout);";
-  expectError(node, ['-e', script, main], 'credential_helper_trust', { host: true });
+  // A program outside the app that claims the app's own identifier.
+  const claimant = path.join(temporary, 'claimant');
+  fs.copyFileSync(path.join(build, 'vendor/node/bin/node'), claimant); fs.chmodSync(claimant, 0o755);
+  const entitlements = path.join(root, 'native/Node.entitlements');
+  const expectClaimant = (signature, code) => {
+    run('/usr/bin/codesign', ['--force', ...signature, '--identifier', 'local.minuteshelf.credential-caller-test', '--options', 'runtime', '--entitlements', entitlements, claimant]);
+    expectError(claimant, ['-e', script, main], code, { host: true });
+  };
+
+  for (const signature of [adhoc, local]) {
+    run('/usr/bin/codesign', ['--force', ...signature, '--options', 'runtime', '--entitlements', entitlements, node]);
+    run('/usr/bin/codesign', ['--force', ...signature, app]);
+    run('/usr/bin/codesign', ['--verify', '--deep', '--strict', app]);
+
+    expectError(main, ['--direct'], 'credential_scope', { host: true });
+    expectError(main, ['--node'], 'credential_scope', { host: true });
+    expectError(main, ['--credential-helper'], 'credential_helper_trust');
+    expectError(main, ['--credential-helper'], 'credential_helper_trust', { argv0: forgedMain });
+    expectError(main, ['--node-spoof', forgedMain], 'credential_helper_trust', { host: true });
+    expectError(main, ['--credential-helper'], 'credential_helper_trust', { argv0: 'MeetingArchive' });
+    expectError(node, ['-e', script, main], 'credential_helper_trust', { host: true });
+    expectClaimant(adhoc, 'credential_helper_trust');
+    expectClaimant(foreign, 'credential_helper_trust');
+    // Control: the refusals above are about the signature, not the launch path.
+    // Holding the app's own certificate is what makes another build the same app.
+    expectClaimant(local, signature === local ? 'credential_scope' : 'credential_helper_trust');
+  }
 
   if (releaseApp) {
     const reader = path.join(releaseApp, 'Contents/MacOS/MeetingArchive');
@@ -73,7 +98,7 @@ try {
     expectError(reader, ['--credential-helper'], 'credential_helper_trust');
     expectError(reader, ['--credential-helper'], 'credential_helper_trust', { argv0: forgedMain });
   }
-  console.log(`Credential caller: ${checks} checks passed; signed app and app-owned Node accepted, unrelated/spoofed callers rejected; no Keychain item access.`);
+  console.log(`Credential caller: ${checks} checks passed; ad-hoc and local-identity apps accept themselves and their own Node; unrelated, spoofed and differently signed callers rejected; no Keychain item access.`);
 } finally {
   fs.rmSync(temporary, { recursive: true, force: true });
 }
