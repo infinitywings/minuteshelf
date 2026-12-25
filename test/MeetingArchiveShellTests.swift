@@ -17,6 +17,11 @@ import WebKit
             catch { fputs("Settings lifecycle regression: \(error.localizedDescription)\n", stderr); exit(1) }
             return
         }
+        try check(DistributionSigning.summary("adhoc").contains("ad hoc signed") && DistributionSigning.accessAfterUpdate("adhoc").contains("renewed consent"), "An ad hoc build must say that updates need new consent")
+        for kind in ["local-identity", "developer-id"] {
+            let text = DistributionSigning.summary(kind) + DistributionSigning.accessAfterUpdate(kind)
+            try check(!text.contains("ad hoc") && text.lowercased().contains("access is kept across updates"), "A \(kind) build keeps access and must not be called ad hoc signed")
+        }
         try check(ArchiveMeetingTitle.normalized("  测试 meeting  ") == "测试 meeting", "Unicode names must be preserved and trimmed")
         try check(ArchiveMeetingTitle.normalized("Cafe\u{301}") == "Café", "Names must normalize to NFC")
         try check(ArchiveMeetingTitle.normalized("Family 👨‍👩‍👧‍👦") == "Family 👨‍👩‍👧‍👦", "Valid Unicode joiners must not be mistaken for forbidden control characters")

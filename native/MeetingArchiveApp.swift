@@ -320,19 +320,13 @@ final class UserRecordingNotifier: NSObject, RecordingNotifier, UNUserNotificati
         if [#selector(newMeeting), #selector(save), #selector(search), #selector(settings)].contains(menuItem.action) { return ready && !quitting && !closingWindow }
         return true
     }
-    private var distributionDescription: String {
-        if Bundle.main.object(forInfoDictionaryKey: "MeetingArchiveDistribution") as? String == "developer-id" {
-            return "Standalone app, signed with Developer ID."
-        }
-        return "Standalone app, ad hoc signed. Not notarized for distribution."
-    }
     @objc private func about() {
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
         NSApp.orderFrontStandardAboutPanel(options: [.applicationName: "MinuteShelf", .applicationVersion: version,
-            .credits: NSAttributedString(string: "Local meeting recording and archives\nThe runtime is included.\n" + distributionDescription)])
+            .credits: NSAttributedString(string: "Local meeting recording and archives\nThe runtime is included.\n" + DistributionSigning.summary(DistributionSigning.kind))])
     }
     @objc private func help() {
-        alert("MinuteShelf Help", "Choose Window or Entire display and confirm its preview before recording. Entire display includes other visible apps and notifications. When presenting in Zoom, choose the actual shared content window or the display; capture does not automatically follow Zoom's shared source. Closing this window keeps the menu bar recorder running. Quitting the app stops and safely saves the recording first.\n\nMicrophone recording is controlled separately from the meeting app’s mute setting. Use Settings → General to request and check access, including after updates. The runtime is included in the app.\n\nUpgrading from Meeting Archive preserves your local archive and connection settings. macOS may still show the former name and may require renewed screen, microphone, or Keychain consent when an ad hoc signature changes. Check access in this installed app before recording. MinuteShelf never resets system permissions automatically.\n\n" + distributionDescription)
+        alert("MinuteShelf Help", "Choose Window or Entire display and confirm its preview before recording. Entire display includes other visible apps and notifications. When presenting in Zoom, choose the actual shared content window or the display; capture does not automatically follow Zoom's shared source. Closing this window keeps the menu bar recorder running. Quitting the app stops and safely saves the recording first.\n\nMicrophone recording is controlled separately from the meeting app’s mute setting. Use Settings → General to request and check access, including after updates. The runtime is included in the app.\n\nUpgrading from Meeting Archive preserves your local archive and connection settings. macOS may still show the former name and may require renewed screen, microphone, or Keychain consent when an ad hoc signature changes. Check access in this installed app before recording. MinuteShelf never resets system permissions automatically.\n\n" + DistributionSigning.summary(DistributionSigning.kind))
     }
     @objc func showWindow(_ sender: Any?) { window?.makeKeyAndOrderFront(sender); NSApp.activate(ignoringOtherApps: true) }
     @objc private func newMeeting() { guard nativeShell.snapshot?.activeRecording == nil else { return }; perform("new") }
