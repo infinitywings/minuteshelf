@@ -236,41 +236,70 @@ function meetingOff(data, id) {
   return data.exists(['meetings', id]) ? accessOff(data, id) : data.exists(['trash', id]) && accessOff(data, id, 'trash');
 }
 
-// The run whose evidence an agent gets: the newest one with a usable transcript, however the run ended, so neither a
-// later stage's failure nor a newer run without a transcript hides a finished one. A run still in progress (or left so by
-// an app that quit) is used only when no other has a transcript. Without any transcript: the newest ready run, which can
-// still have screens or a summary. Newest is by start time, as the app lists runs.
+// The runs an agent could read, newest first: ready ones, and ones whose transcript stage finished before they stopped.
+// Newest is by when a run last finished or stopped: a retry continues the run it started from, with its first createdAt.
+// Runs in progress (or left so by an app that quit) come last.
 const PARTIAL = ['failed', 'paused', 'interrupted'], IN_PROGRESS = ['queued', 'processing'];
-function latestRun(data, id) {
-  const runs = data.entries(['meetings', id, 'outputs']).filter(entry => entry.isDirectory() && RUN_ID.test(entry.name)).flatMap(entry => {
+function readableRuns(data, id) {
+  return data.entries(['meetings', id, 'outputs']).filter(entry => entry.isDirectory() && RUN_ID.test(entry.name)).flatMap(entry => {
     const job = data.json(['meetings', id, 'outputs', entry.name, 'job.json']);
     if (!object(job) || job.id !== entry.name || job.meetingId !== id) return [];
     const ready = job.status === 'ready', stages = Array.isArray(job.completedStages) ? job.completedStages : [];
     if (!ready && !([...PARTIAL, ...IN_PROGRESS].includes(job.status) && stages.includes('transcript'))) return [];
-    const createdAt = str(job.createdAt, 100) || '', run = { id: entry.name, status: job.status, createdAt, completedAt: str(ready ? job.completedAt : job.updatedAt, 100) || createdAt };
-    if (ready) return [{ ...run, speechOff: job.settings?.tasks?.transcription?.provider === 'disabled', ...(job.scope === 'transcript' ? { scope: 'transcript', missing: ['screens', 'summary'] } : {}) }];
+    const run = { id: entry.name, status: job.status, completedAt: (ready && str(job.completedAt, 100)) || str(job.updatedAt, 100) || str(job.createdAt, 100) || '' };
+    if (ready) return [{ ...run, ...(job.scope === 'transcript' ? { scope: 'transcript', missing: ['screens', 'summary'] } : {}) }];
     return [{ ...run, stoppedAt: str(job.stage, 50), missing: [...(stages.includes('visual') ? [] : ['screens']), ...(stages.includes('summary') ? [] : ['summary'])],
       reason: str(job.error, 2000)?.replace(/\s+/g, ' ').trim().slice(0, 300) || null }];
-  }).sort((a, b) => IN_PROGRESS.includes(a.status) - IN_PROGRESS.includes(b.status) || b.createdAt.localeCompare(a.createdAt));
-  return runs.find(run => usableTranscript(data, id, run)) || runs.find(run => run.status === 'ready') || null;
+  }).sort((a, b) => IN_PROGRESS.includes(a.status) - IN_PROGRESS.includes(b.status) || b.completedAt.localeCompare(a.completedAt));
 }
-// A ready run was finished by the app, so its file is not read here: with a line, or empty because speech recognition ran
-// and heard nothing. A run that stopped must have a whole transcript: at least one line, and every line readable.
-function usableTranscript(data, id, run) {
+// The one run whose evidence an agent gets: the newest with a transcript, or, when it is ready, with a summary or screen
+// events. When no run has any: the newest ready one, else the newest that stopped, so that its error is reported.
+function latestRun(data, id) {
+  const runs = readableRuns(data, id);
+  const run = runs.find(r => hasEvidence(data, id, r, 'transcript') || (r.status === 'ready' && (hasEvidence(data, id, r, 'summary') || hasEvidence(data, id, r, 'screens'))))
+    || runs.find(r => r.status === 'ready') || runs[0];
+  if (!run) return null;
+  const transcript = transcriptState(data, id, run);
+  return { ...run, transcript, ...(run.status !== 'ready' && transcript !== 'complete' ? { missing: ['transcript', ...run.missing] } : {}) };
+}
+// complete, empty or unreadable. The app finished a ready run, so its file is not read here. A run that stopped must have
+// a whole transcript: every line readable.
+function transcriptState(data, id, run) {
   const parts = ['meetings', id, 'outputs', run.id, 'transcript.jsonl'];
-  if (run.status === 'ready') { const file = data.inside(parts), stat = file && fs.lstatSync(file); return Boolean(stat?.isFile()) && (stat.size > 1 || !run.speechOff); }
-  let text; try { text = data.text(parts); } catch (error) { if (error instanceof ToolError) return false; throw error; }
-  const lines = (text || '').split('\n').filter(Boolean);
-  return lines.length > 0 && lines.every(line => parseLine(line));
+  if (run.status === 'ready') { const file = data.inside(parts), stat = file && fs.lstatSync(file); return stat?.isFile() && stat.size > 1 ? 'complete' : 'empty'; }
+  let text; try { text = data.text(parts); } catch (error) { if (error instanceof ToolError) return 'unreadable'; throw error; }
+  if (text === null) return 'unreadable';
+  const lines = text.split('\n').filter(Boolean);
+  return !lines.length ? 'empty' : lines.every(line => parseLine(line)) ? 'complete' : 'unreadable';
+}
+function hasEvidence(data, id, run, kind) {
+  if (kind === 'transcript') return transcriptState(data, id, run) === 'complete';
+  try { return kind === 'summary' ? hasContent(summary(data, id, run)) : Boolean(screenEvents(data, id, run)?.length); }
+  catch (error) { if (error instanceof ToolError) return false; throw error; }
+}
+// Finished or stopped runs that have what the chosen run lacks, the newest for each kind. They are named only: evidence
+// IDs belong to one run, so nothing of theirs is returned.
+function otherRuns(data, meeting, kinds) {
+  const lacking = kinds.filter(kind => !hasEvidence(data, meeting.id, meeting.run, kind)), found = new Map();
+  if (!lacking.length) return {};
+  const runs = readableRuns(data, meeting.id).filter(run => run.id !== meeting.run.id && !IN_PROGRESS.includes(run.status));
+  for (const kind of lacking) {
+    const run = runs.find(r => hasEvidence(data, meeting.id, r, kind)); if (!run) continue;
+    const time = Date.parse(run.completedAt), other = found.get(run.id) || { runId: run.id, finishedAt: Number.isFinite(time) ? new Date(time).toISOString() : null, status: run.status, has: [] };
+    other.has.push(kind); found.set(run.id, other);
+  }
+  if (!found.size) return {};
+  return { otherRuns: [...found.values()], otherRunsMessage: `Another analysis of this meeting has what this one lacks (see otherRuns). These tools read run ${meeting.run.id} only, because evidence IDs belong to one run. Tell the operator, who can open the other run in MinuteShelf; do not say that the meeting has none.` };
 }
 // What an agent must know when the run is not a complete analysis; null when it is. reason is the app's own error text,
 // which can name meeting content: only in a data block.
 function partialAnalysis(run) {
   if (!run?.missing) return null;
-  const { scope, status, stoppedAt, missing, reason } = run, without = missing.map(name => name === 'screens' ? 'screen descriptions' : name).join(' or ');
+  const { scope, status, stoppedAt, missing, reason } = run, without = missing.filter(name => name !== 'transcript').map(name => name === 'screens' ? 'screen descriptions' : name).join(' or ');
+  const transcript = { complete: 'Its transcript is complete', empty: 'Its transcript has no lines (no speech was recognized, or speech recognition was off)', unreadable: 'Its transcript file cannot be used (missing, damaged or too large)' }[run.transcript];
   const message = scope ? `The operator made a transcript only. The transcript is complete; it has no ${without}, by choice.`
-    : IN_PROGRESS.includes(status) ? `This analysis is not finished (${status}, stage ${stoppedAt || 'unknown'}). Its transcript is complete${without && `; it has no ${without} yet`}.`
-      : `This analysis did not finish: it stopped at its ${stoppedAt || 'next'} stage (${status}). Its transcript is complete${without && `, but it has no ${without} until it is retried in MinuteShelf`}.`;
+    : IN_PROGRESS.includes(status) ? `This analysis is not finished (${status}, stage ${stoppedAt || 'unknown'}). ${transcript}${without && `; it has no ${without} yet`}.`
+      : `This analysis did not finish: it stopped at its ${stoppedAt || 'next'} stage (${status}). ${transcript}${without && `, ${run.transcript === 'complete' ? 'but' : 'and'} it has no ${without} until it is retried in MinuteShelf`}.`;
   return { ...(scope ? { scope } : {}), status, ...(scope ? {} : { stoppedAt }), missing, ...(reason ? { reason } : {}), message };
 }
 const withoutReason = ({ reason, ...partial }) => partial;
@@ -280,6 +309,7 @@ function parseLine(line) {
   return object(value) && typeof value.id === 'string' && typeof value.text === 'string' ? value : null;
 }
 function transcriptLines(data, id, run) {
+  if (run.transcript !== 'complete') return [];
   const text = data.text(['meetings', id, 'outputs', run.id, 'transcript.jsonl']);
   if (text === null) return [];
   return text.split('\n').flatMap(line => {
@@ -599,12 +629,12 @@ function meetingStatus(meeting, data) {
   return 'needs-recovery';
 }
 function summaryOf(meeting, data, warnings = null) {
-  const run = meeting.run, parts = name => ['meetings', meeting.id, 'outputs', run.id, name];
+  const run = meeting.run;
   const attempt = (read, fallback) => { try { return read(); } catch (error) { warn(warnings, meeting.id, error); return fallback; } };
-  const transcript = run && data.inside(parts('transcript.jsonl')), partial = partialAnalysis(run);
+  const partial = partialAnalysis(run);
   return { id: meeting.id, title: meeting.title, createdAt: meeting.createdAt, status: meetingStatus(meeting, data),
     durationSeconds: num(meeting.manifest.durationSeconds), project: meeting.project,
-    hasTranscript: Boolean(transcript && attempt(() => { const stat = fs.lstatSync(transcript); return stat.isFile() && stat.size > 1; }, false)),
+    hasTranscript: run?.transcript === 'complete',
     hasScreens: Boolean(run && attempt(() => screenEvents(data, meeting.id, run)?.length, false)), hasSummary: Boolean(run && attempt(() => hasContent(summary(data, meeting.id, run)), false)),
     bookmarkCount: Array.isArray(meeting.manifest.bookmarks) ? meeting.manifest.bookmarks.length : 0, agentAccess: 'on',
     ...(partial ? { analysis: { runId: run.id, ...partial } } : {}) };
@@ -762,7 +792,7 @@ function parseDate(value, endOfDay) {
 
 const TOOLS = [
   { name: 'status', title: 'MinuteShelf status',
-    description: 'Whether MinuteShelf data is available to agents: app running, data folder, contract, meeting counts, how many meetings have a transcript, which of them have an unfinished analysis (transcript only, with what is missing and why), and which meetings have agent access off. Call this first.',
+    description: 'Whether MinuteShelf data is available to agents: app running, data folder, contract, meeting counts, how many meetings have a transcript, which meetings have an unfinished analysis (with what is missing and why), and which meetings have agent access off. Call this first.',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
     run(_, { data }) {
       const state = contract(data), active = state.ok && recordingActive(data);
@@ -829,13 +859,13 @@ const TOOLS = [
         contextDocuments: list('contextDocuments', parts.contextDocuments(), SECTION.contextDocuments),
         contextPack: pack && !pack.error ? { terms: list('terms', pack.terms, SECTION.terms), brief: text('brief', pack.brief, SECTION.brief),
           sources: list('sources', pack.sources, SECTION.sources), origin: pack.origin, updatedAt: pack.updatedAt, briefOrigin: pack.briefOrigin } : pack,
-        analysis: run ? { runId: run.id, completedAt: run.completedAt, ...partialAnalysis(run) } : { runId: null, message: 'This meeting has not been analysed. In MinuteShelf, open the meeting and choose Review & analyze.' },
+        analysis: run ? { runId: run.id, completedAt: run.completedAt, ...partialAnalysis(run), ...otherRuns(data, meeting, ['transcript', 'screens', 'summary']) } : { runId: null, message: 'This meeting has not been analysed. In MinuteShelf, open the meeting and choose Review & analyze.' },
         summary: trimmed ? { ...trimmed, ...(budget < 0 ? { truncated: true, hint: 'Use search with kinds ["summary"] for the remaining items.' } : {}) } : null,
         ...(Object.keys(more).length ? { more, moreHint: 'Each name in "more" is a part. Call get_meeting again with part set to that name for the rest of it.' } : {}) };
       return dataResult(value, [`meeting ${meeting.id}`, 'title, notes n000001, bookmarks, summary items with their cited evidence IDs, and the context pack']);
     } },
   { name: 'get_transcript', title: 'Get transcript lines',
-    description: 'Transcript lines of a meeting from its latest analysis with a finished transcript, also when that analysis later failed ("analysis" then says what is missing), in time order, each with its evidence ID (t000001), time in milliseconds from the start of the recording, audio source and text. Filter by time range and source. Paged.',
+    description: 'Transcript lines of a meeting from its latest analysis with usable results, also when that analysis failed after transcribing ("analysis" then says what is missing), in time order, each with its evidence ID (t000001), time in milliseconds from the start of the recording, audio source and text. Filter by time range and source. Paged.',
     inputSchema: { type: 'object', additionalProperties: false, required: ['meeting_id'], properties: { meeting_id: meetingId,
       from_ms: ms('Only lines that end at or after this time.'), to_ms: ms('Only lines that start at or before this time.'),
       source: { type: 'string', enum: ['microphone', 'system', 'imported'], description: 'microphone: the operator\'s microphone; system: sound played by the computer; imported: a transcript the user supplied.' },
@@ -844,13 +874,15 @@ const TOOLS = [
       const found = requireMeeting(data, args.meeting_id); if (found.off) return offResult(args.meeting_id);
       const { meeting } = found;
       if (!meeting.run) return plainResult({ meetingId: meeting.id, hasTranscript: false, lines: [], message: 'This meeting has no transcript yet. In MinuteShelf, open the meeting and choose Review & analyze.' });
+      if (meeting.run.transcript !== 'complete') return plainResult({ meetingId: meeting.id, runId: meeting.run.id, hasTranscript: false, ...(meeting.run.missing ? { analysis: withoutReason(partialAnalysis(meeting.run)) } : {}), lines: [],
+        message: meeting.run.status === 'ready' ? 'The latest analysis has no transcript lines (speech recognition was off, or no speech was recognized).' : partialAnalysis(meeting.run).message, ...otherRuns(data, meeting, ['transcript']) });
       const lines = transcriptLines(data, meeting.id, meeting.run).filter(line => overlaps(line, args.from_ms, args.to_ms) && (args.source === undefined || line.source === args.source));
       const result = page(lines, decodeCursor(args.cursor), args.limit ?? 200);
       const value = { meetingId: meeting.id, runId: meeting.run.id, ...(meeting.run.missing ? { analysis: withoutReason(partialAnalysis(meeting.run)) } : {}), totalMatching: lines.length, lines: result.items, nextCursor: result.nextCursor };
       return result.items.length ? dataResult(value, [`meeting ${meeting.id}`, `transcript lines ${ranges(result.items.map(l => l.id))}`]) : plainResult(value);
     } },
   { name: 'get_screens', title: 'Get screen events',
-    description: 'Screen events of a meeting from its latest analysis with a finished transcript: what was on screen, with evidence ID (v000001), time range in milliseconds, title, content type and the visible facts read from the picture. Paged.',
+    description: 'Screen events of a meeting from its latest analysis with usable results: what was on screen, with evidence ID (v000001), time range in milliseconds, title, content type and the visible facts read from the picture. Paged.',
     inputSchema: { type: 'object', additionalProperties: false, required: ['meeting_id'], properties: { meeting_id: meetingId,
       from_ms: ms('Only events that end at or after this time.'), to_ms: ms('Only events that start at or before this time.'),
       cursor, limit: { type: 'integer', minimum: 1, maximum: 200, default: 100 } } },
@@ -859,7 +891,7 @@ const TOOLS = [
       const { meeting } = found;
       if (!meeting.run) return plainResult({ meetingId: meeting.id, hasScreens: false, events: [], message: 'This meeting has not been analysed. In MinuteShelf, open the meeting and choose Review & analyze.' });
       const all = screenEvents(data, meeting.id, meeting.run);
-      if (!all?.length) return plainResult({ meetingId: meeting.id, runId: meeting.run.id, hasScreens: false, events: [], message: meeting.run.missing?.includes('screens') ? partialAnalysis(meeting.run).message : 'The latest analysis has no screen events (screen understanding was off, or no picture was recorded).' });
+      if (!all?.length) return plainResult({ meetingId: meeting.id, runId: meeting.run.id, hasScreens: false, events: [], message: meeting.run.missing?.includes('screens') ? partialAnalysis(meeting.run).message : 'The latest analysis has no screen events (screen understanding was off, or no picture was recorded).', ...otherRuns(data, meeting, ['screens']) });
       const events = all.filter(e => overlaps(e, args.from_ms, args.to_ms)), result = page(events, decodeCursor(args.cursor), args.limit ?? 100);
       const value = { meetingId: meeting.id, runId: meeting.run.id, totalMatching: events.length, events: result.items, nextCursor: result.nextCursor };
       return result.items.length ? dataResult(value, [`meeting ${meeting.id}`, `screen events ${ranges(result.items.map(e => e.id))}`]) : plainResult(value);

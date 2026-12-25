@@ -7,6 +7,12 @@ const os = require('node:os');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { spawn } = require('node:child_process');
+const { ArchiveStore } = require('../server/archive-store');
+const { ProjectStore } = require('../server/project-store');
+const { MeetingArtifacts } = require('../server/meeting-artifacts');
+const { defaults } = require('../server/archive-config');
+const { AnalysisManager } = require('../server/analysis-manager');
+const { validateSettings } = require('../server/analysis-settings');
 
 const SERVER = path.join(__dirname, '..', 'mcp', 'minuteshelf-mcp.js');
 const MODERN = { 'io.modelcontextprotocol/protocolVersion': '2026-07-28', 'io.modelcontextprotocol/clientCapabilities': {}, 'io.modelcontextprotocol/clientInfo': { name: 'test', version: '1' } };
@@ -470,7 +476,9 @@ test('a finished transcript stays available when a later analysis stage fails, a
   assert.equal(lines.lines[0].reviewReason, reason, 'the warning says why the line needs checking');
   const meeting = data(await server.call('get_meeting', { meeting_id: ID.standup }));
   assert.equal(meeting.hasTranscript, true); assert.equal(meeting.hasSummary, false);
-  assert.deepEqual({ ...meeting.analysis, message: undefined }, { runId: RUN_FAILED, completedAt: '2026-11-02T14:05:00.000Z', status: 'failed', stoppedAt: 'visual', missing: ['screens', 'summary'], reason: 'Synthetic provider error', message: undefined });
+  assert.deepEqual({ ...meeting.analysis, message: undefined, otherRunsMessage: undefined }, { runId: RUN_FAILED, completedAt: '2026-11-02T14:05:00.000Z', status: 'failed', stoppedAt: 'visual', missing: ['screens', 'summary'], reason: 'Synthetic provider error', message: undefined,
+    otherRuns: [{ runId: RUN_NEW, finishedAt: '2026-11-02T13:00:00.000Z', status: 'ready', has: ['summary'] }], otherRunsMessage: undefined });
+  assert.match(meeting.analysis.otherRunsMessage, /evidence IDs belong to one run/); assert.equal(meeting.summary, null, 'the other run is named, not mixed in');
   assert.match(meeting.analysis.message, /did not finish.*transcript is complete, but it has no screen descriptions or summary/);
   assert.deepEqual([lines.analysis.missing, 'reason' in lines.analysis], [['screens', 'summary'], false], 'the transcript itself says the analysis is incomplete');
   const row = data(await server.call('list_meetings', {})).meetings.find(m => m.id === ID.standup);
@@ -502,16 +510,118 @@ test('which run an agent reads: the newest usable transcript, whatever happened 
   };
   const failed = { status: 'failed', stage: 'visual', error: 'x' }, ready = { status: 'ready', stage: 'complete' }, speechOff = { settings: { tasks: { transcription: { provider: 'disabled' } } } };
   assert.equal(await reads([{ ...failed, transcript: line('partial') }, { ...ready, transcript: line('complete') }]), 'complete', 'a newer complete run wins');
-  assert.equal(await reads([{ ...failed, transcript: line('partial'), updatedAt: '2026-11-02T20:00:00.000Z' }, { ...ready, transcript: line('complete') }]), 'complete', 'also when the older one was retried, and failed again, later');
+  assert.equal(await reads([{ ...failed, transcript: line('partial'), updatedAt: '2026-11-02T20:00:00.000Z' }, { ...ready, transcript: line('complete') }]), 'partial', 'newest is by when a run stopped, not by when it was created');
   assert.equal(await reads([{ ...failed, transcript: line('good') }, { ...ready, ...speechOff, transcript: '\n' }]), 'good', 'a newer run with speech switched off hides nothing');
   assert.equal(await reads([{ ...ready, transcript: line('good') }, { ...failed, stage: 'transcript', completedStages: ['prepare-media'] }]), 'good');
   assert.equal(await reads([{ ...ready, transcript: line('good') }, { ...failed }]), 'good', 'a transcript file that was never written');
   assert.equal(await reads([{ ...ready, transcript: line('good') }, { ...failed, transcript: line('cut').slice(0, -8) }]), 'good', 'a damaged transcript file');
-  assert.equal(await reads([{ ...failed, transcript: line('wrongly heard') }, { ...ready, transcript: '\n' }]), ids[1], 'a newer complete run that heard nothing replaces an older transcript');
+  assert.equal(await reads([{ ...failed, transcript: line('wrongly heard') }, { ...ready, transcript: '\n' }]), 'wrongly heard', 'a newer complete run without any evidence hides nothing');
   for (const status of ['paused', 'interrupted']) assert.equal(await reads([{ ...failed, status, transcript: line(status) }]), status);
   assert.equal(await reads([{ ...ready, transcript: line('good') }, { status: 'processing', stage: 'visual', transcript: line('running') }]), 'good');
   assert.equal(await reads([{ status: 'processing', stage: 'visual', transcript: line('running') }]), 'running', 'a retry in progress does not hide the only transcript');
   assert.match(data(await server.call('get_meeting', { meeting_id: ID.standup })).analysis.message, /not finished/);
+});
+
+test('a retry that finishes an older run makes it the newest, driven through the real AnalysisManager', async t => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'minuteshelf-mcp-retry-')));
+  const store = new ArchiveStore(root), artifacts = new MeetingArtifacts(store, new ProjectStore(root, store));
+  const { id, ...meeting } = store.create({ window: { id: 1, app: 'Fixture', title: 'Fixture' }, microphone: false, systemAudio: true }, defaults.recording, 'Synthetic retry');
+  store.save({ id, ...meeting, status: 'failed' });
+  const disabled = { provider: 'disabled', endpoint: '', model: '', authentication: 'none' };
+  const settings = validateSettings({ schemaVersion: 1, networkPolicy: 'selected-remote-allowed', uploads: { audio: false, images: false, transcriptsAndNotes: true, contextDocuments: false },
+    manualAnalysisStart: true, pauseDuringRecording: true, automaticFallback: false,
+    tasks: { transcription: { ...disabled, provider: 'imported-transcript' }, vision: disabled, summary: { provider: 'anthropic-api', endpoint: 'https://api.anthropic.com/v1', model: 'test-model', authentication: 'api-key' } } });
+  let connected = false;
+  const manager = new AnalysisManager({ store, artifacts, dataDirectory: root, exports: { active: () => [] }, dependencies: {
+    loadSettings: () => settings, exportPlan: () => ({ durationSeconds: 10, audioSources: ['system'], audio: [], video: [] }), readCredential: async () => 'synthetic',
+    prepareMedia: async () => ({ audio: [], frames: [], uncertainties: [] }),
+    generate: async () => {
+      if (!connected) throw new Error('Synthetic provider error');
+      return { text: JSON.stringify({ overview: [{ text: 'RETRIED-SUMMARY', evidence_refs: ['t000001'] }] }), provider: 'anthropic-api', model: 'test-model', usage: {} };
+    } } });
+  t.after(async () => { await manager.shutdown(); fs.rmSync(root, { recursive: true, force: true }); });
+  const transcript = JSON.stringify([{ source: 'system', startMs: 1000, endMs: 3000, text: 'We test this app.' }]);
+  const analyse = async (options = {}) => {
+    const { settingsRevision } = manager.preview(id, options), job = manager.start(id, { settingsRevision, transcript, ...options });
+    for (let i = 0; i < 2000 && (manager.worker || manager.queue.length); i++) await new Promise(resolve => setTimeout(resolve, 1));
+    await new Promise(resolve => setTimeout(resolve, 5)); // The next run starts at a later millisecond.
+    return manager.jobs(id).find(j => j.id === job.id);
+  };
+  const a = await analyse(), b = await analyse();
+  assert.deepEqual([a.status, b.status, a.completedStages.includes('transcript'), b.completedStages.includes('transcript')], ['failed', 'failed', true, true]);
+  write(path.join(root, 'agent-contract.json'), { schemaVersion: 1, appVersion: '0.0.0-test', dataDirectory: root });
+  const server = start(t, root), read = async () => data(await server.call('get_meeting', { meeting_id: id }));
+  assert.equal((await read()).analysis.runId, b.id);
+  connected = true;
+  const retried = await analyse({ retryRunId: a.id });
+  assert.deepEqual([retried.id, retried.status, retried.createdAt], [a.id, 'ready', a.createdAt]); assert.ok(retried.createdAt < b.createdAt);
+  const value = await read();
+  assert.equal(value.analysis.runId, a.id); assert.equal(value.analysis.status, undefined, 'a complete analysis');
+  assert.equal(value.summary.overview[0].text, 'RETRIED-SUMMARY');
+});
+
+test('a newer ready run with a summary or screens but no transcript is read, and the run that has the transcript is named', async t => {
+  const context = fixture(t), standup = path.join(context.root, 'meetings', ID.standup), server = start(t, context.link);
+  const RUN_PARTIAL = '44444444-4444-4444-4444-444444444444', SCREENS = { events: [{ id: 'v000001', startMs: 0, endMs: 1000, title: 'NEW-SCREEN', visibleFacts: [] }] };
+  const SUMMARY = { overview: [{ text: 'NEW-SUMMARY', evidence_refs: ['v000001'] }] };
+  write(path.join(standup, 'outputs', RUN_PARTIAL, 'job.json'), { id: RUN_PARTIAL, meetingId: ID.standup, status: 'failed', stage: 'visual', error: 'x', completedStages: ['prepare-media', 'transcript'], createdAt: '2026-11-02T13:00:00.000Z', updatedAt: '2026-11-02T13:05:00.000Z' });
+  write(path.join(standup, 'outputs', RUN_PARTIAL, 'transcript.jsonl'), jsonl([{ id: 't000001', startMs: 0, endMs: 1, text: 'OLD-PARTIAL' }]));
+  const ready = async files => {
+    fs.rmSync(path.join(standup, 'outputs', RUN_NEW), { recursive: true, force: true });
+    run(standup, RUN_NEW, 'ready', '2026-11-02T14:00:00.000Z', { 'transcript.jsonl': '\n', ...files });
+    return data(await server.call('get_meeting', { meeting_id: ID.standup }));
+  };
+  const other = [{ runId: RUN_PARTIAL, finishedAt: '2026-11-02T13:05:00.000Z', status: 'failed', has: ['transcript'] }];
+  for (const files of [{ 'visual.json': SCREENS }, { 'summary.json': SUMMARY }]) {
+    const value = await ready(files);
+    assert.deepEqual([value.analysis.runId, value.hasTranscript, value.analysis.otherRuns], [RUN_NEW, false, other]);
+  }
+  const transcript = data(await server.call('get_transcript', { meeting_id: ID.standup }));
+  assert.deepEqual([transcript.runId, transcript.lines, transcript.otherRuns], [RUN_NEW, [], other]); assert.match(transcript.message, /no transcript lines/);
+  assert.equal(data(await server.call('search', { query: 'OLD-PARTIAL' })).totalHits, 0, 'evidence of two runs is never mixed');
+  // Warnings alone are not evidence.
+  assert.equal((await ready({ 'visual.json': { events: [] }, 'summary.json': { overview: [], uncertainties: [{ text: 'Summary was off.' }] } })).analysis.runId, RUN_PARTIAL);
+});
+
+test('get_meeting names the newest finished run that has the missing summary or screens', async t => {
+  const context = fixture(t), standup = path.join(context.root, 'meetings', ID.standup), server = start(t, context.link);
+  const [a, b, c, d] = ['a', 'b', 'c', 'd'].map(x => `${x.repeat(8)}-0000-0000-0000-000000000000`), line = jsonl([{ id: 't000001', startMs: 0, endMs: 1, text: 'x' }]);
+  const summary = { overview: [{ text: 'OTHER-SUMMARY', evidence_refs: [] }] }, visual = { events: [{ id: 'v000001', startMs: 0, endMs: 1, title: 'OTHER-SCREEN' }] };
+  run(standup, a, 'ready', '2026-11-02T10:00:00.000Z', { 'transcript.jsonl': line, 'summary.json': summary, 'visual.json': visual });
+  run(standup, b, 'ready', '2026-11-02T11:00:00.000Z', { 'transcript.jsonl': line, 'summary.json': summary });
+  run(standup, c, 'ready', '2026-11-02T12:00:00.000Z', { 'transcript.jsonl': line });
+  // A run in progress is not one to send the operator to.
+  write(path.join(standup, 'outputs', d, 'job.json'), { id: d, meetingId: ID.standup, status: 'processing', stage: 'summary', completedStages: ['transcript', 'visual'], createdAt: '2026-11-02T13:00:00.000Z', updatedAt: '2026-11-02T13:00:00.000Z' });
+  write(path.join(standup, 'outputs', d, 'visual.json'), visual);
+  const response = await server.call('get_meeting', { meeting_id: ID.standup }), { analysis } = data(response);
+  assert.equal(analysis.runId, c);
+  assert.deepEqual(analysis.otherRuns, [{ runId: a, finishedAt: '2026-11-02T10:00:00.000Z', status: 'ready', has: ['screens'] }, { runId: b, finishedAt: '2026-11-02T11:00:00.000Z', status: 'ready', has: ['summary'] }]);
+  assert.doesNotMatch(text(response), /OTHER-S/);
+  assert.deepEqual(data(await server.call('get_screens', { meeting_id: ID.standup })).otherRuns.map(r => r.runId), [a]);
+  assert.equal(data(await server.call('get_meeting', { meeting_id: ID.planning })).analysis.otherRuns, undefined, 'a run that lacks nothing names no other');
+});
+
+test('a single stopped run without a usable transcript is reported as stopped, with its reason and none of its lines', async t => {
+  const context = fixture(t), directory = path.join(context.root, 'meetings', ID.standup, 'outputs', RUN_NEW), server = start(t, context.link);
+  write(path.join(directory, 'job.json'), { id: RUN_NEW, meetingId: ID.standup, status: 'failed', stage: 'visual', error: 'Synthetic provider error', completedStages: ['prepare-media', 'transcript'], createdAt: '2026-11-02T13:00:00.000Z', updatedAt: '2026-11-02T13:05:00.000Z' });
+  const file = path.join(directory, 'transcript.jsonl'), good = jsonl([{ id: 't000001', startMs: 0, endMs: 1, text: 'KEPT-OUT' }]);
+  const cases = [['no lines', () => write(file, '\n'), /has no lines/], ['damaged', () => write(file, good + good.slice(0, 20)), /cannot be used/],
+    ['too large', () => { write(file, good); fs.truncateSync(file, 65 * 1024 * 1024); }, /cannot be used/],
+    ['a symbolic link', () => fs.symlinkSync(path.join(context.outside, 'transcript.jsonl'), file), /cannot be used/]];
+  for (const [name, make, expected] of cases) {
+    fs.rmSync(file, { force: true }); make();
+    const response = await server.call('get_meeting', { meeting_id: ID.standup }), meeting = data(response);
+    assert.deepEqual([meeting.analysis.runId, meeting.analysis.status, meeting.analysis.stoppedAt, meeting.analysis.missing, meeting.analysis.reason, meeting.hasTranscript],
+      [RUN_NEW, 'failed', 'visual', ['transcript', 'screens', 'summary'], 'Synthetic provider error', false], name);
+    assert.match(meeting.analysis.message, expected, name); assert.doesNotMatch(meeting.analysis.message, /transcript is complete/, name);
+    const lines = await server.call('get_transcript', { meeting_id: ID.standup });
+    assert.deepEqual([lines.isError, data(lines).hasTranscript, data(lines).lines], [false, false, []], name);
+    assert.match(data(lines).message, expected, name);
+    assert.doesNotMatch(text(lines), /KEPT-OUT|OUTSIDE-SECRET|Synthetic provider error/, name);
+    assert.equal(data(await server.call('search', { query: 'KEPT-OUT' })).totalHits, 0, name);
+    const status = data(await server.call('status', {}));
+    assert.deepEqual([status.meetings.incompleteAnalysis, status.incompleteAnalyses[0].reason], [1, 'Synthetic provider error'], name);
+  }
 });
 
 test('a transcript-only run reads as complete by choice, not as a failed analysis', async t => {
