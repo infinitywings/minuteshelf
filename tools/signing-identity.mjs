@@ -29,13 +29,40 @@ export function security(...words) {
   return result.stdout;
 }
 
+// One process uses the signing keychain at a time: a build that locked it
+// while another build's codesign was running made that signature fail.
+// The holder's pid is in <keychain>.in-use; a dead holder's file is taken over.
+const held = new Set();
+function holderAlive(file) {
+  try { const pid = Number(fs.readFileSync(file, 'utf8')); if (!Number.isInteger(pid) || pid < 1) return false; process.kill(pid, 0); return true; }
+  catch (error) { return error.code === 'EPERM'; }
+}
+function acquire(keychain) {
+  if (held.has(keychain)) return;
+  const file = `${keychain}.in-use`, deadline = Date.now() + 15 * 60_000;
+  for (;;) {
+    try { fs.writeFileSync(file, String(process.pid), { flag: 'wx', mode: 0o600 }); break; }
+    catch (error) {
+      if (error.code !== 'EEXIST') throw error;
+      if (!holderAlive(file)) { try { fs.unlinkSync(file); } catch {} continue; }
+      if (Date.now() > deadline) throw new Error(`Another build has used the signing keychain for 15 minutes: ${file}`);
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 250);
+    }
+  }
+  if (!held.size) process.once('exit', () => { for (const one of held) { try { fs.unlinkSync(`${one}.in-use`); } catch {} } });
+  held.add(keychain);
+}
+function release(keychain) { if (held.delete(keychain)) { try { fs.unlinkSync(`${keychain}.in-use`); } catch {} } }
+
 export function unlockKeychain(keychain, passwordFile = path.join(path.dirname(keychain), passwordName)) {
   if (!fs.existsSync(keychain)) throw new Error(`The signing keychain is missing: ${keychain}`);
   if (!fs.existsSync(passwordFile)) throw new Error(`The signing keychain has no password file: ${passwordFile}`);
-  security('unlock-keychain', '-p', fs.readFileSync(passwordFile, 'utf8').trim(), keychain);
+  acquire(keychain);
+  try { security('unlock-keychain', '-p', fs.readFileSync(passwordFile, 'utf8').trim(), keychain); }
+  catch (error) { release(keychain); throw error; }
 }
 
-export function lockKeychain(keychain) { security('lock-keychain', keychain); }
+export function lockKeychain(keychain) { try { security('lock-keychain', keychain); } finally { release(keychain); } }
 
 // A self-signed certificate is never "valid" to find-identity -v, so list all.
 export function findIdentity(keychain, name) {
