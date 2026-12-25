@@ -160,24 +160,49 @@ test('stop ends the one active recording for the agent and explains why no trans
   const f = fixture(t); assert.match((await f.ask('stop', {})).reasons[0], /No recording is running/);
   await f.ask('start', WINDOW); const id = f.activeId();
   assert.match((await f.ask('stop', { meetingId: 'another' })).reasons[0], /not being recorded/);
-  assert.equal((await f.ask('bookmark', { text: ' Decision ' })).result.added, true); assert.deepEqual(f.calls.at(-1), [id, 'bookmark', { text: 'Decision' }]);
+  assert.equal((await f.ask('bookmark', { text: ' Decision ' })).result.added, true); assert.deepEqual(f.calls.at(-1), [id, 'bookmark', { text: 'Decision', by: { kind: 'agent', name: 'claude-code' } }]);
   assert.match((await f.ask('bookmark', { text: 'x'.repeat(4001) })).reasons[0], /4,000/);
   const { result, status } = await f.ask('stop', {});
   assert.equal(status, 'done'); assert.deepEqual(f.calls.find(call => call[1] === 'stop')[2], { by: { kind: 'agent', name: 'claude-code' } });
   assert.deepEqual(result, { meetingId: id, status: 'recorded', durationSeconds: 4, coverageSeconds: { picture: 4 }, transcript: { started: false, reason: 'Open Settings → Analysis and choose providers.' } });
 });
 
+test('with access off, whoever started the recording: no bookmark, no transcript, and a stop that names nothing', async t => {
+  const f = fixture(t); f.control.log = () => {};
+  await f.ask('start', { ...WINDOW, title: 'Private title' }); const id = f.activeId(), access = path.join(f.store.dir(id), 'agent-access.json');
+  const begun = []; f.control.analysis.begin = async () => { begun.push(1); return { id: 'run-1' }; };
+  // Off, and unreadable, which counts as off. The same words for the right ID, another one and none.
+  for (const content of ['{"schemaVersion":1,"read":false}', '{']) {
+    fs.writeFileSync(access, content);
+    const answers = []; for (const extra of [{}, { meetingId: id }, { meetingId: 'another' }]) answers.push(await f.ask('bookmark', { text: 'x', ...extra }));
+    for (const answer of answers) { assert.equal(answer.status, 'rejected'); assert.equal(answer.result, null); assert.match(answer.reasons[0], /Agent access is off/); }
+    assert.equal(new Set(answers.map(answer => answer.reasons[0])).size, 1); assert.doesNotMatch(JSON.stringify(answers), new RegExp(`${id}|Private`));
+  }
+  assert.equal(f.calls.some(call => call[1] === 'bookmark'), false);
+  const stop = f.sessions.stop; f.sessions.stop = async () => { throw new Error(`ENOENT: ${f.store.dir(id)}`); };
+  const failed = await f.ask('stop', {}); assert.equal(failed.status, 'failed'); assert.doesNotMatch(JSON.stringify(failed), new RegExp(id));
+  f.sessions.stop = stop;
+  const { status, result } = await f.ask('stop', {});
+  assert.equal(status, 'done'); assert.deepEqual(Object.keys(result).sort(), ['agentAccess', 'status', 'transcript']); assert.equal(result.agentAccess, 'off');
+  assert.equal(result.transcript.started, false); assert.match(result.transcript.reason, /Agent access is off/); assert.deepEqual(begun, []);
+});
+
 test('stop starts a transcript-only run only when the chosen speech provider is ready', async t => {
   const f = fixture(t), begun = [], manifest = { status: 'recorded' };
-  let provider = 'local-qwen-ane', speech = { ready: false, reason: 'Install the model.' }, blocked = [];
+  let provider = 'local-qwen-ane', speech = { ready: false, reason: 'Install the model.' }, blocked = [], uploads = [];
   Object.assign(f.control.analysis, { settings: () => ({ tasks: { transcription: { provider } } }), speechStatus: () => speech,
-    review: async (id, options) => { assert.deepEqual(options, { scope: 'transcript' }); return { blocked, audioSources: ['system'], reviewRevision: 'r1' }; }, begin: async (id, options) => { begun.push(options); return { id: 'run-1' }; } });
+    review: async (id, options) => { assert.deepEqual(options, { scope: 'transcript' }); return { blocked, uploads, audioSources: ['system'], reviewRevision: 'r1' }; }, begin: async (id, options) => { begun.push(options); return { id: 'run-1' }; } });
   const meeting = f.store.create({ window: SOURCES.windows[0] }, defaults.recording, 'x'); write(path.join(f.store.raw(meeting.id), 'capture-status.json'), { state: 'recorded', pid: 1 });
   const transcribe = () => f.control.transcribe(meeting.id, manifest);
   assert.deepEqual(await transcribe(), { started: false, reason: 'Install the model.' });
   provider = 'disabled'; assert.match((await transcribe()).reason, /off in Settings/); provider = 'imported-transcript'; assert.match((await transcribe()).reason, /imports/);
   provider = 'stt-api'; speech = null; blocked = [{ message: 'No credential is saved.' }]; assert.equal((await transcribe()).reason, 'No credential is saved.');
-  assert.deepEqual(begun, []); blocked = [];
+  blocked = [];
+  // Its audio would leave this Mac: only the operator, who sees the upload plan, can start that.
+  uploads = [{ task: 'transcription', provider: 'stt-api' }]; assert.match((await transcribe()).reason, /would be uploaded.*operator can start the transcript in MinuteShelf/);
+  uploads = []; const access = path.join(f.store.dir(meeting.id), 'agent-access.json');
+  write(access, { schemaVersion: 1, read: false }); assert.match((await transcribe()).reason, /Agent access is off/); fs.unlinkSync(access);
+  assert.deepEqual(begun, []);
   // The page prepares playback of a recording just saved: the transcript waits for it.
   let jobs = 2; f.control.exports.active = () => jobs-- > 0 ? [{}] : [];
   assert.deepEqual(await transcribe(), { started: true, runId: 'run-1' }); assert.deepEqual(begun, [{ scope: 'transcript', reviewRevision: 'r1' }]);
@@ -216,8 +241,18 @@ test('a request the app has not answered comes back as pending, and recording_st
   // The same words as on the page, from the same file.
   write(path.join(f.store.raw(f.activeId()), 'capture-status.json'), { state: 'recording', pid: process.pid, updatedAt: new Date().toISOString(), videoAvailable: false, micEnabled: true, freeBytes: 1e9, audioSources: { system: { state: 'stalled', troubleSeconds: 12, lastWriteAgeSeconds: 12 } } });
   assert.equal((await call('recording_status')).warning, 'Low storage: 1.0 GB free. Recording stops on its own when less than 100 MB is free. · Picture missing · System audio: no audio for 12 s');
-  // Another client, once access is off, learns only that a recording runs.
+  // The name is self-declared: another session with the same one does not get this session's requests.
+  const twin = Object.assign(createContext(f.root), { client: { name: 'claude-code' } });
+  assert.equal(JSON.parse((await handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'recording_status', arguments: {} } }, twin)).result.content.at(-1).text).lastRequest, undefined);
+  // Once access is off, every client, also the one that started it, learns only that a recording runs.
   write(path.join(f.store.dir(f.activeId()), 'agent-access.json'), { schemaVersion: 1, read: false });
-  assert.equal((await call('recording_status')).title, 'Weekly', 'the agent that started it still sees it');
-  context.client = { name: 'codex' }; const other = await call('recording_status'); assert.equal(other.active, true); assert.equal(other.agentAccess, 'off'); assert.equal(other.title, undefined); assert.equal(other.meetingId, undefined);
+  for (const name of ['claude-code', 'codex']) {
+    context.client = { name }; const off = await call('recording_status');
+    assert.deepEqual(Object.keys(off).sort(), ['active', 'agentAccess', 'appRunning', 'elapsedSeconds', 'lastRequest', 'message', 'state', 'warning']); assert.equal(off.active, true); assert.equal(off.agentAccess, 'off');
+    assert.deepEqual(off.lastRequest, { requestId: pending.requestId, kind: 'start', status: 'done' }); assert.doesNotMatch(JSON.stringify(off), new RegExp(`Weekly|Zoom|${f.activeId()}`));
+  }
+  // Asking by ID does not tell whether that meeting is the one being recorded.
+  const other = f.store.create({ window: SOURCES.windows[0] }, defaults.recording, 'Other'); f.store.save({ ...other, status: 'recorded' });
+  write(path.join(f.store.dir(other.id), 'agent-access.json'), { schemaVersion: 1, read: false });
+  assert.deepEqual(await call('recording_status', { meeting_id: f.activeId() }), await call('recording_status', { meeting_id: other.id }));
 });

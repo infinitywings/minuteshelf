@@ -449,6 +449,7 @@ test('bookmark and segment polling retain focus and use stable controls when fil
   data.manifest.bookmarks = [{ id:'mark1', pts:{ seconds:1 }, text:'Important' }];
   data.manifest.segments = [{ kind:'video', file:'video.mp4', startPTS:{ seconds:0 }, endPTS:{ seconds:5 } }];
   ui.load(data); const mark = ui.get('bookmarks').children[0]; mark.focus(); ui.load(data); assert.equal(ui.document.activeElement, mark);
+  assert.doesNotMatch(mark.textContent, /Added by/); data.bookmarkAgents = ['Codex']; ui.load(data); assert.match(ui.get('bookmarks').children[0].textContent, /Important · Added by Codex$/);
   data.manifest.bookmarks[0].text = 'Updated'; ui.load(data); assert.equal(ui.document.activeElement.dataset.focusKey, 'mark1');
   data.manifest.bookmarks = []; ui.load(data); assert.equal(ui.document.activeElement, ui.get('heading'), 'a saved meeting has no bookmark field to focus');
   const timeline = ui.get('timeline'); timeline.focus(); ui.load(data); assert.equal(ui.document.activeElement, timeline);

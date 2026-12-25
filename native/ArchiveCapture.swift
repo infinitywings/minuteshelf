@@ -1014,8 +1014,12 @@ final class ArchiveCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
             try audio.removeValue(forKey: "microphone")?.finish()
             emit(["event": "mic", "enabled": enabled, "pts": ptsObject(now)])
         case "bookmark":
-            let event: [String: Any] = ["event": "bookmark", "id": object["id"] ?? UUID().uuidString,
+            var event: [String: Any] = ["event": "bookmark", "id": object["id"] ?? UUID().uuidString,
                 "text": String((object["text"] as? String ?? "").prefix(4000)), "pts": ptsObject(now)]
+            // An agent's bookmark names the agent, as its stop does; anything else is the operator's.
+            if let by = object["by"] as? [String: Any], by["kind"] as? String == "agent", let name = by["name"] as? String, !name.isEmpty {
+                event["by"] = ["kind": "agent", "name": String(name.prefix(100))]
+            }
             emit(event)
         default: throw failure("Unsupported recorder command")
         }

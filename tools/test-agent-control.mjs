@@ -104,7 +104,9 @@ try {
   assert.equal(stopped.transcript.started, true, JSON.stringify(stopped.transcript));
   assert.equal(manifest().capture.endedBy, 'agent'); assert.equal(manifest().capture.endedByAgent, 'codex-mcp-client');
   assert.equal((await api('GET', `api/meetings/${id}`)).stoppedBy, 'Codex');
-  assert.deepEqual(manifest().bookmarks.map(b => b.text), ['Synthetic decision']);
+  assert.deepEqual(manifest().bookmarks.map(b => [b.text, b.by]), [['Synthetic decision', { kind: 'agent', name: 'claude-code' }]]);
+  assert.deepEqual((await api('GET', `api/meetings/${id}`)).bookmarkAgents, ['Claude Code']);
+  assert.deepEqual((await other.call('get_meeting', { meeting_id: id })).bookmarks[0].by, { kind: 'agent', name: 'claude-code' });
   check('stop_recording saves the recording, names the agent that stopped it and starts a transcript');
 
   const done = await until(async () => { const value = await agent.call('recording_status'); return ['ready', 'failed', 'empty'].includes(value.transcript?.state) && value; }, 'transcript');
@@ -123,8 +125,13 @@ try {
   // The page's body cannot turn another command into a stop.
   await api('POST', `api/meetings/${own.id}/bookmark`, { command: 'stop', text: 'Still recording' }); await sleep(1500);
   assert.equal((await agent.call('recording_status')).active, true);
-  const ended = await agent.call('stop_recording', { transcribe: false });
-  assert.equal(ended.meetingId, own.id); assert.equal(ended.agentAccess, 'off'); assert.equal(ended.durationSeconds, undefined); assert.equal(ended.transcript.started, false);
+  const refused = await agent.call('add_bookmark', { text: 'Not wanted' });
+  assert.equal(refused.status, 'rejected'); assert.match(refused.message, /Agent access is off/); assert.doesNotMatch(JSON.stringify(refused), new RegExp(own.id));
+  const ended = await agent.call('stop_recording');
+  assert.equal(ended.status, 'recorded'); assert.equal(ended.agentAccess, 'off'); assert.equal(ended.transcript.started, false); assert.doesNotMatch(JSON.stringify(ended), new RegExp(`Private title|${own.id}|durationSeconds|coverageSeconds`));
+  assert.doesNotMatch(JSON.stringify(await agent.call('recording_status')), new RegExp(`Private title|${own.id}`));
+  const saved = json(path.join(data, 'meetings', own.id, 'manifest.json')); assert.deepEqual(saved.bookmarks.map(b => [b.text, b.by]), [['Still recording', undefined]]);
+  assert.equal(fs.existsSync(path.join(data, 'meetings', own.id, 'outputs')) && fs.readdirSync(path.join(data, 'meetings', own.id, 'outputs')).length > 0, false, 'no analysis run');
   check('an agent can stop the operator\'s recording; with access off it learns nothing else about it');
 
   await api('PUT', 'api/settings/agent-control', { recording: false });

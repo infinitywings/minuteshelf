@@ -23,7 +23,6 @@ const MEETING_ID = /^[a-z0-9-]{1,100}$/;
 const RUN_ID = /^[a-f0-9-]{36}$/;
 const UPCOMING_ID = /^u-[a-f0-9]{32}$/;
 const PROPOSAL_ID = /^p-[a-f0-9]{32}$/;
-const REQUEST_ID = /^c-[a-f0-9]{32}$/;
 const MAX_PROPOSAL = 256 * 1024;
 const MAX_PENDING = 200;
 // The same limits as server/agent-inbox.js, which explains them (a test compares them).
@@ -386,7 +385,8 @@ function meetingParts(data, meeting) {
   const manifest = meeting.manifest, pack = () => contextPack(data, ['meetings', meeting.id, 'context', 'pack.json'], Infinity);
   return {
     notes: () => notes(data, meeting.id),
-    bookmarks: () => (Array.isArray(manifest.bookmarks) ? manifest.bookmarks : []).filter(object).map(b => ({ id: str(b.id, 100), atMs: atMs(manifest, b.pts), text: str(b.text, 4000) || '' })),
+    bookmarks: () => (Array.isArray(manifest.bookmarks) ? manifest.bookmarks : []).filter(object).map(b => ({ id: str(b.id, 100), atMs: atMs(manifest, b.pts), text: str(b.text, 4000) || '',
+      ...(b.by?.kind === 'agent' ? { by: { kind: 'agent', name: str(b.by.name, 100) } } : {}) })),
     gaps: () => (Array.isArray(manifest.gaps) ? manifest.gaps : []).filter(object).map(g => ({ event: str(g.event, 50), source: str(g.source, 50), reason: str(g.reason, 100), detail: str(g.detail, 500), atMs: atMs(manifest, g.pts), ...(typeof g.enabled === 'boolean' ? { enabled: g.enabled } : {}) })),
     contextDocuments: () => data.entries(['meetings', meeting.id, 'context', 'documents']).filter(e => e.isFile() && /^[a-f0-9-]{36}\.json$/.test(e.name)).flatMap(e => {
       const doc = data.json(['meetings', meeting.id, 'context', 'documents', e.name]);
@@ -621,6 +621,7 @@ async function command(context, kind, payload) {
   if (!appRunning(data)) throw new ToolError('MinuteShelf is not running, so nothing was sent. Ask the operator to open MinuteShelf, then retry.');
   const id = `c-${crypto.randomBytes(16).toString('hex')}`;
   data.createRequest(`${id}.json`, JSON.stringify({ schemaVersion: 1, id, kind, clientRequestId: crypto.randomUUID(), agent, createdAt: new Date().toISOString(), ttlSeconds: control.ttlSeconds, payload }) + '\n', control);
+  if (kind !== 'sources') context.session.lastRequestId = id;
   let answer = null;
   for (const until = Date.now() + (context.controlWaitMs ?? CONTROL_WAIT_MS); Date.now() < until;) {
     await new Promise(resolve => setTimeout(resolve, CONTROL_POLL_MS));
@@ -632,7 +633,7 @@ async function command(context, kind, payload) {
 function requestResult(data, id) {
   const value = data.json([CONTROL_FOLDER, 'results', `${id}.json`]);
   return object(value) && value.id === id && ['running', 'done', 'rejected', 'expired', 'failed'].includes(value.status)
-    ? { id, kind: str(value.kind, 20), status: value.status, createdAt: str(value.createdAt, 40) || '', agent: str(value.agent?.name, 100), reasons: strings(value.reasons, 1000, 20), result: object(value.result) ? value.result : null } : null;
+    ? { id, kind: str(value.kind, 20), status: value.status, reasons: strings(value.reasons, 1000, 20), result: object(value.result) ? value.result : null } : null;
 }
 // The tool result for an answer: what was done in a data block (it can hold window titles), else why nothing was.
 function commandResult(answer, sources, extra = {}) {
@@ -644,18 +645,14 @@ function commandResult(answer, sources, extra = {}) {
   if (answer.status !== 'done' || !answer.result) return { isError: true, content: [{ type: 'text', text: JSON.stringify({ ...base, reasons: answer.reasons, message: answer.reasons.join(' ') || 'MinuteShelf gave no reason.' }) }] };
   return dataResult({ ...base, ...answer.result, ...(answer.reasons.length ? { notes: answer.reasons } : {}), ...extra }, sources);
 }
-// The newest start, stop or bookmark of this client, waiting or answered. Requests are kept for a day.
-function lastRequest(data, agentName) {
-  if (!agentName) return null;
-  const name = entry => REQUEST_ID.test(entry.name.slice(0, -5)) && entry.name.endsWith('.json') && entry.isFile();
-  const answered = data.entries([CONTROL_FOLDER, 'results']).filter(name).map(entry => requestResult(data, entry.name.slice(0, -5)));
-  const waiting = data.entries([CONTROL_FOLDER, 'requests']).filter(name).flatMap(entry => {
-    const value = data.json([CONTROL_FOLDER, 'requests', entry.name]);
-    return object(value) && value.id === entry.name.slice(0, -5) ? [{ id: value.id, kind: str(value.kind, 20), status: 'waiting', createdAt: str(value.createdAt, 40) || '', agent: str(value.agent?.name, 100), reasons: [], result: null }] : [];
-  });
-  return [...waiting, ...answered].filter(item => item && item.agent === agentName && item.kind !== 'sources').sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0] || null;
+// The last start, stop or bookmark this session sent, waiting or answered. It is remembered here, not looked up by the
+// client's name: any client can call itself anything. Results are kept for a day.
+function lastRequest({ data, session: { lastRequestId: id } }) {
+  if (!id) return null;
+  const answer = requestResult(data, id); if (answer) return answer;
+  const value = data.json([CONTROL_FOLDER, 'requests', `${id}.json`]);
+  return object(value) && value.id === id ? { id, kind: str(value.kind, 20), status: 'waiting', reasons: [], result: null } : null;
 }
-const startedByAgent = (manifest, agentName) => { const by = manifest?.selection?.confirmedBy; return Boolean(agentName) && by?.kind === 'agent' && by.name === agentName; };
 function starter(manifest) {
   const by = manifest?.selection?.confirmedBy;
   return by?.kind === 'agent' ? { kind: 'agent', name: str(by.name, 100) } : { kind: 'operator' };
@@ -1129,7 +1126,8 @@ const TOOLS = [
     } },
   { name: 'stop_recording', title: 'Stop and save the recording', annotations: acts,
     description: 'Stop the running recording and save it, also one the operator started. This ends the recording for good: it cannot be continued, only a new one started. Nothing recorded is lost. Call it only when the operator asks. Saving can take half a minute. '
-      + 'Then MinuteShelf makes a transcript, unless transcribe is false, when the speech provider chosen in its settings is ready to use; the result says whether it started, or why not. Follow it with recording_status.',
+      + 'Then MinuteShelf makes a transcript, unless transcribe is false, when agent access is on for the meeting and the speech provider chosen in its settings is ready and works on this Mac. It never uploads audio for this: with an online provider the operator starts the transcript in MinuteShelf. The result says whether it started, or why not. Follow it with recording_status. '
+      + 'When agent access is off, the recording is saved but its ID, title and length are not given.',
     inputSchema: { type: 'object', additionalProperties: false, properties: {
       meeting_id: { ...meetingId, description: 'The meeting being recorded. Default: the one recording that runs.' },
       transcribe: { type: 'boolean', default: true, description: 'Make a transcript after saving. No screen reading and no summary.' } } },
@@ -1138,7 +1136,7 @@ const TOOLS = [
       return commandResult(answer, ['the recording that was saved']);
     } },
   { name: 'add_bookmark', title: 'Bookmark this moment', annotations: acts,
-    description: 'Add a bookmark with a short text at the current moment of the running recording. Each call adds one. The operator sees it with the meeting\'s bookmarks.',
+    description: 'Add a bookmark with a short text at the current moment of the running recording. Each call adds one. The operator sees it with the meeting\'s bookmarks, marked as added by you. Refused when agent access is off for the meeting.',
     inputSchema: { type: 'object', additionalProperties: false, required: ['text'], properties: {
       text: { type: 'string', minLength: 1, maxLength: 4000, description: 'What happens at this moment, in a few words.' },
       meeting_id: { ...meetingId, description: 'The meeting being recorded. Default: the one recording that runs.' } } },
@@ -1147,29 +1145,32 @@ const TOOLS = [
     } },
   { name: 'recording_status', title: 'Recording status',
     description: 'Whether a recording is running, for how long, and "warning": what is wrong with it now, for example a missing picture or no sound from a source (null when nothing is). When none runs: the meeting you recorded last, or meeting_id, with the state of its transcript (none, queued, transcribing, ready, empty or failed). '
-      + 'lastRequest is the outcome of your last start_recording, stop_recording or add_bookmark.',
+      + 'lastRequest is the outcome of the last start_recording, stop_recording or add_bookmark of this session. When agent access is off for the meeting, only the state, the time and the warning are given, also to the agent that started the recording.',
     inputSchema: { type: 'object', additionalProperties: false, properties: { meeting_id: { ...meetingId, description: 'Report on this meeting instead of the running or last one.' } } },
-    run(args, { data, client }) {
-      const agentName = typeof client?.name === 'string' && client.name.trim() ? agentIdentity(client).name : null;
-      const active = activeRecording(data), last = lastRequest(data, agentName), lastMeeting = str(last?.result?.meetingId, 100);
-      const known = id => !meetingOff(data, id) || startedByAgent(data.json(['meetings', id, 'manifest.json']), agentName);
-      const request = last && { requestId: last.id, kind: last.kind, status: last.status, reasons: last.reasons,
-        ...(last.result ? { result: lastMeeting && !known(lastMeeting) ? { meetingId: lastMeeting, agentAccess: 'off' } : last.result } : {}) };
-      const tail = { ...(request ? { lastRequest: request } : {}), appRunning: appRunning(data) }, sources = ['the state of a recording, with its title and the outcome of the last request'];
-      const id = args.meeting_id ?? active?.id ?? lastMeeting;
-      if (!id) return plainResult({ active: false, ...tail, message: 'No recording is running.' });
+    run(args, context) {
+      const { data } = context, active = activeRecording(data), last = lastRequest(context), lastMeeting = str(last?.result?.meetingId, 100);
+      const request = last && { requestId: last.id, kind: last.kind, status: last.status };
+      const app = { appRunning: appRunning(data) }, sources = ['the state of a recording, with its title and the outcome of the last request'];
+      // With access off: no meeting ID, no title and no result of the last request, which can name either. Its reasons
+      // only when it was refused: then nothing was done.
+      const hidden = (state, message) => plainResult({ ...state, agentAccess: 'off', message,
+        ...(request ? { lastRequest: { ...request, ...(['rejected', 'expired'].includes(last.status) ? { reasons: last.reasons } : {}) } } : {}), ...app });
+      // A meeting asked for by ID gets one answer, whether or not it is the one being recorded.
+      if (args.meeting_id !== undefined && meetingOff(data, args.meeting_id)) return hidden({ active: active !== null }, 'The operator switched off agent access for this meeting in MinuteShelf. Nothing else about it is available.');
+      const tail = { ...(request ? { lastRequest: { ...request, ...(lastMeeting && meetingOff(data, lastMeeting) ? { agentAccess: 'off' } : { reasons: last.reasons, ...(last.result ? { result: last.result } : {}) }) } } : {}), ...app };
+      const id = args.meeting_id ?? active?.id ?? (lastMeeting && !meetingOff(data, lastMeeting) ? lastMeeting : null);
+      if (!id) return (last ? value => dataResult(value, sources) : plainResult)({ active: false, ...tail, message: 'No recording is running.' });
       if (active?.id === id) {
         const { status, manifest } = active, state = status?.state || 'starting', seconds = num(status?.clockPTS?.seconds) - num(status?.originPTS?.seconds);
         const live = { active: true, state, elapsedSeconds: status?.originPTS?.seconds > 0 && seconds >= 0 ? Math.round(seconds) : 0,
           warning: recordingHealthWarning({ id, status: state, capture: status, selection: manifest?.selection }) || null };
-        if (!known(id)) return plainResult({ ...live, agentAccess: 'off', message: 'The operator switched off agent access for the meeting being recorded, so nothing else about it is available.', ...tail });
+        if (meetingOff(data, id)) return hidden(live, 'The operator switched off agent access for the meeting being recorded, so nothing else about it is available.');
         return dataResult({ ...live, meetingId: id, title: str(manifest?.title, 300), startedBy: starter(manifest), transcript: { state: 'none', runId: null, lines: 0 }, ...tail }, sources);
       }
       const manifest = meetingIds(data).includes(id) ? data.json(['meetings', id, 'manifest.json']) : null;
-      if (!known(id)) return plainResult({ active: active !== null, meetingId: id, agentAccess: 'off', message: 'The operator switched off agent access for this meeting in MinuteShelf. Nothing else about it is available.', ...tail });
       if (!object(manifest)) { if (args.meeting_id) throw new ToolError(`No readable MinuteShelf meeting has the ID ${id}.`); return dataResult({ active: active !== null, ...tail }, sources); }
       return dataResult({ active: active !== null, meetingId: id, title: str(manifest.title, 300), state: meetingStatus({ id, manifest }, data), durationSeconds: num(manifest.durationSeconds), startedBy: starter(manifest),
-        transcript: transcriptProgress(data, id), ...(meetingOff(data, id) ? { agentAccess: 'off' } : {}), ...tail }, sources);
+        transcript: transcriptProgress(data, id), ...tail }, sources);
     } }
 ];
 const TOOL_BY_NAME = new Map(TOOLS.map(tool => [tool.name, tool]));
@@ -1306,7 +1307,7 @@ function parseArguments(argv, env) {
 }
 
 const diskFree = directory => { const disk = fs.statfsSync(directory); return disk.bavail * disk.bsize; };
-function createContext(dataDirectory, { freeBytes = diskFree } = {}) { return { data: new DataRoot(dataDirectory), freeBytes }; }
+function createContext(dataDirectory, { freeBytes = diskFree } = {}) { return { data: new DataRoot(dataDirectory), freeBytes, session: { lastRequestId: null } }; }
 
 // Newline-delimited JSON-RPC. Bytes are counted as they arrive: a message
 // longer than MAX_LINE is refused as soon as it passes the limit and the rest

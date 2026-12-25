@@ -18,6 +18,7 @@ const COMMANDS = { sources: 'listSources', start: 'startMeeting', stop: 'stopMee
 // What the MCP server needs to know, published in agent-contract.json (tools/desktop-server.js).
 const CONTRACT = Object.freeze({ schemaVersion: 1, directory: 'agent-control', kinds: KINDS, ttlSeconds: 60, maxRequestBytes: 64 * 1024, maxWaiting: 20 });
 const SETTING = 'Claude Code and Codex can start and stop recordings';
+const ACCESS_OFF = 'Agent access is off for this meeting, so no transcript was started. The operator can start one in MinuteShelf.';
 // Free space an agent's recording needs at its start: about an hour at the default 6 Mbit/s before the recorder's own
 // warning at 2 GB. The operator can still start one by hand below it.
 const MIN_FREE_BYTES = 5 * 1024 ** 3;
@@ -42,11 +43,13 @@ function agentLabel(name) {
   if (typeof name !== 'string' || !name) return null;
   return /^claude[ -]code$/i.test(name) ? 'Claude Code' : agentOf(name) === 'codex' ? 'Codex' : name.slice(0, 100);
 }
-// Who started a recording and who stopped it, when an agent did: { startedBy, stoppedBy }, names to show or null.
+// Who started a recording, who stopped it and who added each bookmark, when an agent did: names to show, or null.
+// bookmarkAgents is in the order of manifest.bookmarks.
 function attribution(manifest) {
   const by = manifest?.selection?.confirmedBy;
   return { startedBy: by?.kind === 'agent' ? agentLabel(by.name) : null,
-    stoppedBy: manifest?.capture?.endedBy === 'agent' ? agentLabel(manifest.capture.endedByAgent) || 'an agent' : null };
+    stoppedBy: manifest?.capture?.endedBy === 'agent' ? agentLabel(manifest.capture.endedByAgent) || 'an agent' : null,
+    bookmarkAgents: (manifest?.bookmarks || []).map(({ by }) => by?.kind === 'agent' ? agentLabel(by.name) || 'an agent' : null) };
 }
 
 function fields(value, allowed, what) {
@@ -293,32 +296,44 @@ class AgentControl {
       ...(meeting.upcoming ? { upcoming: { id: meeting.upcoming.id, attached: meeting.upcoming.attached, ...(meeting.upcoming.error ? { error: meeting.upcoming.error } : {}) } } : {}),
       agentAccess: readable ? 'on' : 'off' } };
   }
-  activeMeeting(meetingId) {
+  // onlyReadable: a recording whose agent access is off is refused, in the same words whichever meetingId was sent, so
+  // that trying IDs does not tell which meeting is being recorded.
+  activeMeeting(meetingId, { onlyReadable = false } = {}) {
     if (meetingId !== undefined && meetingId !== null && !(typeof meetingId === 'string' && MEETING_ID.test(meetingId))) refuse('meetingId is invalid.');
-    const active = this.store.active();
+    let active = this.store.active();
     if (!active.length) refuse('No recording is running.');
+    if (onlyReadable && !(active = active.filter(m => this.readable(m.id))).length) refuse('Agent access is off for the meeting being recorded, so nothing was added. The operator can switch it on in MinuteShelf.');
     const found = meetingId ? active.find(m => m.id === meetingId) : active.length === 1 ? active[0] : refuse('More than one recording is running. Give the meeting ID.');
     return found || refuse(`The meeting ${meetingId} is not being recorded now.`);
   }
-  // What an agent may know of a recording: all of it when it started the recording or may read the meeting.
-  visible(id, manifest, agent) {
-    if (manifest?.selection?.confirmedBy?.kind === 'agent' && manifest.selection.confirmedBy.name === agent.name) return true;
+  // Whether agents may know of and write to a meeting: its access switch alone decides. An agent's name is what it calls
+  // itself, so having started the recording gives nothing.
+  readable(id) {
     try { return this.agentAccess.read(id).read; } catch { return false; }
   }
   async stopMeeting(payload, agent) {
     fields(payload, ['meetingId', 'transcribe'], 'the payload');
     const transcribe = payload.transcribe === undefined ? true : boolean(payload.transcribe, 'transcribe');
-    const { id } = this.activeMeeting(payload.meetingId), release = this.lifecycle.begin(id);
+    const { id } = this.activeMeeting(payload.meetingId);
+    let release = null;
     try {
+      release = this.lifecycle.begin(id);
       const saved = await this.sessions.stop(id, { by: { kind: 'agent', name: agent.name } });
       const transcript = transcribe ? await this.transcribe(id, saved) : { started: false, reason: 'No transcript was asked for.' };
-      if (!this.visible(id, saved, agent)) return { result: { meetingId: id, status: saved.status, agentAccess: 'off', transcript: { started: transcript.started } } };
+      if (!this.readable(id)) return { result: { status: saved.status, agentAccess: 'off', transcript: { started: transcript.started, reason: transcript.started ? null : transcribe ? ACCESS_OFF : transcript.reason } } };
       return { result: { meetingId: id, status: saved.status, durationSeconds: saved.durationSeconds ?? null, coverageSeconds: coverage(saved), transcript } };
-    } finally { release(); }
+    } catch (error) {
+      if (this.readable(id)) throw error;
+      // The error can name the meeting or its folder.
+      this.log(`stop: ${error.message}`);
+      throw fail('MinuteShelf could not confirm that the recording was stopped and saved. Check recording_status, and ask the operator to look in MinuteShelf.', error.statusCode);
+    } finally { release?.(); }
   }
-  // A transcript-only run, when the speech provider the operator chose is ready to use. Never a full analysis.
+  // A transcript-only run, when agents may read the meeting and the speech provider the operator chose is ready and
+  // works on this Mac. Never a full analysis, and never an upload: the operator reviews those in the app.
   async transcribe(id, manifest) {
     const skip = reason => ({ started: false, reason });
+    if (!this.readable(id)) return skip(ACCESS_OFF);
     if (LIVE.includes(manifest.status) || isLive(this.store.status(id))) return skip('The recording is still being saved. The operator can choose Review & analyze, then Transcript only, once it is.');
     try {
       const { provider } = this.analysis.settings().tasks.transcription;
@@ -329,17 +344,20 @@ class AgentControl {
       // An export, or the page preparing playback of the recording just saved, comes first.
       for (const until = Date.now() + this.exportWaitMs; this.exports.active().length && Date.now() < until;) await delay(250);
       const review = await this.analysis.review(id, { scope: 'transcript' });
+      if (review.uploads.length) return skip('The speech provider in Settings → Analysis is not on this Mac, so the audio would be uploaded. The operator can start the transcript in MinuteShelf, where the upload plan is shown: Review & analyze, then Transcript only.');
       if (review.blocked.length) return skip(review.blocked.map(item => item.message).join(' '));
       if (!review.audioSources.length) return skip('No audio was recorded.');
+      if (!this.readable(id)) return skip(ACCESS_OFF); // Switched off while this waited.
+      // The revision covers the uploads: a provider changed since the review refuses the run.
       const job = await this.analysis.begin(id, { scope: 'transcript', reviewRevision: review.reviewRevision });
       return { started: true, runId: job.id };
     } catch (error) { return skip(error.message); }
   }
-  async addBookmark(payload) {
+  async addBookmark(payload, agent) {
     fields(payload, ['meetingId', 'text'], 'the payload');
     if (typeof payload.text !== 'string' || !payload.text.trim() || payload.text.length > 4000 || payload.text.includes('\0')) refuse('text must be 1 to 4,000 characters.');
-    const { id } = this.activeMeeting(payload.meetingId), release = this.lifecycle.begin(id);
-    try { await this.sessions.command(id, 'bookmark', { text: payload.text.trim() }); return { result: { meetingId: id, added: true } }; } finally { release(); }
+    const { id } = this.activeMeeting(payload.meetingId, { onlyReadable: true }), release = this.lifecycle.begin(id);
+    try { await this.sessions.command(id, 'bookmark', { text: payload.text.trim(), by: { kind: 'agent', name: agent.name } }); return { result: { meetingId: id, added: true } }; } finally { release(); }
   }
 }
 // Seconds recorded per source, as the MCP server's get_meeting reports them.

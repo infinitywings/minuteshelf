@@ -846,9 +846,9 @@ function renderMeeting(value, initial) {
   for (const { file, reason } of m.unrecoverable || []) { const row = document.createElement('div'); row.className='event'; row.textContent=[`${file} could not be recovered; the original unfinished file is kept in the meeting folder.`, reason].filter(Boolean).join(' '); root.append(row); }
   if (!m.gaps.length && !m.interruptedTail.length && !m.unrecoverable?.length) root.textContent = 'No recording issues were reported.';
   });
-  updateList('bookmarks', [m.id, m.bookmarks, origin()], root => {
+  updateList('bookmarks', [m.id, m.bookmarks, value.bookmarkAgents, origin()], root => {
     root.replaceChildren();
-    for (const [index, b] of (m.bookmarks || []).entries()) { const button = document.createElement('button'); button.className = 'bookmark'; button.dataset.focusKey = b.id || `${b.pts.seconds}/${index}`; button.textContent = `${seconds(b.pts.seconds - origin())}  ${b.text || 'Bookmark'}`; button.onclick = run(() => { selectMeetingTab('playback'); return seek(b.pts.seconds - origin(), false); }); root.append(button); }
+    for (const [index, b] of (m.bookmarks || []).entries()) { const button = document.createElement('button'); button.className = 'bookmark'; button.dataset.focusKey = b.id || `${b.pts.seconds}/${index}`; button.textContent = `${seconds(b.pts.seconds - origin())}  ${b.text || 'Bookmark'}${value.bookmarkAgents?.[index] ? ` · Added by ${value.bookmarkAgents[index]}` : ''}`; button.onclick = run(() => { selectMeetingTab('playback'); return seek(b.pts.seconds - origin(), false); }); root.append(button); }
   }, 'bookmark-text');
   const clips = videoClips(); $('video-empty').hidden = clips.length > 0 || !hasPlayableMedia();
   renderSessionPosition(playbackGroup === 'raw' ? sessionPosition() : Number($('timeline').value));
