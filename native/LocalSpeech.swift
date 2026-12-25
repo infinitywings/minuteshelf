@@ -387,6 +387,7 @@ private func transcribe(requestFile: URL) throws {
     }
     if glossary.used < terms.count { uncertainties.append("\(terms.count - glossary.used) lower-ranked glossary term(s) did not fit the speech model's prompt and were not used.") }
     var stats: [String: Int] = ["windows": 0, "silentWindows": 0, "emptyWindows": 0, "implausibleWindows": 0, "tokenLimitHits": 0, "headerCorrections": 0, "failedWindows": 0, "reviewSegments": 0]
+    var implausibleLines: [String] = []
     var audioSeconds = 0.0, completed = 0, consecutiveFailures = 0, lastProgress = 0.0, chunksRead = 0
     let progressFile = root.appendingPathComponent("asr-progress.json")
     func decode(_ window: SpeechWindow) throws {
@@ -396,7 +397,7 @@ private func transcribe(requestFile: URL) throws {
         var record: [String: Any] = ["chunk": chunk.path, "source": chunk.source, "startFrame": window.startFrame,
                                      "endChunk": request.audio[window.endChunkIndex].path, "endFrame": window.endFrame,
                                      "startMs": round3(window.startMs), "endMs": round3(window.endMs),
-                                     "speechStartMs": round3(window.speechStartMs), "speechEndMs": round3(window.speechEndMs), "tokenLimit": window.tokenLimit]
+                                     "speechStartMs": round3(window.speechStartMs), "speechEndMs": round3(window.speechEndMs), "audibleMs": window.audibleMs, "tokenLimit": window.tokenLimit]
         if window.samples.allSatisfy({ $0 == 0 }) {
             stats["silentWindows", default: 0] += 1; record["exactDigitalSilence"] = true; raw.append(record); completed += 1; return
         }
@@ -414,11 +415,13 @@ private func transcribe(requestFile: URL) throws {
             }
             if result.headerCorrected { stats["headerCorrections", default: 0] += 1 }
             if result.text.isEmpty { stats["emptyWindows", default: 0] += 1 }
-            else if speechImplausible(text: result.text, speechMs: window.speechEndMs - window.speechStartMs) {
-                // The text stays in this record's rawText, so the drop can be audited.
-                stats["implausibleWindows", default: 0] += 1; record["implausibleSpeechRate"] = true
-            } else {
-                let reason = speechReviewReason(hitTokenLimit: result.hitTokenLimit, headerCorrected: result.headerCorrected, language: result.language, text: result.text)
+            else {
+                let implausible = speechImplausible(text: result.text, speechMs: window.speechEndMs - window.speechStartMs, audibleMs: window.audibleMs)
+                if implausible {
+                    stats["implausibleWindows", default: 0] += 1; record["implausibleSpeechRate"] = true
+                    implausibleLines.append("\(chunk.source) \(clock(window.speechStartMs))")
+                }
+                let reason = speechReviewReason(hitTokenLimit: result.hitTokenLimit, headerCorrected: result.headerCorrected, implausible: implausible, language: result.language, text: result.text)
                 if reason != nil { stats["reviewSegments", default: 0] += 1 }
                 segments.append(speechLine(index: segments.count, source: chunk.source, window: window, text: result.text, language: result.language,
                                            model: request.model, revision: request.revision, audioPath: chunk.path,
@@ -452,8 +455,8 @@ private func transcribe(requestFile: URL) throws {
         for window in planners[source, default: SpeechWindowPlanner()].finish() { try decode(window) }
     }
     try throwIfStopped()
-    if let dropped = stats["implausibleWindows"], dropped > 0 {
-        uncertainties.append("\(dropped) window(s) were left out of the transcript: the recognized text was too long for the sound it came from, as happens on noise.")
+    if !implausibleLines.isEmpty {
+        uncertainties.append("\(implausibleLines.count) transcript line(s) are marked for review because their text is too long for the short sound it came from, as happens on noise: \(implausibleLines.joined(separator: ", ")).")
     }
     if let failed = stats["glossaryFailed"] { uncertainties.append("The glossary decode failed on \(failed) English window(s); those windows use the decode without the glossary.") }
     let wall = nowSeconds() - wall0, cpu = cpuSeconds() - cpu0
