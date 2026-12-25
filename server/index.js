@@ -258,8 +258,8 @@ function createRecorderServer(options = {}) {
             return json(res, 200, exports.cancel(id, file));
           }
           if (action === 'analysis' && req.method === 'GET') return json(res, 200, file ? analysis.result(id, file) : analysis.state(id));
-          if (action === 'analysis-preview' && req.method === 'POST') return json(res, 200, analysis.preview(id, await body(req)));
-          if (action === 'analysis' && req.method === 'POST') { if (server.shuttingDown) return json(res, 503, { error: 'The app is quitting.' }); return json(res, 202, analysis.start(id, await body(req, MAX_START_BYTES))); }
+          if (action === 'analysis-preview' && req.method === 'POST') return json(res, 200, await analysis.review(id, await body(req)));
+          if (action === 'analysis' && req.method === 'POST') { if (server.shuttingDown) return json(res, 503, { error: 'The app is quitting.' }); return json(res, 202, await analysis.begin(id, await body(req, MAX_START_BYTES))); }
           if (action === 'analysis-pause' && req.method === 'POST') return json(res, 200, await analysis.cancel(id, (await body(req)).runId));
           if (action === 'project' && req.method === 'PUT') return json(res, 200, projects.assign(id, (await body(req)).projectId));
           if (action === 'analysis-context' && req.method === 'GET') {

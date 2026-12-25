@@ -1379,6 +1379,8 @@ video {
 .evidence-item img { display: block; max-width: 100%; border-radius: 8px; margin-top: 12px; }
 #no-audio-dialog, #confirm-dialog { width: min(440px, calc(100vw - 48px)); }
 #analysis-review { width: min(600px, calc(100vw - 48px)); max-height: 80vh; overflow: auto; }
+/* The buttons stay in view while a long review scrolls. */
+#analysis-review .actions { position: sticky; bottom: -20px; margin-bottom: -20px; padding: 12px 0 20px; background: inherit; }
 .analysis-review-text { white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; font-size: 14px; line-height: 1.5; }
 .evidence-glossary { margin-left: 8px; color: var(--text-secondary); border: 1px solid var(--border); border-radius: 6px; padding: 1px 6px; font-size: 11px; }
 .evidence-flag { color: var(--warning); background: var(--warning-surface); border: 1px solid var(--warning-border); border-radius: 6px; padding: 4px 8px; font-size: 12px; }

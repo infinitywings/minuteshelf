@@ -1,6 +1,6 @@
 'use strict';
 (() => {
-  let available = false, meetingId = null, state = null, polling = false, generation = 0, resultSignature = '', review = null, runSelection = null;
+  let available = false, meetingId = null, state = null, polling = false, generation = 0, resultSignature = '', review = null, runSelection = null, submitting = false;
   const names = { transcription: 'Speech', vision: 'Screen', summary: 'Summary' };
   // Display names for every id the analysis service can return. Provider
   // titles match Settings → Analysis. An unknown id is shown as it is.
@@ -82,6 +82,8 @@
   // as the MCP server reads it.
   const stopped = job => ['failed', 'paused', 'interrupted'].includes(job.status);
   const hasTranscript = job => job.status === 'ready' || (stopped(job) && Array.isArray(job.completedStages) && job.completedStages.includes('transcript'));
+  // A run the operator chose to end after its transcript: complete, without notes.
+  const transcriptOnly = job => job.scope === 'transcript';
   async function poll() {
     if (!available || polling || !meetingId || selected !== meetingId || view !== 'meeting') return;
     const id = meetingId, revision = generation; polling = true;
@@ -108,7 +110,7 @@
       root.replaceChildren();
       for (const job of state.jobs) {
         const row = document.createElement('div'); row.className = 'analysis-job';
-        const caption = text('div', `${new Date(job.createdAt).toLocaleString()} · ${nameOf('status', job.status)} · ${nameOf('stage', job.stage)}`);
+        const caption = text('div', `${new Date(job.createdAt).toLocaleString()} · ${nameOf('status', job.status)} · ${nameOf('stage', job.stage)}${transcriptOnly(job) ? ' · Transcript only' : ''}`);
         if (job.error) caption.append(text('p', job.error, 'hint'));
         row.append(caption);
         const button = text('button', ['queued', 'processing'].includes(job.status) ? 'Pause' : 'View'); button.dataset.focusKey = job.id;
@@ -145,14 +147,18 @@
     const items = result.evidence?.length ? result.evidence : (result.transcript || []).map(line => ({ ...line, kind: 'transcript' }));
     const evidence = new Map(items.map(item => [item.id, item]));
     $('analysis-result').hidden = !result.summary && !evidence.size;
-    const flagged = [...evidence.values()].filter(item => item.reviewRequired).length, job = result.job;
-    const ended = stopped(job) ? ` during ${nameOf('stage', job.stage)}${job.error ? `: ${/[.!?]$/.test(job.error) ? job.error : `${job.error}.`}` : '.'}${hasTranscript(job) ? ` The transcript finished before this; ${result.summary ? 'the notes may be incomplete.' : 'no notes were written.'}` : ''}` : '.';
+    const flagged = [...evidence.values()].filter(item => item.reviewRequired).length, job = result.job, bare = transcriptOnly(job);
+    // Without notes, the run's warnings have no summary to appear in.
+    const notes = result.summary || (bare ? { uncertainties: (job.warnings || []).map(text => ({ text })) } : null);
+    $('analysis-result-heading').textContent = bare ? 'Transcript' : 'Generated notes';
+    if (bare) $('analysis-evidence-section').open = true;
+    const ended = stopped(job) ? ` during ${nameOf('stage', job.stage)}${job.error ? `: ${/[.!?]$/.test(job.error) ? job.error : `${job.error}.`}` : '.'}${hasTranscript(job) && !bare ? ` The transcript finished before this; ${result.summary ? 'the notes may be incomplete.' : 'no notes were written.'}` : ''}` : bare && job.status === 'ready' ? '. Transcript only, as you chose: no notes were written and the screen was not read.' : '.';
     $('analysis-result-label').textContent = `${new Date(job.createdAt).toLocaleString()} · ${nameOf('status', job.status)}${ended} ${flagged ? `${flagged} ${flagged === 1 ? 'passage needs' : 'passages need'} review: the transcriber was unsure; check them against the audio. ` : ''}Check important claims against the original evidence.`;
-    $('analysis-download').hidden = result.job.status !== 'ready';
+    $('analysis-download').hidden = job.status !== 'ready' || bare;
     $('analysis-download').href = artifactURL(meetingId, `outputs/${result.job.id}/summary.md`);
     $('analysis-summary').replaceChildren();
     for (const [key, label] of Object.entries(labels)) {
-      const items = result.summary?.[key] || []; if (!items.length) continue;
+      const items = notes?.[key] || []; if (!items.length) continue;
       const section = document.createElement('section'); section.append(text('h3', label));
       for (const item of items) {
         const row = text('p', item.text); section.append(row);
@@ -189,29 +195,50 @@
     const options = { ...scope, transcript, reviewRevision: preview.reviewRevision };
     const pasted = transcript.trim() ? transcriptCheck(transcript, options) : null;
     if (pasted?.error) throw new Error(pasted.error);
-    review = { id, revision, options, pasted }; renderReview(preview, retryRunId, pasted);
+    review = { id, revision, options, pasted, preview }; renderReview(preview, retryRunId, pasted);
     $('analysis-review-error').textContent = '';
     if (!$('analysis-review').open) $('analysis-review').showModal();
+    $('analysis-review').scrollTop = 0; // Opening focuses a button at the end; the review starts with why a run cannot start.
+  }
+  // What a transcript run does and sends, from its own preview.
+  function transcriptText(preview) {
+    return `Transcribes the recording and stops. It does not read the screen or write notes, and it sends no images, notes, brief or documents.\n${preview.uploads.length ? preview.uploads.map(upload => uploadText(upload, preview)).join('\n\n') : 'Nothing is sent to a cloud model.'}`;
+  }
+  const blockedText = blocked => (blocked || []).map(item => `- ${item.tasks.length ? `${item.tasks.map(task => names[task]).join(' and ')}: ` : ''}${item.message}`).join('\n');
+  // A run that is blocked cannot be confirmed; nothing can while a request is sent.
+  function enableReview() {
+    const preview = review?.preview, only = preview?.transcriptOnly;
+    $('analysis-review-confirm').disabled = submitting || Boolean(preview?.blocked?.length);
+    $('analysis-review-transcript').disabled = submitting || !only || Boolean(only.blocked?.length);
+    $('analysis-review-cancel').disabled = submitting;
   }
   function renderReview(preview, retryRunId, pasted) {
-    const uploads = preview.uploads.length ? preview.uploads.map(upload => uploadText(upload, preview)).join('\n\n') : 'All selected analysis providers run locally. No meeting content will be sent to a cloud model.';
+    const only = preview.transcriptOnly, scoped = preview.scope === 'transcript';
+    // No full plan: the settings refuse it (the reason is in `blocked`) and only a transcript can be made.
+    const planned = preview.reviewRevision !== null;
+    const stopped = preview.blocked?.length ? `${scoped && planned ? 'This transcript' : 'The full analysis'} cannot start yet:\n${blockedText(preview.blocked)}\n\n` : '';
+    const uploads = scoped && planned ? transcriptText(preview) : !planned ? '' : preview.uploads.length ? preview.uploads.map(upload => uploadText(upload, preview)).join('\n\n') : 'All selected analysis providers run locally. No meeting content will be sent to a cloud model.';
     // A context pack the app cannot read is named here, with what that means for this run.
     const pack = preview.contextPack?.error ? `Meeting context cannot be used: ${preview.contextPack.error}${preview.contextPack.effect ? ` ${preview.contextPack.effect}` : ''}\n\n` : '';
-    $('analysis-review-details').textContent = `${pack}${uploads}\n\nDuration: ${seconds(preview.durationSeconds)}\nAudio: ${preview.audioSources.map(source => nameOf('audioSource', source)).join(', ') || 'None'}\nSelected images: at most ${preview.maxSelectedImages}\nMeeting brief and documents: ${preview.includeContext ? 'included' : 'excluded'}\n\n${pasted ? `Pasted transcript: ${pasted.count}\n` : ''}${preview.limitations.join('\n')}`;
-    $('analysis-review-confirm').disabled = false; $('analysis-review-cancel').disabled = false;
+    const choice = only ? `Transcript only\n${only.blocked?.length ? `Cannot start yet:\n${blockedText(only.blocked)}\n` : ''}${transcriptText(only)}\n\n` : '';
+    const plan = uploads && `${only ? 'Full analysis\n' : ''}${uploads}\n${scoped ? '' : `Selected images: at most ${preview.maxSelectedImages}\nMeeting brief and documents: ${preview.includeContext ? 'included' : 'excluded'}\n`}\n`;
+    $('analysis-review-details').textContent = `${pack}${stopped}${plan}${choice}Duration: ${seconds(preview.durationSeconds)}\nAudio: ${preview.audioSources.map(source => nameOf('audioSource', source)).join(', ') || 'None'}\n\n${pasted ? `Pasted transcript: ${pasted.count}\n` : ''}${preview.limitations.join('\n')}`;
+    enableReview();
     $('analysis-review-confirm').textContent = retryRunId ? 'Retry analysis' : 'Start analysis';
-    $('analysis-review-confirm').onclick = guarded(confirmAnalysis);
+    $('analysis-review-confirm').onclick = guarded(() => confirmAnalysis());
+    $('analysis-review-transcript').hidden = !only;
+    $('analysis-review-transcript').onclick = guarded(() => confirmAnalysis('transcript'));
   }
   // Once sent, the request cannot be taken back from here: Cancel and Escape
   // wait for the answer. A 409 means the reviewed content or settings changed:
   // the review is built again and shown with the reason.
-  let submitting = false;
-  async function confirmAnalysis() {
+  async function confirmAnalysis(scope) {
     const pending = review; if (!pending || !isCurrent(pending.id, pending.revision)) { $('analysis-review').close(); return; }
-    submitting = true; $('analysis-review-confirm').disabled = $('analysis-review-cancel').disabled = true;
+    submitting = true; enableReview();
+    const { transcript } = pending.options, options = scope === 'transcript' ? { scope, transcript, reviewRevision: pending.preview.transcriptOnly.reviewRevision } : pending.options;
     $('analysis-review-error').textContent = 'The request has been sent. Waiting for MinuteShelf to start the analysis…';
     try {
-      const job = await post(`/api/meetings/${pending.id}/analysis`, pending.options);
+      const job = await post(`/api/meetings/${pending.id}/analysis`, options);
       if (!isCurrent(pending.id, pending.revision) || review !== pending) return;
       runSelection = job.id; review = null; submitting = false; $('analysis-review').close(); await poll();
     } catch (error) {
@@ -219,11 +246,11 @@
         const { includeContext, retryRunId } = pending.options;
         const preview = await post(`/api/meetings/${pending.id}/analysis-preview`, { includeContext, ...(retryRunId ? { retryRunId } : {}) });
         if (!isCurrent(pending.id, pending.revision) || review !== pending) return;
-        review = { ...pending, options: { ...pending.options, reviewRevision: preview.reviewRevision } }; renderReview(preview, retryRunId, pending.pasted);
+        review = { ...pending, preview, options: { ...pending.options, reviewRevision: preview.reviewRevision } }; renderReview(preview, retryRunId, pending.pasted);
       }
       throw error;
     } finally {
-      if (isCurrent(pending.id, pending.revision)) { submitting = false; $('analysis-review-confirm').disabled = $('analysis-review-cancel').disabled = false; }
+      if (isCurrent(pending.id, pending.revision)) { submitting = false; enableReview(); }
     }
   }
   $('analysis-start').onclick = guarded(() => beginReview());
@@ -233,7 +260,7 @@
   window.meetingAnalysis = {
     setAvailable(value) { available = value; },
     open(id) { meetingId = id; generation++; state = null; resultSignature = ''; runSelection = null; review = null; submitting = false;
-      $('analysis-review').close(); $('analysis-review-confirm').disabled = $('analysis-review-cancel').disabled = false; $('analysis-result').hidden = true; $('analysis-jobs').replaceChildren(); $('analysis-transcript').value = ''; renderTranscriptLimit(); poll(); }
+      $('analysis-review').close(); enableReview(); $('analysis-result').hidden = true; $('analysis-jobs').replaceChildren(); $('analysis-transcript').value = ''; renderTranscriptLimit(); poll(); }
   };
   setInterval(poll, 2000);
 })();

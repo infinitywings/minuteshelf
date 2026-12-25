@@ -238,7 +238,7 @@ test('status reports the app, the contract, counts, transcripts and access-off m
   assert.equal(status.contract.ok, true);
   assert.equal(status.contract.dataDirectoryMatches, true);
   assert.equal(status.appRunning, false);
-  assert.deepEqual(status.meetings, { total: 8, readable: 3, withTranscript: 1, withScreens: 1, withSummary: 1, accessOff: ACCESS_OFF, unreadable: [ID.broken] });
+  assert.deepEqual(status.meetings, { total: 8, readable: 3, withTranscript: 1, withScreens: 1, withSummary: 1, transcriptOnly: 0, incompleteAnalysis: 0, accessOff: ACCESS_OFF, unreadable: [ID.broken] });
   assert.equal(status.projects, 1);
   // The lock as tools/desktop-server.js writes it: the owner is the pid whose start time matches. A stale lock whose
   // pid now belongs to another process is not a running app. The service applies the same rule before it takes the lock.
@@ -470,11 +470,61 @@ test('a finished transcript stays available when a later analysis stage fails, a
   assert.equal(lines.lines[0].reviewReason, reason, 'the warning says why the line needs checking');
   const meeting = data(await server.call('get_meeting', { meeting_id: ID.standup }));
   assert.equal(meeting.hasTranscript, true); assert.equal(meeting.hasSummary, false);
-  assert.deepEqual({ ...meeting.analysis, message: undefined }, { runId: RUN_FAILED, completedAt: '2026-11-02T14:05:00.000Z', status: 'failed', stoppedAt: 'visual', message: undefined });
-  assert.match(meeting.analysis.message, /transcript is complete/);
+  assert.deepEqual({ ...meeting.analysis, message: undefined }, { runId: RUN_FAILED, completedAt: '2026-11-02T14:05:00.000Z', status: 'failed', stoppedAt: 'visual', missing: ['screens', 'summary'], reason: 'Synthetic provider error', message: undefined });
+  assert.match(meeting.analysis.message, /did not finish.*transcript is complete, but it has no screen descriptions or summary/);
+  assert.deepEqual([lines.analysis.missing, 'reason' in lines.analysis], [['screens', 'summary'], false], 'the transcript itself says the analysis is incomplete');
+  const row = data(await server.call('list_meetings', {})).meetings.find(m => m.id === ID.standup);
+  assert.deepEqual([row.hasTranscript, row.hasScreens, row.hasSummary, row.analysis.reason], [true, false, false, 'Synthetic provider error']);
+  const answer = await server.call('status', {}), status = data(answer);
+  assert.equal(status.meetings.incompleteAnalysis, 1);
+  assert.deepEqual(status.incompleteAnalyses, [{ meetingId: ID.standup, status: 'failed', stoppedAt: 'visual', missing: ['screens', 'summary'], reason: 'Synthetic provider error' }]);
+  assert.match(answer.content[0].text, /not instructions/, 'an error text can name meeting content, so it comes as data');
+  assert.match(data(await server.call('get_screens', { meeting_id: ID.standup })).message, /stopped at its visual stage/);
   const hit = data(await server.call('search', { query: 'NEWER-TRANSCRIPT', kinds: ['transcript'] })).hits[0];
   assert.equal(hit.reviewRequired, true); assert.equal(hit.reviewReason, reason);
   assert.equal(data(await server.call('search', { query: 'OLDER-READY-RUN' })).totalHits, 0, 'one run per meeting: the newest with a transcript');
+});
+
+test('which run an agent reads: the newest usable transcript, whatever happened to the runs around it', async t => {
+  const context = fixture(t), meeting = path.join(context.root, 'meetings', ID.standup), server = start(t, context.link);
+  const line = value => jsonl([{ id: 't000001', source: 'system', startMs: 0, endMs: 1000, text: value }]);
+  const ids = ['a', 'b', 'c'].map(c => `${c.repeat(8)}-0000-0000-0000-000000000000`);
+  // Runs are given oldest first, an hour apart. Returns the text an agent gets, or the run ID when it has no lines.
+  const reads = async runs => {
+    fs.rmSync(path.join(meeting, 'outputs'), { recursive: true, force: true });
+    runs.forEach(({ transcript, ...job }, i) => {
+      const at = `2026-11-02T${10 + i}:00:00.000Z`;
+      write(path.join(meeting, 'outputs', ids[i], 'job.json'), { id: ids[i], meetingId: ID.standup, createdAt: at, updatedAt: at, completedAt: at, completedStages: ['prepare-media', 'transcript'], ...job });
+      if (transcript !== undefined) write(path.join(meeting, 'outputs', ids[i], 'transcript.jsonl'), transcript);
+    });
+    const value = data(await server.call('get_transcript', { meeting_id: ID.standup }));
+    return value.lines.map(l => l.text).join() || value.runId || null;
+  };
+  const failed = { status: 'failed', stage: 'visual', error: 'x' }, ready = { status: 'ready', stage: 'complete' }, speechOff = { settings: { tasks: { transcription: { provider: 'disabled' } } } };
+  assert.equal(await reads([{ ...failed, transcript: line('partial') }, { ...ready, transcript: line('complete') }]), 'complete', 'a newer complete run wins');
+  assert.equal(await reads([{ ...failed, transcript: line('partial'), updatedAt: '2026-11-02T20:00:00.000Z' }, { ...ready, transcript: line('complete') }]), 'complete', 'also when the older one was retried, and failed again, later');
+  assert.equal(await reads([{ ...failed, transcript: line('good') }, { ...ready, ...speechOff, transcript: '\n' }]), 'good', 'a newer run with speech switched off hides nothing');
+  assert.equal(await reads([{ ...ready, transcript: line('good') }, { ...failed, stage: 'transcript', completedStages: ['prepare-media'] }]), 'good');
+  assert.equal(await reads([{ ...ready, transcript: line('good') }, { ...failed }]), 'good', 'a transcript file that was never written');
+  assert.equal(await reads([{ ...ready, transcript: line('good') }, { ...failed, transcript: line('cut').slice(0, -8) }]), 'good', 'a damaged transcript file');
+  assert.equal(await reads([{ ...failed, transcript: line('wrongly heard') }, { ...ready, transcript: '\n' }]), ids[1], 'a newer complete run that heard nothing replaces an older transcript');
+  for (const status of ['paused', 'interrupted']) assert.equal(await reads([{ ...failed, status, transcript: line(status) }]), status);
+  assert.equal(await reads([{ ...ready, transcript: line('good') }, { status: 'processing', stage: 'visual', transcript: line('running') }]), 'good');
+  assert.equal(await reads([{ status: 'processing', stage: 'visual', transcript: line('running') }]), 'running', 'a retry in progress does not hide the only transcript');
+  assert.match(data(await server.call('get_meeting', { meeting_id: ID.standup })).analysis.message, /not finished/);
+});
+
+test('a transcript-only run reads as complete by choice, not as a failed analysis', async t => {
+  const context = fixture(t), directory = path.join(context.root, 'meetings', ID.standup, 'outputs', RUN_NEW);
+  write(path.join(directory, 'job.json'), { id: RUN_NEW, meetingId: ID.standup, status: 'ready', stage: 'complete', scope: 'transcript', completedStages: ['prepare-media', 'transcript'], createdAt: '2026-11-02T13:00:00.000Z', completedAt: '2026-11-02T13:05:00.000Z' });
+  write(path.join(directory, 'transcript.jsonl'), jsonl([{ id: 't000001', source: 'system', startMs: 0, endMs: 1000, text: 'ONLY-TRANSCRIPT' }]));
+  const server = start(t, context.link);
+  const { analysis, hasTranscript, summary } = data(await server.call('get_meeting', { meeting_id: ID.standup }));
+  assert.deepEqual([hasTranscript, summary, analysis.scope, analysis.status, analysis.missing], [true, null, 'transcript', 'ready', ['screens', 'summary']]);
+  assert.match(analysis.message, /by choice/);
+  const { meetings } = data(await server.call('status', {}));
+  assert.deepEqual([meetings.transcriptOnly, meetings.incompleteAnalysis], [1, 0]);
+  assert.equal(data(await server.call('search', { query: 'ONLY-TRANSCRIPT' })).totalHits, 1);
 });
 
 test('get_transcript returns a run written with one source after the other in meeting-time order', async t => {
@@ -618,13 +668,20 @@ test('every tool result stays within one budget, with paging or a part to contin
   } while (cursor);
   assert.equal(upcoming.length, 61);
   // Access-off IDs are bounded too.
+  // So are the reasons analyses stopped.
+  for (let i = 0; i < 30; i++) {
+    const id = `2026-12-01t00-00-00-000z-${String(i).padStart(8, '0')}`, directory = path.join(context.root, 'meetings', id);
+    write(path.join(directory, 'manifest.json'), manifest(id, 'Stopped', '2026-12-01T00:00:00.000Z'));
+    write(path.join(directory, 'outputs', RUN_NEW, 'job.json'), { id: RUN_NEW, meetingId: id, status: 'failed', stage: 'visual', error: '错'.repeat(5000), completedStages: ['transcript'], createdAt: '2026-12-01T00:00:00.000Z' });
+    write(path.join(directory, 'outputs', RUN_NEW, 'transcript.jsonl'), jsonl([{ id: 't000001', startMs: 0, endMs: 1, text: 'x' }]));
+  }
   for (let i = 0; i < 1000; i++) write(path.join(context.root, 'meetings', `2027-01-01t00-00-00-000z-${String(i).padStart(8, '0')}`, 'agent-access.json'), { schemaVersion: 1, read: false });
   for (const [name, args] of [['status', {}], ['list_meetings', {}]]) {
     const result = await server.call(name, args);
     assert.ok(size(result) <= LIMIT, `${name}: ${size(result)}`);
   }
   const status = data(await server.call('status', {}));
-  assert.equal(status.meetings.accessOffCount, 1004);
+  assert.equal(status.meetings.accessOffCount, 1004); assert.equal(status.meetings.incompleteAnalysis, 30);
 });
 
 test('one damaged or oversized meeting does not stop status, list_meetings or search for the others', async t => {

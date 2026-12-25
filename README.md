@@ -67,7 +67,7 @@ Interface examples from an isolated synthetic demo of 0.1.10. Version 0.1.12 sim
 1. **Choose and preview** a window or display, then select microphone and system audio separately.
 2. **Record** while taking notes and adding bookmarks. The menu bar keeps the recording status visible.
 3. **Save** the meeting and assign it to a project. Add documents when useful.
-4. **Review & analyze** when ready. Choose providers and review which content may leave your Mac.
+4. **Review & analyze** when ready. Review which content may leave your Mac, then start the full analysis, or **Transcript only** to transcribe and stop. A connection that is missing is named there, before anything starts.
 5. **Revisit** the recording, inspect the evidence behind a note, or export the meeting.
 
 Closing the app window leaves recording running. Quitting asks to stop and save; if a recording is still being saved, quitting waits for it to finish. The recorder's microphone switch is independent of Zoom's mute button. Current system-audio capture includes **all system audio**, not just the meeting application.
@@ -148,6 +148,8 @@ MinuteShelf includes an MCP server, a Claude Code plugin and Codex skills, so yo
 - **meeting-prep** prepares a meeting. The agent gathers background from the calendar, mail, documents and earlier meetings you point it to, then gives MinuteShelf a context pack: a glossary of names, acronyms and terms, spelled as they should appear in the transcript, and a brief with its sources.
 - **meeting-recall** finds meetings and answers questions from the transcript, screen events and your notes. Every answer cites evidence ids, such as `t000123` for a transcript line and `v000004` for a screen event.
 - **meeting-summary** writes or checks a summary of one meeting in the chat, with the same evidence rules as the app's own analysis.
+
+The agents need a transcript, not a finished analysis. A **Transcript only** run is enough, and a transcript stays readable when a later step of the analysis fails: MinuteShelf then tells the agent that the screens or summary are missing, and why.
 
 Each meeting's **Files** tab has a switch, **Claude Code and Codex can read this meeting through MinuteShelf**, on by default. When it is off, the server shows only the meeting's id and that access is off. The switch controls what MinuteShelf offers. It cannot stop an agent that you allow to read files on this Mac from opening the meeting folder directly.
 
